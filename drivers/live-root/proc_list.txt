@@ -1,0 +1,275 @@
+dr-xr-xr-x root     root              2010-01-01 08:00 1
+dr-xr-xr-x root     root              2010-01-01 08:00 100
+dr-xr-xr-x root     root              2010-01-01 08:00 101
+dr-xr-xr-x u0_a20   u0_a20            2010-01-01 08:00 1018
+dr-xr-xr-x root     root              2010-01-01 08:00 102
+dr-xr-xr-x root     root              2010-01-01 08:00 103
+dr-xr-xr-x radio    radio             2010-01-01 08:00 1032
+dr-xr-xr-x root     root              2010-01-01 08:00 107
+dr-xr-xr-x u0_a37   u0_a37            2010-01-01 08:00 1079
+dr-xr-xr-x root     root              2010-01-01 08:00 108
+dr-xr-xr-x root     root              2010-01-01 08:00 110
+dr-xr-xr-x root     root              2010-01-01 08:00 111
+dr-xr-xr-x root     root              2010-01-01 08:00 112
+dr-xr-xr-x root     root              2010-01-01 08:00 114
+dr-xr-xr-x system   system            2010-01-01 08:00 1142
+dr-xr-xr-x root     root              2010-01-01 08:00 115
+dr-xr-xr-x u0_a7    u0_a7             2010-01-01 08:00 1236
+dr-xr-xr-x root     root              2010-01-01 08:00 131
+dr-xr-xr-x root     root              2010-01-01 08:00 132
+dr-xr-xr-x u0_a14   u0_a14            2010-01-01 08:00 1357
+dr-xr-xr-x u0_a19   u0_a19            2010-01-01 08:00 1376
+dr-xr-xr-x root     root              2010-01-01 08:00 143
+dr-xr-xr-x root     root              2010-01-01 08:00 144
+dr-xr-xr-x u0_a29   u0_a29            2010-01-01 08:00 1440
+dr-xr-xr-x root     root              2010-01-01 08:00 147
+dr-xr-xr-x u0_a16   u0_a16            2010-01-01 08:00 1474
+dr-xr-xr-x root     root              2010-01-01 08:00 148
+dr-xr-xr-x root     root              2010-01-01 08:00 149
+dr-xr-xr-x u0_a33   u0_a33            2010-01-01 08:00 1496
+dr-xr-xr-x root     root              2010-01-01 08:00 150
+dr-xr-xr-x u0_a46   u0_a46            2010-01-01 08:00 1532
+dr-xr-xr-x system   system            2010-01-01 08:00 154
+dr-xr-xr-x root     root              2010-01-01 08:00 155
+dr-xr-xr-x system   system            2010-01-01 08:00 1564
+dr-xr-xr-x system   system            2010-01-01 08:00 157
+dr-xr-xr-x u0_a46   u0_a46            2010-01-01 08:00 1582
+dr-xr-xr-x system   system            2010-01-01 08:00 1596
+dr-xr-xr-x root     root              2010-01-01 08:00 161
+dr-xr-xr-x system   system            2010-01-01 08:00 1611
+dr-xr-xr-x shell    system            2010-01-01 08:00 162
+dr-xr-xr-x u0_a68   u0_a68            2010-01-01 08:00 1629
+dr-xr-xr-x root     root              2010-01-01 08:00 163
+dr-xr-xr-x shell    shell             2010-01-01 08:00 164
+dr-xr-xr-x u0_a10   u0_a10            2010-01-01 08:00 1666
+dr-xr-xr-x system   system            2010-01-01 08:00 167
+dr-xr-xr-x system   system            2010-01-01 08:00 168
+dr-xr-xr-x u0_a60   u0_a60            2010-01-01 08:00 1687
+dr-xr-xr-x root     root              2010-01-01 08:00 169
+dr-xr-xr-x system   system            2010-01-01 08:00 170
+dr-xr-xr-x root     root              2010-01-01 08:00 1700
+dr-xr-xr-x drm      drm               2010-01-01 08:00 171
+dr-xr-xr-x u0_a12   u0_a12            2010-01-01 08:00 1712
+dr-xr-xr-x media    audio             2010-01-01 08:00 172
+dr-xr-xr-x system   system            2010-01-01 08:00 173
+dr-xr-xr-x u0_a69   u0_a69            2010-01-01 08:00 1739
+dr-xr-xr-x media    camera            2010-01-01 08:00 174
+dr-xr-xr-x bluetooth bluetooth          2010-01-01 08:00 175
+dr-xr-xr-x install  install           2010-01-01 08:00 176
+dr-xr-xr-x system   system            2010-01-01 08:00 177
+dr-xr-xr-x keystore keystore          2010-01-01 08:00 179
+dr-xr-xr-x gps      gps               2010-01-01 08:00 180
+dr-xr-xr-x root     root              2010-01-01 08:00 1805
+dr-xr-xr-x shell    shell             2010-01-01 08:00 182
+dr-xr-xr-x media    audio             2010-01-01 08:00 183
+dr-xr-xr-x shell    shell             2010-01-01 08:00 1833
+dr-xr-xr-x shell    shell             2010-01-01 08:00 1834
+dr-xr-xr-x shell    shell             2010-01-01 08:00 1835
+dr-xr-xr-x root     root              2010-01-01 08:00 1836
+dr-xr-xr-x root     root              2010-01-01 08:00 1837
+dr-xr-xr-x root     root              2010-01-01 08:00 1838
+dr-xr-xr-x root     root              2010-01-01 08:00 1839
+dr-xr-xr-x system   system            2010-01-01 08:00 184
+dr-xr-xr-x root     root              2010-01-01 08:00 1840
+dr-xr-xr-x root     root              2010-01-01 08:00 1841
+dr-xr-xr-x system   system            2010-01-01 08:00 188
+dr-xr-xr-x bluetooth net_bt            2010-01-01 08:00 189
+dr-xr-xr-x system   system            2010-01-01 08:00 191
+dr-xr-xr-x system   system            2010-01-01 08:00 192
+dr-xr-xr-x system   system            2010-01-01 08:00 194
+dr-xr-xr-x system   system            2010-01-01 08:00 195
+dr-xr-xr-x root     root              2010-01-01 08:00 196
+dr-xr-xr-x root     root              2010-01-01 08:00 2
+dr-xr-xr-x root     root              2010-01-01 08:00 207
+dr-xr-xr-x root     root              2010-01-01 08:00 208
+dr-xr-xr-x root     root              2010-01-01 08:00 209
+dr-xr-xr-x root     root              2010-01-01 08:00 210
+dr-xr-xr-x root     root              2010-01-01 08:00 211
+dr-xr-xr-x system   system            2010-01-01 08:00 220
+dr-xr-xr-x root     root              2010-01-01 08:00 28
+dr-xr-xr-x root     root              2010-01-01 08:00 29
+dr-xr-xr-x root     root              2010-01-01 08:00 3
+dr-xr-xr-x root     root              2010-01-01 08:00 30
+dr-xr-xr-x root     root              2010-01-01 08:00 31
+dr-xr-xr-x root     root              2010-01-01 08:00 32
+dr-xr-xr-x root     root              2010-01-01 08:00 33
+dr-xr-xr-x root     root              2010-01-01 08:00 34
+dr-xr-xr-x root     root              2010-01-01 08:00 36
+dr-xr-xr-x root     root              2010-01-01 08:00 37
+dr-xr-xr-x root     root              2010-01-01 08:00 38
+dr-xr-xr-x root     root              2010-01-01 08:00 39
+dr-xr-xr-x root     root              2010-01-01 08:00 4
+dr-xr-xr-x root     root              2010-01-01 08:00 40
+dr-xr-xr-x root     root              2010-01-01 08:00 41
+dr-xr-xr-x root     root              2010-01-01 08:00 5
+dr-xr-xr-x media_rw media_rw          2010-01-01 08:00 537
+dr-xr-xr-x root     log               2010-01-01 08:00 539
+dr-xr-xr-x nvram    system            2010-01-01 08:00 541
+dr-xr-xr-x root     root              2010-01-01 08:00 549
+dr-xr-xr-x root     root              2010-01-01 08:00 56
+dr-xr-xr-x root     root              2010-01-01 08:00 586
+dr-xr-xr-x root     root              2010-01-01 08:00 6
+dr-xr-xr-x system   system            2010-01-01 08:00 611
+dr-xr-xr-x root     root              2010-01-01 08:00 63
+dr-xr-xr-x root     root              2010-01-01 08:00 64
+dr-xr-xr-x root     root              2010-01-01 08:00 65
+dr-xr-xr-x root     root              2010-01-01 08:00 66
+dr-xr-xr-x root     root              2010-01-01 08:00 67
+dr-xr-xr-x root     root              2010-01-01 08:00 68
+dr-xr-xr-x root     root              2010-01-01 08:00 69
+dr-xr-xr-x root     root              2010-01-01 08:00 70
+dr-xr-xr-x root     root              2010-01-01 08:00 700
+dr-xr-xr-x root     root              2010-01-01 08:00 703
+dr-xr-xr-x system   system            2010-01-01 08:00 708
+dr-xr-xr-x root     root              2010-01-01 08:00 71
+dr-xr-xr-x u0_a66   u0_a66            2010-01-01 08:00 719
+dr-xr-xr-x root     root              2010-01-01 08:00 72
+dr-xr-xr-x root     root              2010-01-01 08:00 73
+dr-xr-xr-x root     root              2010-01-01 08:00 74
+dr-xr-xr-x root     root              2010-01-01 08:00 75
+dr-xr-xr-x root     root              2010-01-01 08:00 76
+dr-xr-xr-x root     root              2010-01-01 08:00 77
+dr-xr-xr-x root     root              2010-01-01 08:00 78
+dr-xr-xr-x root     root              2010-01-01 08:00 79
+dr-xr-xr-x u0_a39   u0_a39            2010-01-01 08:00 797
+dr-xr-xr-x root     root              2010-01-01 08:00 80
+dr-xr-xr-x root     root              2010-01-01 08:00 81
+dr-xr-xr-x radio    radio             2010-01-01 08:00 812
+dr-xr-xr-x root     root              2010-01-01 08:00 82
+dr-xr-xr-x root     root              2010-01-01 08:00 83
+dr-xr-xr-x system   system            2010-01-01 08:00 833
+dr-xr-xr-x root     root              2010-01-01 08:00 84
+dr-xr-xr-x u0_a75   u0_a75            2010-01-01 08:00 844
+dr-xr-xr-x root     root              2010-01-01 08:00 85
+dr-xr-xr-x root     root              2010-01-01 08:00 86
+dr-xr-xr-x u0_a72   u0_a72            2010-01-01 08:00 861
+dr-xr-xr-x root     root              2010-01-01 08:00 87
+dr-xr-xr-x bluetooth bluetooth          2010-01-01 08:00 879
+dr-xr-xr-x u0_a77   u0_a77            2010-01-01 08:00 893
+dr-xr-xr-x root     root              2010-01-01 08:00 91
+dr-xr-xr-x radio    radio             2010-01-01 08:00 916
+dr-xr-xr-x root     root              2010-01-01 08:00 92
+dr-xr-xr-x u0_a76   u0_a76            2010-01-01 08:00 929
+dr-xr-xr-x root     root              2010-01-01 08:00 93
+dr-xr-xr-x root     root              2010-01-01 08:00 94
+dr-xr-xr-x u0_a16   u0_a16            2010-01-01 08:00 944
+dr-xr-xr-x root     root              2010-01-01 08:00 95
+dr-xr-xr-x root     root              2010-01-01 08:00 96
+dr-xr-xr-x u0_a26   u0_a26            2010-01-01 08:00 960
+dr-xr-xr-x root     root              2010-01-01 08:00 97
+dr-xr-xr-x u0_a7    u0_a7             2010-01-01 08:00 976
+dr-xr-xr-x root     root              2010-01-01 08:00 98
+dr-xr-xr-x root     root              2010-01-01 08:00 99
+dr-xr-xr-x u0_a16   u0_a16            2010-01-01 08:00 991
+-rw-rw---- root     root            0 2010-01-01 08:00 EVDO_HOST_RESET
+-r--r--r-- root     root            0 2010-01-01 08:00 ExtCodec
+dr-xr-xr-x root     root              2010-01-01 08:00 aed
+dr-xr-xr-x root     root              2010-01-01 08:00 asound
+-r--r--r-- root     root            0 2010-01-01 08:00 audio
+-rw-rw---- root     root            0 2010-01-01 08:00 autok
+-rw-r--r-- root     root            0 2010-01-01 08:00 batdrv_log
+-r--r--r-- root     root            0 2010-01-01 08:00 boot_mode
+-rw-rw-r-- root     system          0 2010-01-01 08:00 bootprof
+-r--r--r-- root     root            0 2010-01-01 08:00 buddyinfo
+dr-xr-xr-x root     root              2010-01-01 08:00 bus
+-r--r--r-- root     root            0 2010-01-01 08:00 cgroups
+dr-xr-xr-x root     root              2010-01-01 08:00 clkmgr
+-r--r----- root     radio           0 2010-01-01 08:00 cmdline
+dr-xr-xr-x root     root              2010-01-01 08:00 cmdq
+-r--r--r-- root     root            0 2010-01-01 08:00 consoles
+dr-xr-xr-x root     root              2010-01-01 08:00 cpu
+dr-xr-xr-x root     root              2010-01-01 08:00 cpu_ss
+dr-xr-xr-x root     root              2010-01-01 08:00 cpufreq
+-r--r--r-- root     root            0 2010-01-01 08:00 cpuinfo
+-r--r--r-- root     root            0 2010-01-01 08:00 crypto
+-r--r--r-- root     root            0 2010-01-01 08:00 devices
+-r--r--r-- root     root            0 2010-01-01 08:00 diskstats
+-r-------- root     root            0 2010-01-01 08:00 dma-mappings
+dr-xr-xr-x root     root              2010-01-01 08:00 driver
+-r--r--r-- root     root            0 2010-01-01 08:00 dumchar_info
+-r--r--r-- root     root            0 2010-01-01 08:00 emmc
+-r--r--r-- root     root            0 2010-01-01 08:00 execdomains
+dr-xr-xr-x root     root              2010-01-01 08:00 fat
+-r--r--r-- root     root            0 2010-01-01 08:00 fb
+-rw-r--r-- root     root            0 2010-01-01 08:00 fgadc_log
+-r--r--r-- root     root            0 2010-01-01 08:00 filesystems
+-r--r--r-- root     root            0 2010-01-01 08:00 fm
+dr-xr-xr-x root     root              2010-01-01 08:00 freqhopping
+dr-xr-xr-x root     root              2010-01-01 08:00 fs
+-rwxrwxrwx root     root            0 2010-01-01 08:00 ft5x0x-debug
+-r--r--r-- root     root            0 2010-01-01 08:00 gpt_stat
+dr-xr-xr-x root     root              2010-01-01 08:00 gpu
+-r--r--r-- root     root            0 2010-01-01 08:00 interrupts
+-r--r--r-- root     root            0 2010-01-01 08:00 iomem
+-r--r--r-- root     root            0 2010-01-01 08:00 ioports
+dr-xr-xr-x root     root              2010-01-01 08:00 irq
+-r--r--r-- root     root            0 2010-01-01 08:00 is_suspend
+dr-xr-xr-x root     root              2010-01-01 08:00 joystick
+-r--r--r-- root     root            0 2010-01-01 08:00 kallsyms
+-r--r----- root     system          0 2010-01-01 08:00 kmsg
+-r-------- root     root            0 2010-01-01 08:00 kpagecount
+-r-------- root     root            0 2010-01-01 08:00 kpageflags
+-r-------- root     root            0 2010-01-01 08:00 kpageswapn
+-rw-rw---- root     system          0 2010-01-01 08:00 lk_env
+-r--r--r-- root     root            0 2010-01-01 08:00 loadavg
+-r--r--r-- root     root            0 2010-01-01 08:00 locks
+-r--r--r-- root     root            0 2010-01-01 08:00 log_ts
+dr-xr-xr-x root     root              2010-01-01 08:00 mali
+-r--r--r-- root     root            0 2010-01-01 08:00 meminfo
+-r--r--r-- root     root            0 2010-01-01 08:00 misc
+-r--r--r-- root     root            0 2010-01-01 08:00 mlog
+-r--r--r-- root     root            0 2010-01-01 08:00 mlog_fmt
+-r--r--r-- root     root            0 2010-01-01 08:00 modules
+lrwxrwxrwx root     root              2010-01-01 08:00 mounts -> self/mounts
+-rw-rw---- root     root            0 2010-01-01 08:00 msdc_FT
+-rw-rw---- root     root            0 2010-01-01 08:00 msdc_debug
+-rw-rw---- root     root            0 2010-01-01 08:00 msdc_help
+-rw-rw---- root     radio           0 2010-01-01 08:00 msdc_tune
+-rw-rw---- root     radio           0 2010-01-01 08:00 msdc_tune_flag
+dr-xr-xr-x root     root              2010-01-01 08:00 mt_hotplug
+dr-xr-xr-x root     root              2010-01-01 08:00 mt_pmic
+dr-xr-xr-x root     root              2010-01-01 08:00 mt_power_gs
+-r--r--r-- root     root            0 2010-01-01 08:00 mtd
+dr-xr-xr-x root     root              2010-01-01 08:00 mtk_battery_cmd
+dr-xr-xr-x root     root              2010-01-01 08:00 mtk_mdm_txpwr
+dr-xr-xr-x root     root              2010-01-01 08:00 mtk_sched
+dr-xr-xr-x root     root              2010-01-01 08:00 mtkcooler
+dr-xr-xr-x root     root              2010-01-01 08:00 mtktsAP
+dr-xr-xr-x root     root              2010-01-01 08:00 mtktsabb
+dr-xr-xr-x root     root              2010-01-01 08:00 mtktsbattery
+dr-xr-xr-x root     root              2010-01-01 08:00 mtktsbuck
+dr-xr-xr-x root     root              2010-01-01 08:00 mtktscpu
+dr-xr-xr-x root     root              2010-01-01 08:00 mtktspa
+dr-xr-xr-x root     root              2010-01-01 08:00 mtktspmic
+dr-xr-xr-x root     root              2010-01-01 08:00 mtktz
+dr-xr-xr-x root     root              2010-01-01 08:00 mtprof
+lrwxrwxrwx root     root              2010-01-01 08:00 net -> self/net
+-r--r--r-- root     root            0 2010-01-01 08:00 pagetypeinfo
+-r--r--r-- root     root            0 2010-01-01 08:00 partitions
+dr-xr-xr-x root     root              2010-01-01 08:00 pm_init
+dr-xr-xr-x root     root              2010-01-01 08:00 ptp
+-r--r--r-- root     root            0 2010-01-01 08:00 rid
+-r--r--r-- root     root            0 2010-01-01 08:00 sched_debug
+-r--r--r-- root     root            0 2010-01-01 08:00 schedstat
+dr-xr-xr-x root     root              2010-01-01 08:00 scsi
+-rw------- root     root            0 2010-01-01 08:00 sd_upgrade
+lrwxrwxrwx root     root              2010-01-01 08:00 self -> 1840
+-r--r--r-- root     root            0 2010-01-01 08:00 slt_result
+-r--r--r-- root     root            0 2010-01-01 08:00 softirqs
+-r--r--r-- root     root            0 2010-01-01 08:00 stat
+-r--r--r-- root     root            0 2010-01-01 08:00 swaps
+dr-xr-xr-x root     root              2010-01-01 08:00 sys
+-r--r--r-- root     root            0 2010-01-01 08:00 sysram
+-r--r--r-- root     root            0 2010-01-01 08:00 sysram_flag
+-r--r--r-- root     root            0 2010-01-01 08:00 timer_list
+dr-xr-xr-x root     root              2010-01-01 08:00 tty
+dr-xr-xr-x root     root              2010-01-01 08:00 uid_stat
+-r--r--r-- root     root            0 2010-01-01 08:00 uptime
+-r--r--r-- root     root            0 2010-01-01 08:00 version
+-r--r----- root     log             0 2010-01-01 08:00 vmallocinfo
+-r--r--r-- root     root            0 2010-01-01 08:00 vmstat
+-rw-rw---- root     root            0 2010-01-01 08:00 wdk
+dr-xr-xr-x root     root              2010-01-01 08:00 wmt_tm
+dr-xr-xr-x root     root              2010-01-01 08:00 xlog
+-r--r--r-- root     root            0 2010-01-01 08:00 zoneinfo
+-r--r--r-- root     root            0 2010-01-01 08:00 zraminfo

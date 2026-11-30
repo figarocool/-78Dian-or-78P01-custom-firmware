@@ -1,0 +1,11 @@
+wlan_mt 630503 0 - Live 0x00000000
+mtk_wmt_wifi_soc 2479 0 - Live 0x00000000
+mtk_fm_drv 138400 0 - Live 0x00000000
+mtk_stp_gps_soc 37864 0 - Live 0x00000000
+mtk_stp_bt_soc 40391 0 - Live 0x00000000
+mtk_stp_wmt_soc 486860 3 wlan_mt,mtk_stp_gps_soc, Live 0x00000000
+mali 121259 45 - Live 0x00000000
+exfat_fs 17642 0 - Live 0x00000000
+exfat_core 78416 1 exfat_fs, Live 0x00000000
+ntfs 242621 0 - Live 0x00000000
+cifs 241816 0 - Live 0x00000000

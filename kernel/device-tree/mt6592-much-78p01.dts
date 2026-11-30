@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+
+#include "mt6592.dtsi"
+#include <dt-bindings/phy/phy.h>
+
+/ {
+	model = "MUCH Snail 78P01";
+	compatible = "much,78p01", "mediatek,mt6592";
+
+	aliases {
+		serial0 = &uart0;
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * Stock LK/preloader leaves the FL11280 MIPI-DSI panel active
+		 * at 0xff300000 in 16-bit RGB565 (720x1280, stride 1440).
+		 */
+		framebuffer@ff300000 {
+			compatible = "simple-framebuffer";
+			reg = <0xff300000 0x00d00000>;
+			width = <720>;
+			height = <1280>;
+			stride = <1440>;
+			format = "r5g6b5";
+			status = "okay";
+		};
+	};
+
+	/*
+	 * Physical RAM banks confirmed from /proc/iomem on live stock 3.4.39:
+	 *   0x80000000-0xfbffffff (1984 MiB) System RAM
+	 *   0xfc000000-0xfd7fffff (24 MiB)   reserved carveout (omitted from RAM)
+	 *   0xfd800000-0xff1fffff (26 MiB)   System RAM
+	 *   0xff200000-0xff2fffff (1 MiB)    reserved gap
+	 *   0xff300000-0xffffffff (13 MiB)   mtkfb.0 framebuffer
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x7c000000>,
+		      <0xfd800000 0x01a00000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* Private Linux allocation until the stock MD1 boot handshake is ported. */
+		md1-staging {
+			size = <0x01800000>;
+			alignment = <0x02000000>;
+			alloc-ranges = <0x88000000 0x20000000>;
+			no-map;
+		};
+
+		fb_reserved: framebuffer@ff300000 {
+			reg = <0xff300000 0x00d00000>;
+			no-map;
+		};
+	};
+
+	watchdog: watchdog@10007000 {
+		compatible = "mediatek,mt6589-wdt";
+		reg = <0x10007000 0x100>;
+		status = "okay";
+	};
+
+	i2c_clk: dummy136m {
+		compatible = "fixed-clock";
+		clock-frequency = <136500000>;
+		#clock-cells = <0>;
+	};
+
+	i2c0: i2c@11007000 {
+		compatible = "mediatek,mt6589-i2c";
+		reg = <0x11007000 0x70>,
+		      <0x11000200 0x80>;
+		interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_LOW>;
+		clock-div = <16>;
+		clocks = <&i2c_clk>, <&i2c_clk>;
+		clock-names = "main", "dma";
+		clock-frequency = <100000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	i2c1: i2c@11008000 {
+		compatible = "mediatek,mt6589-i2c";
+		reg = <0x11008000 0x70>,
+		      <0x11000280 0x80>;
+		interrupts = <GIC_SPI 77 IRQ_TYPE_LEVEL_LOW>;
+		clock-div = <16>;
+		clocks = <&i2c_clk>, <&i2c_clk>;
+		clock-names = "main", "dma";
+		clock-frequency = <100000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	i2c2: i2c@11009000 {
+		compatible = "mediatek,mt6589-i2c";
+		reg = <0x11009000 0x70>,
+		      <0x11000300 0x80>;
+		interrupts = <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>;
+		clock-div = <16>;
+		clocks = <&i2c_clk>, <&i2c_clk>;
+		clock-names = "main", "dma";
+		clock-frequency = <100000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	msdc_clk: dummy200m {
+		compatible = "fixed-clock";
+		clock-frequency = <200000000>;
+		#clock-cells = <0>;
+	};
+
+	reg_3v3: regulator-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vmmc-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	reg_1v8: regulator-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "vqmmc-1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
+
+	mmc0: mmc@11230000 {
+		compatible = "mediatek,mt2701-mmc";
+		reg = <0x11230000 0x1000>;
+		interrupts = <GIC_SPI 71 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&msdc_clk>, <&i2c_clk>;
+		clock-names = "source", "hclk";
+		bus-width = <8>;
+		max-frequency = <52000000>;
+		cap-mmc-highspeed;
+		non-removable;
+		no-sd;
+		no-sdio;
+		vmmc-supply = <&reg_3v3>;
+		vqmmc-supply = <&reg_1v8>;
+		status = "okay";
+	};
+
+	mmc1: mmc@11240000 {
+		compatible = "mediatek,mt2701-mmc";
+		reg = <0x11240000 0x1000>;
+		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&msdc_clk>, <&i2c_clk>;
+		clock-names = "source", "hclk";
+		bus-width = <4>;
+		max-frequency = <50000000>;
+		cap-sd-highspeed;
+		broken-cd;
+		no-mmc;
+		no-sdio;
+		vmmc-supply = <&reg_3v3>;
+		vqmmc-supply = <&reg_3v3>;
+		status = "okay";
+	};
+
+	usb48_clk: dummy48m {
+		compatible = "fixed-clock";
+		clock-frequency = <48000000>;
+		#clock-cells = <0>;
+	};
+
+	u2phy: t-phy@11210000 {
+		compatible = "mediatek,mt2701-tphy",
+			     "mediatek,generic-tphy-v1";
+		reg = <0x11210000 0x700>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		status = "okay";
+
+		u2port0: usb-phy@11210800 {
+			reg = <0x11210800 0x100>;
+			clocks = <&usb48_clk>;
+			clock-names = "ref";
+			#phy-cells = <1>;
+			status = "okay";
+		};
+	};
+
+	usb0: usb@11200000 {
+		compatible = "mediatek,mt2701-musb", "mediatek,mtk-musb";
+		reg = <0x11200000 0x1000>;
+		interrupts = <GIC_SPI 64 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "mc";
+		phys = <&u2port0 PHY_TYPE_USB2>;
+		dr_mode = "peripheral";
+		clocks = <&i2c_clk>, <&i2c_clk>, <&usb48_clk>;
+		clock-names = "main", "mcu", "univpll";
+		status = "okay";
+	};
+	mfg_clk: dummy700m {
+		compatible = "fixed-clock";
+		clock-frequency = <700000000>;
+		#clock-cells = <0>;
+	};
+
+	/* MT6592 AFE (audio front end) + internal SRAM; codec MT6322 via PMIC_WRAP */
+	afe: audio-controller@11220000 {
+		compatible = "much,mt6592-afe";
+		reg = <0x11220000 0x1000>, <0x11221000 0x4000>;
+		status = "okay";
+	};
+
+	/* ARM Mali-450 MP4 GPU (replaces proprietary mali.ko via mainline DRM Lima!) */
+	gpu: gpu@13040000 {
+		compatible = "arm,mali-450";
+		reg = <0x13040000 0x20000>;
+		interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 203 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 204 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 205 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 206 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 207 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 208 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 209 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 210 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 211 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 212 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "gp", "gpmmu",
+				  "pp0", "ppmmu0",
+				  "pp1", "ppmmu1",
+				  "pp2", "ppmmu2",
+				  "pp3", "ppmmu3",
+				  "pp";
+		clocks = <&mfg_clk>, <&mfg_clk>;
+		clock-names = "bus", "core";
+		status = "okay";
+	};
+
+	/* MT6592 CONNSYS Internal Wi-Fi AHB HIF (WF_HIF_IRQ_ID = 250 -> GIC_SPI 218) */
+	connsys_wifi: wifi@180f0000 {
+		compatible = "mediatek,mt6592-wifi";
+		reg = <0x180f0000 0x10000>;
+		interrupts = <GIC_SPI 218 IRQ_TYPE_LEVEL_LOW>;
+		status = "okay";
+	};
+};
+
+&uart0 {
+	status = "okay";
+};

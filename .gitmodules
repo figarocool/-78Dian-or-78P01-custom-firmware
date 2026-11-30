@@ -1,0 +1,3 @@
+[submodule "drivers/mt6592-connsys-src"]
+	path = drivers/mt6592-connsys-src
+	url = https://github.com/tpruvot/MT6592-KK-KERNEL.git

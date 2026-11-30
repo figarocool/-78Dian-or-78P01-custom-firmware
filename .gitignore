@@ -1,0 +1,64 @@
+# --- Non pubblicati: firmware e dati del telefono ---
+# Firmware stock MediaTek/Much (proprietario): va estratto in locale, vedi README
+/firmware/
+/work/
+# Backup del telefono (nvram, pro_info: IMEI e dati personali)
+/backup-device/
+# SP Flash Tool (binari MediaTek) e copie delle immagini stock
+/tools/spflash/
+# Immagini generate (contengono firmware radio/Wi-Fi proprietari)
+/release/*.img
+# Binari stock (moduli, librerie, firmware periferiche)
+/drivers/hw/
+/drivers/vendor/
+/drivers/modules/
+/drivers/firmware/
+/drivers/live-stock/*.so
+/drivers/live-stock/*.ko
+/drivers/live-stock/lib-hw/
+/drivers/live-stock/vendor-lib-hw/
+/drivers/live-stock/modules/
+/drivers/live-stock/egl/
+
+# --- Rigenerabili / scaricati ---
+/kernel/src-6.18/
+/kernel/build-6.18/
+/kernel/device-tree/*.dtb
+/sdk/sysroot-armv7/
+/sdk/apk-cache/
+/emu/ppsspp/
+/emu/build-*/
+/emu/SDL2-*/
+/emu/sdl2-install/
+/emu/test/build/
+/ui/test/build/
+/modem/linux/build/
+/qemu/tools/
+/qemu/root/
+/qemu/zImage
+/qemu/initramfs.gz
+
+# --- Prodotti di compilazione ---
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+*.a
+modules.order
+Module.symvers
+*.elf
+__pycache__/
+*.pyc
+
+# Binari proprietari (Mali/EGL stock) e sorgenti scaricati
+/drivers/egl/
+/drivers/*.so
+/emu/*.tar.gz
+# Immagini del prototipo HTML di origine non verificata
+/ui/immagini/*.jpg
+
+# Script e configurazioni Android stock (riferimento locale)
+/drivers/avvio/
+/drivers/config/

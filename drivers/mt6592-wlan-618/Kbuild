@@ -1,0 +1,79 @@
+# Linux 6.18.37 Kbuild for MT6592 CONNSYS wlan_mt (STA cfg80211)
+MODULE_NAME := wlan_mt
+
+ccflags-y += -DLINUX -DMT6628 -D_HIF_SDIO=1 -DDBG=0
+ccflags-y += -DCFG_SUPPORT_WAPI=0 -DCFG_SUPPORT_XLOG=0 -DCFG_SUPPORT_AEE=0
+ccflags-y += -DCFG_SUPPORT_HOTSPOT_2_0=0 -DCFG_HS20_DEBUG=0 -DCFG_ENABLE_GTK_FRAME_FILTER=0
+ccflags-y += -DCFG_ENABLE_WIFI_DIRECT=0 -DCFG_ENABLE_BT_OVER_WIFI=0
+ccflags-y += -DCFG_SUPPORT_WEXT=0
+ccflags-y += -include $(src)/include/mt6592_618_compat.h
+ccflags-y += -I$(src)/os -I$(src)/os/linux/include -I$(src)/os/linux/hif/ahb/include
+ccflags-y += -I$(src)/include -I$(src)/include/nic -I$(src)/include/mgmt
+ccflags-y += -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable
+ccflags-y += -Wno-misleading-indentation -Wno-format -Wno-pointer-sign
+ccflags-y += -Wno-enum-conversion -Wno-incompatible-pointer-types-discards-qualifiers
+ccflags-y += -Wno-implicit-fallthrough -Wno-parentheses-equality -Wno-tautological-compare
+ccflags-y += -Wno-string-plus-int -Wno-switch -Wno-sometimes-uninitialized -Wno-uninitialized
+ccflags-y += -Wno-array-bounds -Wno-frame-larger-than -Wno-date-time
+
+obj-m += $(MODULE_NAME).o
+
+COMMON_DIR := common/
+OS_DIR     := os/linux/
+HIF_DIR    := os/linux/hif/ahb/
+NIC_DIR    := nic/
+MGMT_DIR   := mgmt/
+
+COMMON_OBJS := \
+	$(COMMON_DIR)dump.o \
+	$(COMMON_DIR)wlan_lib.o \
+	$(COMMON_DIR)wlan_oid.o
+
+NIC_OBJS := \
+	$(NIC_DIR)nic.o \
+	$(NIC_DIR)nic_tx.o \
+	$(NIC_DIR)nic_rx.o \
+	$(NIC_DIR)nic_pwr_mgt.o \
+	$(NIC_DIR)cmd_buf.o \
+	$(NIC_DIR)que_mgt.o \
+	$(NIC_DIR)nic_cmd_event.o
+
+OS_OBJS := \
+	$(OS_DIR)gl_init.o \
+	$(OS_DIR)gl_kal.o \
+	$(OS_DIR)gl_rst.o \
+	$(OS_DIR)gl_cfg80211.o \
+	$(OS_DIR)platform.o \
+	$(OS_DIR)mt6592_wmt_bridge.o
+
+MGMT_OBJS := \
+	$(MGMT_DIR)ais_fsm.o \
+	$(MGMT_DIR)aaa_fsm.o \
+	$(MGMT_DIR)assoc.o \
+	$(MGMT_DIR)auth.o \
+	$(MGMT_DIR)bss.o \
+	$(MGMT_DIR)cnm.o \
+	$(MGMT_DIR)cnm_timer.o \
+	$(MGMT_DIR)cnm_mem.o \
+	$(MGMT_DIR)hem_mbox.o \
+	$(MGMT_DIR)mib.o \
+	$(MGMT_DIR)privacy.o \
+	$(MGMT_DIR)rate.o \
+	$(MGMT_DIR)rlm.o \
+	$(MGMT_DIR)rlm_domain.o \
+	$(MGMT_DIR)rlm_obss.o \
+	$(MGMT_DIR)rlm_protection.o \
+	$(MGMT_DIR)rsn.o \
+	$(MGMT_DIR)saa_fsm.o \
+	$(MGMT_DIR)scan.o \
+	$(MGMT_DIR)scan_fsm.o \
+	$(MGMT_DIR)sec_fsm.o \
+	$(MGMT_DIR)swcr.o \
+	$(MGMT_DIR)roaming_fsm.o
+
+HIF_OBJS := \
+	$(HIF_DIR)arm.o \
+	$(HIF_DIR)ahb.o \
+	$(HIF_DIR)ahb_pdma.o
+
+$(MODULE_NAME)-objs := $(COMMON_OBJS) $(NIC_OBJS) $(OS_OBJS) $(HIF_OBJS) $(MGMT_OBJS)

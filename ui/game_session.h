@@ -1,0 +1,387 @@
+/*
+ * Game session for PBPX (SDK) and PPSSPP games.
+ *
+ * The firmware stays in control while a game runs:
+ *  - the phone buttons and analog stick are forwarded to a virtual gamepad
+ *    (/dev/uinput), because Linux has no keypad driver for the 78P01 and the
+ *    buttons are only readable from GPIO here;
+ *  - HOME is never forwarded: it pauses the game (SIGSTOP) and shows the
+ *    PSP-style "quit game?" dialog drawn by the firmware;
+ *  - PPSSPP is started with its own GUI unreachable: no pause/back mapping,
+ *    --pause-menu-exit so the process ends when the game ends, and its
+ *    settings rewritten before every launch.
+ */
+#ifndef GAME_SESSION_H
+#define GAME_SESSION_H
+
+/* Linux input codes (include/uapi/linux/input-event-codes.h) */
+#define GS_EV_SYN 0x00
+#define GS_EV_KEY 0x01
+#define GS_EV_ABS 0x03
+#define GS_ABS_X 0x00
+#define GS_ABS_Y 0x01
+#define GS_BTN_SOUTH 0x130
+#define GS_BTN_EAST 0x131
+#define GS_BTN_NORTH 0x133
+#define GS_BTN_WEST 0x134
+#define GS_BTN_TL 0x136
+#define GS_BTN_TR 0x137
+#define GS_BTN_SELECT 0x13a
+#define GS_BTN_START 0x13b
+#define GS_BTN_DPAD_UP 0x220
+#define GS_BTN_DPAD_DOWN 0x221
+#define GS_BTN_DPAD_LEFT 0x222
+#define GS_BTN_DPAD_RIGHT 0x223
+
+/* uinput ioctls, ARM 32-bit encoding */
+#define GS_UI_SET_EVBIT 0x40045564
+#define GS_UI_SET_KEYBIT 0x40045565
+#define GS_UI_SET_ABSBIT 0x40045567
+#define GS_UI_DEV_CREATE 0x5501
+#define GS_UI_DEV_DESTROY 0x5502
+
+#define GS_PIN_HOME 3
+
+/* Phone GPIO -> gamepad button. The SDL3 evdev mapping turns these into
+ * PSP buttons through the controls.ini written by gs_write_ppsspp_config(). */
+typedef struct { int pin; int code; } gs_button_t;
+static const gs_button_t gs_buttons[] = {
+    { 114, GS_BTN_DPAD_UP },  { 82, GS_BTN_DPAD_DOWN },
+    { 83, GS_BTN_DPAD_LEFT }, { 81, GS_BTN_DPAD_RIGHT },
+    { 167, GS_BTN_SOUTH },    /* Croce */
+    { 92, GS_BTN_EAST },      /* Cerchio */
+    { 168, GS_BTN_WEST },     /* Quadrato (as in the SMS editor) */
+    { 5, GS_BTN_NORTH },      /* Triangolo */
+    { 117, GS_BTN_TL },       /* L */
+    { 118, GS_BTN_TR },       /* R */
+    { 11, GS_BTN_START },     /* START */
+    { 74, GS_BTN_SELECT },    /* SELECT: only free GPIO left, to confirm on the phone */
+};
+#define GS_NBUTTONS ((int)(sizeof(gs_buttons) / sizeof(gs_buttons[0])))
+
+static int gs_pressed(int pin) {
+    return gpio_base && (uint8_t)gpio_read_raw(pin) != idle_gpio[pin];
+}
+
+typedef struct {
+    uint32_t sec, usec;
+    uint16_t type, code;
+    int32_t value;
+} gs_input_event_t;
+
+static void gs_emit(int ufd, int type, int code, int value) {
+    gs_input_event_t ev = { 0, 0, (uint16_t)type, (uint16_t)code, value };
+    sc3(4, ufd, (long)&ev, sizeof(ev));
+}
+
+/* Legacy uinput setup: write struct uinput_user_dev, then UI_DEV_CREATE. */
+static int gs_pad_create(void) {
+    int ufd = (int)sc3(5, (long)"/dev/uinput", 2 | 04000 /* O_RDWR|O_NONBLOCK */, 0);
+    if (ufd < 0) return -1;
+    sc3(54, ufd, GS_UI_SET_EVBIT, GS_EV_KEY);
+    sc3(54, ufd, GS_UI_SET_EVBIT, GS_EV_ABS);
+    for (int i = 0; i < GS_NBUTTONS; i++) sc3(54, ufd, GS_UI_SET_KEYBIT, gs_buttons[i].code);
+    sc3(54, ufd, GS_UI_SET_ABSBIT, GS_ABS_X);
+    sc3(54, ufd, GS_UI_SET_ABSBIT, GS_ABS_Y);
+
+    struct {
+        char name[80];
+        uint16_t bustype, vendor, product, version;
+        uint32_t ff_effects_max;
+        int32_t absmax[64], absmin[64], absfuzz[64], absflat[64];
+    } dev;
+    uint8_t *raw = (uint8_t *)&dev;
+    for (unsigned i = 0; i < sizeof(dev); i++) raw[i] = 0;
+    const char *name = "78P01 PSP Pad";
+    for (int i = 0; name[i]; i++) dev.name[i] = name[i];
+    dev.bustype = 0x06; /* BUS_VIRTUAL */
+    dev.vendor = 0x7801;
+    dev.product = 0x0001;
+    dev.version = 1;
+    dev.absmax[GS_ABS_X] = dev.absmax[GS_ABS_Y] = 255;
+    dev.absflat[GS_ABS_X] = dev.absflat[GS_ABS_Y] = 16;
+    if (sc3(4, ufd, (long)&dev, sizeof(dev)) != (long)sizeof(dev) ||
+        sc3(54, ufd, GS_UI_DEV_CREATE, 0) < 0) {
+        sc1(6, ufd);
+        return -1;
+    }
+    return ufd;
+}
+
+static void gs_pad_destroy(int ufd) {
+    if (ufd < 0) return;
+    sc3(54, ufd, GS_UI_DEV_DESTROY, 0);
+    sc1(6, ufd);
+}
+
+static uint8_t gs_state[GS_NBUTTONS];
+static int gs_ax = 128, gs_ay = 128;
+
+static void gs_pad_sync(int ufd, int release_all) {
+    if (ufd < 0) return;
+    int changed = 0;
+    for (int i = 0; i < GS_NBUTTONS; i++) {
+        uint8_t v = release_all ? 0 : (uint8_t)gs_pressed(gs_buttons[i].pin);
+        if (v != gs_state[i]) {
+            gs_state[i] = v;
+            gs_emit(ufd, GS_EV_KEY, gs_buttons[i].code, v);
+            changed = 1;
+        }
+    }
+    int ax = 128, ay = 128;
+    if (!release_all && hw_joy_ok) {
+        int rx = auxadc_read_ch(0), ry = auxadc_read_ch(1);
+        if (rx >= 0 && ry >= 0) {
+            ax = 128 + (rx >> 4) - hw_joy_cx;
+            ay = 128 + (ry >> 4) - hw_joy_cy;
+            if (ax < 0) ax = 0; else if (ax > 255) ax = 255;
+            if (ay < 0) ay = 0; else if (ay > 255) ay = 255;
+        }
+    }
+    if (ax != gs_ax) { gs_ax = ax; gs_emit(ufd, GS_EV_ABS, GS_ABS_X, ax); changed = 1; }
+    if (ay != gs_ay) { gs_ay = ay; gs_emit(ufd, GS_EV_ABS, GS_ABS_Y, ay); changed = 1; }
+    if (changed) gs_emit(ufd, GS_EV_SYN, 0, 0);
+}
+
+/* Waits for a press of one of the given pins; returns it. */
+static int gs_wait_press(const int *pins, int n) {
+    uint8_t prev[8];
+    for (int i = 0; i < n; i++) prev[i] = (uint8_t)gs_pressed(pins[i]);
+    for (;;) {
+        wdt_disarm_and_kick();
+        mt6592_audio_pump();
+        hw_vibrate_tick();
+        for (int i = 0; i < n; i++) {
+            uint8_t v = (uint8_t)gs_pressed(pins[i]);
+            if (v && !prev[i]) return pins[i];
+            prev[i] = v;
+        }
+        sleep_ms(15);
+    }
+}
+
+/* PSP-style two-choice dialog drawn by the firmware while the game is frozen.
+ * Returns the chosen option (0/1), or -1 for Cerchio/HOME. */
+static int gs_dialog(int fbfd, uint16_t *fb, const uint16_t *bg, const char *title,
+                     const char *line, const char *opt0, const char *opt1, int sel) {
+    int saved_portrait = is_portrait;
+    is_portrait = 0;
+    static const int pins[] = { 83, 81, 167, 92, GS_PIN_HOME };
+    int result = -2;
+    while (result == -2) {
+        for (int i = 0; i < PW * PH; i++) frame_buf[i] = bg ? bg[i] : 0;
+        fill_rect(frame_buf, 0, 0, LW, LH, 0, 0, 0, 150);
+        fill_rect(frame_buf, 0, 280, LW, 2, 255, 255, 255, 160);
+        fill_rect(frame_buf, 0, 440, LW, 2, 255, 255, 255, 160);
+        int tl = 0; while (title[tl]) tl++;
+        draw_text(frame_buf, LW / 2 - tl * 6, 300, title, 2, 255, 255, 255, 255);
+        if (line) { int ll = 0; while (line[ll]) ll++; draw_text(frame_buf, LW / 2 - ll * 9, 330, line, 3, 255, 255, 255, 255); }
+        const char *lbl[2] = { opt0, opt1 };
+        for (int i = 0; i < 2; i++) {
+            if (!lbl[i]) continue;
+            int n = 0; while (lbl[i][n]) n++;
+            int w = n * 12 + 40, x = opt1 ? (i == 0 ? LW / 2 - 40 - w : LW / 2 + 40) : LW / 2 - w / 2;
+            if (i == sel) fill_rect(frame_buf, x, 380, w, 40, 255, 255, 255, 70);
+            draw_text(frame_buf, x + 20, 393, lbl[i], 2, 255, 255, 255, i == sel ? 255 : 150);
+        }
+        draw_text(frame_buf, LW / 2 - 22 * 6, 660, "X CONFERMA   O ANNULLA", 2, 220, 230, 240, 220);
+        blit_fb(fbfd, fb);
+        int p = gs_wait_press(pins, 5);
+        if ((p == 83 || p == 81) && opt1) { sel = !sel; audio_play_xmb_click(); }
+        else if (p == 167) { result = sel; audio_play_xmb_confirm(); }
+        else if (p == 92 || p == GS_PIN_HOME) { result = -1; audio_play_xmb_back(); }
+    }
+    is_portrait = saved_portrait;
+    return result;
+}
+
+/* Incoming call. The modem layer writes the caller's number to this file when
+ * MD1 reports RING; until the radio boots it is the only (test) source. */
+#define GS_CALL_FILE "/tmp/chiamata-in-arrivo"
+static int gs_call_pending(char *num, int cap) {
+    int fd = (int)sc3(5, (long)GS_CALL_FILE, 0, 0);
+    if (fd < 0) return 0;
+    long n = sc3(3, fd, (long)num, cap - 1);
+    sc1(6, fd);
+    sc1(10, (long)GS_CALL_FILE); /* unlink */
+    if (n < 0) n = 0;
+    while (n > 0 && (num[n - 1] == '\n' || num[n - 1] == '\r')) n--;
+    num[n] = 0;
+    if (!n) { const char *u = "SCONOSCIUTO"; int i = 0; for (; u[i] && i < cap - 1; i++) num[i] = u[i]; num[i] = 0; }
+    return 1;
+}
+
+/* Freeze the game and take the screen back. PPSSPP holds DRM master: it is asked
+ * (SIGUSR1) to drop it and stop itself; fbdev is then put back on the display. */
+static int gs_freeze(long pid, int drm, int fbfd, int *status) {
+    if (drm) {
+        sc3(37, pid, 10 /* SIGUSR1 */, 0);
+        int stopped = 0;
+        for (int t = 0; t < 100 && !stopped; t++) {
+            long r = sc4(114, pid, (long)status, 1 | 2 /* WNOHANG|WUNTRACED */, 0);
+            if (r == pid) { if ((*status & 0xff) != 0x7f) return 0; stopped = 1; }
+            else sleep_ms(10);
+        }
+        if (!stopped) sc3(37, pid, 19 /* SIGSTOP */, 0);
+        fb_take_display(fbfd);
+    } else {
+        sc3(37, pid, 19 /* SIGSTOP */, 0);
+    }
+    return 1;
+}
+
+static void gs_resume(long pid) {
+    /* The button that closed the dialog must not reach the game. */
+    for (int t = 0; t < 300; t++) {
+        int held = gs_pressed(GS_PIN_HOME);
+        for (int i = 0; i < GS_NBUTTONS; i++) held |= gs_pressed(gs_buttons[i].pin);
+        if (!held) break;
+        wdt_disarm_and_kick();
+        sleep_ms(10);
+    }
+    sc3(37, pid, 18 /* SIGCONT */, 0);
+}
+
+static void gs_end(long pid, int *status) {
+    /* Polite stop first so PPSSPP can finish writing SAVEDATA. */
+    sc3(37, pid, 15 /* SIGTERM */, 0);
+    sc3(37, pid, 18 /* SIGCONT */, 0);
+    for (int t = 0; t < 300; t++) {
+        if (sc4(114, pid, (long)status, 1, 0) == pid) return;
+        sleep_ms(10);
+    }
+    sc3(37, pid, 9 /* SIGKILL */, 0);
+    sc4(114, pid, (long)status, 0, 0);
+}
+
+/* Returns 1 if the game must be closed. */
+static int gs_call_flow(int fbfd, uint16_t *fb, const uint16_t *bg, const char *num) {
+    hw_vibrate_pulse(40); /* stopped by hw_vibrate_tick() in gs_wait_press */
+    audio_play_xmb_confirm();
+    int a = gs_dialog(fbfd, fb, bg, "CHIAMATA IN ARRIVO", num, "RISPONDI", "RIFIUTA", 0);
+    if (a != 0) return 0; /* rejected: straight back to the game */
+    gs_dialog(fbfd, fb, bg, "IN CHIAMATA", num, "RIAGGANCIA", (const char *)0, 0);
+    return gs_dialog(fbfd, fb, bg, "RIPRENDERE IL GIOCO?", (const char *)0, "SI", "NO", 0) == 1;
+}
+
+static void gs_mkdir_p(char *path) {
+    for (char *p = path + 1; *p; p++) {
+        if (*p == '/') { *p = 0; sc3(39, (long)path, 0755, 0); *p = '/'; }
+    }
+    sc3(39, (long)path, 0755, 0);
+}
+
+static int gs_is_dir(const char *path) {
+    int fd = (int)sc3(5, (long)path, 0200000 /* O_DIRECTORY */, 0);
+    if (fd < 0) return 0;
+    sc1(6, fd);
+    return 1;
+}
+
+/* Memory stick seen by PPSSPP: the same folders the XMB lists (SAVEDATA...). */
+static const char *gs_memstick(void) {
+    if (gs_is_dir("/mnt/internal/media/0")) return "/mnt/internal/media/0";
+    if (gs_is_dir("/mnt/sdcard")) return "/mnt/sdcard";
+    return "/persist/apps/ppsspp";
+}
+
+/* Rewritten before every launch, so changes made elsewhere never stick.
+ * Codes from PPSSPP SDL/SDLJoystick.cpp: south=BUTTON_2(189), east=3(190),
+ * west=4(191), north=1(188), right shoulder=5(192), left shoulder=6(193),
+ * start=10(197), back=9(196); pad 0 is device 10; analog axis codes are
+ * 4000 + axis*2 + (negative ? 1 : 0). Unlisted actions (Pause, Rewind,
+ * save state keys...) stay unmapped, so the PPSSPP menu is unreachable. */
+static void gs_write_ppsspp_config(const char *ms) {
+    char dir[96], path[128];
+    str_cat_path(dir, sizeof(dir), ms, "PSP/SYSTEM");
+    gs_mkdir_p(dir);
+    str_cat_path(dir, sizeof(dir), ms, "PSP/SAVEDATA");
+    gs_mkdir_p(dir);
+    str_cat_path(path, sizeof(path), ms, "PSP/SYSTEM/controls.ini");
+    write_file_str(path,
+        "[ControlMapping]\n"
+        "Up = 10-19\nDown = 10-20\nLeft = 10-21\nRight = 10-22\n"
+        "Cross = 10-189\nCircle = 10-190\nSquare = 10-191\nTriangle = 10-188\n"
+        "L = 10-193\nR = 10-192\nStart = 10-197\nSelect = 10-196\n"
+        "An.Up = 10-4003\nAn.Down = 10-4002\nAn.Left = 10-4001\nAn.Right = 10-4000\n");
+    /* Merged over ppsspp.ini at every start (--appendconfig). Tuned for the
+     * Cortex-A7 + Mali-450: native PSP resolution, GPU transform, no frameskip.
+     * The 720x1280 panel is portrait, so the game image is rotated on the GPU,
+     * clockwise like the XMB landscape mode (4 = ROTATION_LOCKED_VERTICAL180). */
+    write_file_str("/tmp/ppsspp-78p01.ini",
+        "[General]\nFirstRun = False\nCheckForNewVersion = False\n"
+        "[Control]\nShowTouchControls = False\n"
+        "[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nFrameSkip = 0\n"
+        "HardwareTransform = True\nMultiSampleLevel = 0\nAnisotropyLevel = 0\n"
+        "[DisplayLayout.Portrait]\nInternalScreenRotation = 4\nRotateControlsWithScreen = False\n"
+        "DisplayStretch = False\nDisplayIntegerScale = False\nDisplayScale = 1.000000\n"
+        "DisplayOffsetX = 0.500000\nDisplayOffsetY = 0.500000\n");
+}
+
+static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game) {
+    const char *ms = game ? gs_memstick() : (const char *)0;
+    if (ms) gs_write_ppsspp_config(ms);
+    char msenv[128];
+    str_cat_path(msenv, sizeof(msenv), "PSPPHONE_MEMSTICK=", ms ? ms : "");
+    /* str_cat_path joins with '/': drop it after '='. */
+    for (int i = 0; msenv[i]; i++) if (msenv[i] == '=' && msenv[i + 1] == '/' && msenv[i + 2] == '/') {
+        for (int j = i + 1; msenv[j]; j++) msenv[j] = msenv[j + 1]; break; }
+
+    long pid = sc1(2, 0); /* fork */
+    if (pid == 0) {
+        const char *ppsspp_argv[] = { exe, "--fullscreen", "--pause-menu-exit",
+                                      "--appendconfig=/tmp/ppsspp-78p01.ini", game, (const char *)0 };
+        const char *native_argv[] = { exe, (const char *)0 };
+        const char *envp[] = {
+            "HOME=/persist",
+            "PSPPHONE_KIOSK=1",
+            msenv,
+            "LD_LIBRARY_PATH=/system/lib",
+            "LIBGL_DRIVERS_PATH=/system/lib/dri",
+            "GBM_BACKENDS_PATH=/system/lib/gbm",
+            "MESA_SHADER_CACHE_DIR=/persist/apps/ppsspp/shader-cache",
+            "SDL_VIDEODRIVER=kmsdrm",
+            "SDL_AUDIODRIVER=alsa",
+            /* default -> plug -> card 0 device 0 (AFE DL1); see tools/build_firmware.py */
+            "ALSA_CONFIG_PATH=/system/share/alsa/pspphone.conf",
+            (const char *)0
+        };
+        sc3(11, (long)exe, (long)(game ? ppsspp_argv : native_argv), (long)envp); /* execve */
+        sc1(248, 127);
+    }
+    if (pid < 0) { launch_msg = "AVVIO GIOCO NON RIUSCITO"; return; }
+
+    int drm = game != (const char *)0; /* PPSSPP draws through DRM, SDK games through fb0 */
+    int ufd = game ? gs_pad_create() : -1; /* SDK games read the GPIO themselves */
+    for (int i = 0; i < GS_NBUTTONS; i++) gs_state[i] = 0;
+    gs_ax = gs_ay = 128;
+    static uint16_t shot[PW * PH];
+    int home_prev = gs_pressed(GS_PIN_HOME), status = 0, tick = 0;
+    char num[32];
+    for (;;) {
+        if (sc4(114, pid, (long)&status, 1 /* WNOHANG */, 0) == pid) break;
+        if ((++tick & 63) == 0) wdt_disarm_and_kick();
+        int home = gs_pressed(GS_PIN_HOME);
+        int call = (tick & 15) == 0 && gs_call_pending(num, sizeof(num));
+        if ((home && !home_prev) || call) {
+            gs_pad_sync(ufd, 1);
+            if (!gs_freeze(pid, drm, fbfd, &status)) break; /* game exited meanwhile */
+            /* SDK games draw in fb0: keep their frame behind the dialog. */
+            const uint16_t *bg = (const uint16_t *)0;
+            if (!drm && fb) { for (int i = 0; i < PW * PH; i++) shot[i] = fb[i]; bg = shot; }
+            int quit = call ? gs_call_flow(fbfd, fb, bg, num)
+                            : gs_dialog(fbfd, fb, bg, "VUOI USCIRE DAL GIOCO?", (const char *)0, "SI", "NO", 1) == 0;
+            if (quit) { gs_end(pid, &status); break; }
+            if (bg) for (int i = 0; i < PW * PH; i++) fb[i] = shot[i];
+            gs_resume(pid);
+            home = 1;
+        }
+        home_prev = home;
+        gs_pad_sync(ufd, 0);
+        sleep_ms(8);
+    }
+    gs_pad_destroy(ufd);
+    launch_msg = "";
+}
+
+#endif

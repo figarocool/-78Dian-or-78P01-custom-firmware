@@ -1,0 +1,88 @@
+=== /sys/bus/i2c/devices/0-0038/name ===
+FT5336
+=== /sys/bus/i2c/devices/1-0018/name ===
+FM50AF
+=== /sys/bus/i2c/devices/1-001c/name ===
+ncp6335
+=== /sys/bus/i2c/devices/1-0050/name ===
+dummy_eeprom
+=== /sys/bus/i2c/devices/1-0055/name ===
+dummy_cam_cal
+=== /sys/bus/i2c/devices/1-0060/name ===
+fan53555
+=== /sys/bus/i2c/devices/1-006a/name ===
+fan5405
+=== /sys/bus/i2c/devices/1-006b/name ===
+mt6333
+=== /sys/bus/i2c/devices/1-007f/name ===
+kd_camera_hw
+=== /sys/bus/i2c/devices/2-0023/name ===
+LTR_559ALS
+=== /sys/bus/i2c/devices/2-0030/name ===
+mmc3416x
+=== /sys/bus/i2c/devices/2-0033/name ===
+leds-BD7710
+=== /sys/bus/i2c/devices/2-0068/name ===
+MPU6050G
+=== /sys/bus/i2c/devices/2-0069/name ===
+MPU6050GY
+=== /sys/bus/i2c/devices/i2c-0/name ===
+mt-i2c
+=== /sys/bus/i2c/devices/i2c-1/name ===
+mt-i2c
+=== /sys/bus/i2c/devices/i2c-2/name ===
+mt-i2c
+=== /sys/bus/i2c/devices/0-0038/modalias ===
+i2c:FT5336
+=== /sys/bus/i2c/devices/1-0018/modalias ===
+i2c:FM50AF
+=== /sys/bus/i2c/devices/1-001c/modalias ===
+i2c:ncp6335
+=== /sys/bus/i2c/devices/1-0050/modalias ===
+i2c:dummy_eeprom
+=== /sys/bus/i2c/devices/1-0055/modalias ===
+i2c:dummy_cam_cal
+=== /sys/bus/i2c/devices/1-0060/modalias ===
+i2c:fan53555
+=== /sys/bus/i2c/devices/1-006a/modalias ===
+i2c:fan5405
+=== /sys/bus/i2c/devices/1-006b/modalias ===
+i2c:mt6333
+=== /sys/bus/i2c/devices/1-007f/modalias ===
+i2c:kd_camera_hw
+=== /sys/bus/i2c/devices/2-0023/modalias ===
+i2c:LTR_559ALS
+=== /sys/bus/i2c/devices/2-0030/modalias ===
+i2c:mmc3416x
+=== /sys/bus/i2c/devices/2-0033/modalias ===
+i2c:leds-BD7710
+=== /sys/bus/i2c/devices/2-0068/modalias ===
+i2c:MPU6050G
+=== /sys/bus/i2c/devices/2-0069/modalias ===
+i2c:MPU6050GY
+=== /sys/class/input/input0/name ===
+joystick
+=== /sys/class/input/input1/name ===
+mtk-kpd
+=== /sys/class/input/input2/name ===
+ACCDET
+=== /sys/class/input/input3/name ===
+hwmdata
+=== /sys/class/input/input4/name ===
+mtk-tpd
+=== /sys/class/graphics/fb0/virtual_size ===
+720,3840
+=== /sys/class/graphics/fb0/modes ===
+U:720x1280p-0
+=== /sys/class/graphics/fb0/bits_per_pixel ===
+32
+=== /sys/class/graphics/fb0/stride ===
+2880
+=== /sys/class/leds/blue/brightness ===
+0
+=== /sys/class/leds/green/brightness ===
+0
+=== /sys/class/leds/lcd-backlight/brightness ===
+102
+=== /sys/class/leds/red/brightness ===
+255

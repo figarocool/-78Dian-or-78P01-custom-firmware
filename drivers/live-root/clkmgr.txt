@@ -1,0 +1,55 @@
+********** pll register dump **********
+[0][ARMPLL  reg0]=[0x00000101]
+[0][ARMPLL  reg1]=[0x80100000]
+[0][ARMPLL  reg2]=[0x80000001]
+[1][MAINPLL reg0]=[0x79000101]
+[1][MAINPLL reg1]=[0x800a8000]
+[1][MAINPLL reg2]=[0x80000001]
+[2][MSDCPLL reg0]=[0x00000121]
+[2][MSDCPLL reg1]=[0x000f6275]
+[2][MSDCPLL reg2]=[0x80000001]
+[3][UNIVPLL reg0]=[0xfd000001]
+[3][UNIVPLL reg1]=[0x800c0000]
+[3][UNIVPLL reg2]=[0x80000001]
+[4][MMPLL   reg0]=[0x00000120]
+[4][MMPLL   reg1]=[0x00134000]
+[4][MMPLL   reg2]=[0x00000002]
+[5][VENCPLL reg0]=[0xf0000121]
+[5][VENCPLL reg1]=[0x000b6000]
+[5][VENCPLL reg2]=[0x80000001]
+[6][TVDPLL  reg0]=[0x00000130]
+[6][TVDPLL  reg1]=[0x000b6c4f]
+[6][TVDPLL  reg2]=[0x00000002]
+MIPI : CLK_DSI_PLL_CON0=0x00000009
+
+********** pll_test help **********
+enable  pll: echo enable  id [mod_name] > /proc/clkmgr/pll_test
+disable pll: echo disable id [mod_name] > /proc/clkmgr/pll_test
+********** subsys register dump **********
+[0][SYS_MD1]=[0x00000112], state(0)
+[1][SYS_CONN]=[0x00000112], state(0)
+[2][SYS_DPY]=[0x0000000d], state(1)
+[3][SYS_DIS]=[0x0000000d], state(1)
+[4][SYS_MFG]=[0x00001f12], state(0)
+[5][SYS_ISP]=[0x00003f12], state(0)
+[6][SYS_IFR]=[0x0000000d], state(1)
+[7][SYS_VDE]=[0x0000ff12], state(0)
+[8][SYS_MJC]=[0x0000ff12], state(0)
+SPM_PWR_STATUS=0x00007d4c, SPM_PWR_STATUS_S=0x00007d4c
+
+********** subsys_test help **********
+enable subsys:  echo enable id > /proc/clkmgr/subsys_test
+disable subsys: echo disable id [force_off] > /proc/clkmgr/subsys_test
+********** mux register dump *********
+[CLK_CFG_0]=0x01000101
+[CLK_CFG_1]=0x81818100
+[CLK_CFG_2]=0x01018100
+[CLK_CFG_3]=0x81808181
+[CLK_CFG_4]=0x01010300
+[CLK_CFG_5]=0x01018181
+[CLK_CFG_8]=0x00000000
+[CLK_CFG_9]=0x00000000
+[CLK_CFG_10]=0x00000000
+[CLK_CFG_11]=0x00000000
+
+********** mux_test help *********

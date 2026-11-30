@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="it">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>78P01 · Menu</title>
+<style>*{box-sizing:border-box}body{margin:0;height:100vh;overflow:hidden;background:linear-gradient(160deg,#052054,#0868ab 53%,#168acc 78%,#135aa5);color:white;font:clamp(13px,2.6vmin,24px) Inter,Arial,sans-serif;text-shadow:0 1px 4px #002b56}canvas{position:absolute;width:100%;height:100%;pointer-events:none}time{position:absolute;right:5%;top:6%;font-variant-numeric:tabular-nums}main{position:absolute;inset:28% 0 0;--step:13vw;--anchor:32vw}nav{display:flex;position:absolute;left:var(--anchor);transform:translateX(calc((-.5 - var(--index))*var(--step)));transition:transform .2s ease-out}button{color:inherit;background:none;border:0;font:inherit;text-shadow:inherit;cursor:pointer}nav button{width:var(--step);display:grid;justify-items:center;align-content:start;gap:.25em;opacity:.62}nav b{font: bold 2.4em Arial,sans-serif;height:1.2em}nav span{visibility:hidden}nav [aria-pressed=true]{opacity:1}nav [aria-pressed=true] span{visibility:visible}nav [aria-pressed=true] b{filter:drop-shadow(0 0 5px #c5edff)}section{position:absolute;top:21vh;left:calc(var(--anchor) - 1.1em);display:grid;gap:.8em}section button{text-align:left;opacity:.6;padding:.25em}section button:before{content:'▤';display:inline-block;width:2em}section [aria-pressed=true]{opacity:1;text-shadow:0 0 6px white}button:focus-visible{outline:1px solid white}dialog{color:white;background:#123653ee;border:1px solid #aecad8;padding:1em 2em}dialog::backdrop{background:#00132277}@media(prefers-reduced-motion:reduce){nav{transition:none}}</style>
+<link rel="stylesheet" href="verticale.css">
+<canvas aria-hidden="true"></canvas><time></time><main><nav aria-label="Categorie"></nav><section aria-label="Voci"></section></main>
+
+<div id="telefono">
+<button class="lettore"><span class="nota">♫</span><span class="traccia"><strong>Musica</strong><small>Scegli un brano</small></span><span>▶</span></button>
+<input hidden type="file" accept="audio/*"><audio></audio>
+<button class="album" aria-label="Foto successiva"><img src="immagini/mare.jpg" alt=""></button>
+<div class="dock"><button><i class="app-icon">✥</i>Giochi</button><button><i class="app-icon">▧</i>Foto</button><button><i class="app-icon">♫</i>Musica</button><button><i class="app-icon">⚙</i>Sistema</button><button id="chiama"><i class="app-icon">☎</i>Chiama</button></div></div>
+<dialog><p></p><button>Chiudi</button></dialog>
+<script>
+const groups=[
+ ['⚙','Impostazioni',['Impostazioni del sistema','Informazioni sul sistema']],
+ ['▧','Foto',['Album']],['♫','Musica',['Brani']],['▷','Video',['Filmati']],['✥','Gioco',['Utilità dei dati salvati','Memory Stick™']],['◎','Rete',['Browser per Internet']]
+];
+let category=4,item=1;
+const nav=document.querySelector('nav'), entries=document.querySelector('section'), dialog=document.querySelector('dialog');
+function choose(index){category=index;item=0;render()}
+function openEntry(){
+ dialog.querySelector('p').textContent=category===0?'78P01psp · Anteprima desktop':'La raccolta è vuota.';
+ dialog.showModal();
+}
+function render(){
+ nav.style.setProperty("--index",category);nav.replaceChildren(); entries.replaceChildren();
+ groups.forEach(([symbol,label],i)=>{
+  const button=document.createElement('button'),icon=document.createElement('b');
+  icon.textContent=symbol;icon.setAttribute('aria-hidden','true');
+  const name=document.createElement("span");name.textContent=label;button.append(icon,name);button.setAttribute('aria-pressed',i===category);
+  button.onclick=()=>choose(i);nav.append(button);
+ });
+ groups[category][2].forEach((label,i)=>{
+  const button=document.createElement('button');button.textContent=label;
+  button.setAttribute('aria-pressed',i===item);button.onclick=()=>{item=i;openEntry()};entries.append(button);
+ });
+}
+dialog.querySelector('button').onclick=()=>dialog.close();
+function control(action){
+ if(dialog.open){
+  if(action==='back'||action==='open')dialog.close();
+  return;
+ }
+ if(portrait.matches){portraitControl(action);return}
+ if(action==='open'){openEntry();return}
+ if(action==='left'||action==='right'){
+  choose((category+(action==='right'?1:-1)+groups.length)%groups.length);
+ }else if(action==='up'||action==='down'){
+  const count=groups[category][2].length;
+  item=(item+(action==='down'?1:-1)+count)%count;
+  render();
+ }
+}
+// mtk-kpd.kl: Linux KEY_A and KEY_B are the handheld action buttons.
+const bindings={ArrowLeft:'left',ArrowRight:'right',ArrowUp:'up',ArrowDown:'down',
+ KeyA:'open',KeyB:'back',BrowserBack:'back',Escape:'back',Enter:'open'};
+document.addEventListener('keydown',event=>{
+ if(event.ctrlKey||event.metaKey||event.altKey)return;
+ const action=bindings[event.code]||bindings[event.key];
+ if(!action)return;
+ if(event.key==='Enter'&&document.activeElement.tagName==='BUTTON')return;
+ event.preventDefault();
+ if(!event.repeat||!['open','back'].includes(action))control(action);
+});
+const padBindings=[[14,'left'],[15,'right'],[12,'up'],[13,'down'],[0,'open'],[1,'back']];
+let held=new Set();
+function pollPads(){
+ const current=new Set();
+ for(const pad of navigator.getGamepads()){
+  if(!pad||pad.mapping!=='standard')continue;
+  for(const [index,action] of padBindings){
+   if(pad.buttons[index]?.pressed)current.add(action);
+  }
+ }
+ if(document.hasFocus()){
+  for(const action of current)if(!held.has(action))control(action);
+ }
+ held=current;
+ requestAnimationFrame(pollPads);
+}
+if(navigator.getGamepads)requestAnimationFrame(pollPads);
+const clock=document.querySelector('time');
+function updateClock(){
+ const now=new Date();clock.textContent=now.toLocaleDateString('it-IT',{day:'2-digit',month:'2-digit'})+'　'+now.toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'});
+}
+updateClock();setInterval(updateClock,15000);
+const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');
+function waves(ms){
+ if(canvas.width!==innerWidth||canvas.height!==innerHeight){canvas.width=innerWidth;canvas.height=innerHeight}
+ const w=canvas.width,h=canvas.height,t=ms/8500;
+ ctx.clearRect(0,0,w,h);
+ for(let i=0;i<36;i++){
+  ctx.beginPath();
+  for(let x=0;x<=w+8;x+=8){
+   const u=x/w,y=h*(.53+.105*Math.sin(u*5+t+i*.017)+.05*Math.sin(u*8-t)+i*.0016);
+   if(x===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+  }
+  ctx.strokeStyle=i===0?'rgba(225,250,255,.55)':'rgba(210,248,255,.12)';ctx.stroke();
+ }
+ if(!matchMedia('(prefers-reduced-motion: reduce)').matches)requestAnimationFrame(waves);
+}
+waves(0);render();
+</script><script src="verticale.js"></script></html>

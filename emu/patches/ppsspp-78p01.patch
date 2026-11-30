@@ -1,0 +1,185 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 910f322..1af5530 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -85,7 +85,8 @@ if(MINGW AND NOT USE_SYSTEM_FFMPEG)
+ endif()
+ 
+ if(NOT ANDROID AND NOT IOS)
+-	if(ARM_DEVICE OR SIMULATOR)
++	# PSP Phone (78P01): GLES through SDL2 kmsdrm, no raw EGL/X11 path.
++	if((ARM_DEVICE OR SIMULATOR) AND NOT PSPPHONE)
+ 		set(USING_EGL ON)
+ 	endif()
+ endif()
+@@ -1572,6 +1573,14 @@ else()
+ 	else()
+ 		list(APPEND nativeExtraLibs SDL2::SDL2)
+ 	endif()
++	if(PSPPHONE)
++		# DRM handoff with the phone firmware (SDL/SDLMain.cpp).
++		find_package(PkgConfig REQUIRED)
++		pkg_check_modules(LIBDRM REQUIRED libdrm)
++		include_directories(${LIBDRM_INCLUDE_DIRS})
++		add_compile_definitions(PSPPHONE)
++		list(APPEND nativeExtraLibs ${LIBDRM_LIBRARIES})
++	endif()
+ endif()
+ 
+ if(WIN32)
+diff --git a/Common/UI/Screen.cpp b/Common/UI/Screen.cpp
+index 552651e..0afc817 100644
+--- a/Common/UI/Screen.cpp
++++ b/Common/UI/Screen.cpp
+@@ -11,6 +11,20 @@
+ 
+ #include "Common/Log.h"
+ #include "Common/TimeUtil.h"
++#include <cstdlib>
++#include <cstring>
++
++// PSP Phone (78P01): the phone firmware owns every menu. With PSPPHONE_KIOSK set,
++// any attempt to show a PPSSPP screen other than the game quits the emulator.
++static bool KioskBlocks(Screen *screen) {
++	static const bool kiosk = getenv("PSPPHONE_KIOSK") != nullptr;
++	if (!kiosk || !strcmp(screen->tag(), "Emu"))
++		return false;
++	INFO_LOG(Log::UI, "Kiosk: refusing screen '%s', exiting to the phone firmware", screen->tag());
++	delete screen;
++	System_ExitApp();
++	return true;
++}
+ 
+ void Screen::focusChanged(ScreenFocusChange focusChange) {
+ 	const char *eventName = "";
+@@ -62,6 +76,8 @@ void ScreenManager::switchScreen(Screen *screen) {
+ 	// TODO: inputLock_ ?
+ 
+ 	INFO_LOG(Log::UI, "ScreenManager::switchScreen('%s')", screen->tag());
++	if (KioskBlocks(screen))
++		return;
+ 
+ 	if (!nextStack_.empty() && screen == nextStack_.front().screen) {
+ 		ERROR_LOG(Log::UI, "Already switching to this screen");
+@@ -372,6 +388,8 @@ void ScreenManager::shutdown() {
+ 
+ void ScreenManager::push(Screen *screen, int layerFlags) {
+ 	std::lock_guard<std::recursive_mutex> guard(inputLock_);
++	if (KioskBlocks(screen))
++		return;
+ 	screen->setScreenManager(this);
+ 	if (screen->isTransparent()) {
+ 		layerFlags |= LAYER_TRANSPARENT;
+diff --git a/SDL/SDLMain.cpp b/SDL/SDLMain.cpp
+index 6853525..83c601c 100644
+--- a/SDL/SDLMain.cpp
++++ b/SDL/SDLMain.cpp
+@@ -1,6 +1,7 @@
+ #include <cstdlib>
+ #include <unistd.h>
+ #include <pwd.h>
++#include <sys/ioctl.h>
+ 
+ #include "ppsspp_config.h"
+ #if PPSSPP_PLATFORM(MAC)
+@@ -92,6 +93,52 @@ GlobalUIState lastUIState = UISTATE_MENU;
+ GlobalUIState GetUIState();
+ 
+ static bool g_QuitRequested = false;
++
++// PSP Phone (78P01): the firmware asks for the display with SIGUSR1 (HOME menu,
++// incoming call). We hand back DRM master and stop; SIGCONT brings us back.
++// The firmware puts its RGB565 fbdev on the CRTC meanwhile, and a legacy page
++// flip may not change the pixel format, so our CRTC setup is restored first.
++static volatile sig_atomic_t g_pspphoneHandoff = 0;
++static void PspPhoneHandoffSignal(int) { g_pspphoneHandoff = 1; }
++#ifdef PSPPHONE
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++static void PspPhoneHandoff(SDL_Window *window) {
++	g_pspphoneHandoff = 0;
++	int fd = -1;
++	SDL_SysWMinfo info;
++	SDL_VERSION(&info.version);
++	if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_KMSDRM)
++		fd = info.info.kmsdrm.drm_fd;
++	drmModeCrtcPtr crtc = nullptr;
++	uint32_t connector = 0;
++	if (fd >= 0) {
++		drmModeResPtr res = drmModeGetResources(fd);
++		for (int i = 0; res && i < res->count_crtcs && !crtc; i++) {
++			crtc = drmModeGetCrtc(fd, res->crtcs[i]);
++			if (crtc && !crtc->buffer_id) { drmModeFreeCrtc(crtc); crtc = nullptr; }
++		}
++		for (int i = 0; res && crtc && i < res->count_connectors && !connector; i++) {
++			drmModeConnectorPtr c = drmModeGetConnector(fd, res->connectors[i]);
++			drmModeEncoderPtr e = c && c->encoder_id ? drmModeGetEncoder(fd, c->encoder_id) : nullptr;
++			if (e && e->crtc_id == crtc->crtc_id)
++				connector = c->connector_id;
++			drmModeFreeEncoder(e);
++			drmModeFreeConnector(c);
++		}
++		drmModeFreeResources(res);
++	}
++	int dropped = fd >= 0 ? drmDropMaster(fd) : -1;
++	fprintf(stderr, "PSPPHONE: display released (drm fd %d, drop %d)\n", fd, dropped);
++	raise(SIGSTOP);
++	int taken = fd >= 0 ? drmSetMaster(fd) : -1;
++	int restored = crtc && connector ? drmModeSetCrtc(fd, crtc->crtc_id, crtc->buffer_id, crtc->x, crtc->y, &connector, 1, &crtc->mode) : -1;
++	fprintf(stderr, "PSPPHONE: display taken back (set %d, crtc %d)\n", taken, restored);
++	drmModeFreeCrtc(crtc);
++}
++#else
++static void PspPhoneHandoff(SDL_Window *) { g_pspphoneHandoff = 0; }
++#endif
+ static bool g_RestartRequested = false;
+ 
+ static int g_DesktopWidth = 0;
+@@ -1806,11 +1853,16 @@ int main(int argc, char *argv[]) {
+ 		}
+ 	}
+ 
++	if (getenv("PSPPHONE_KIOSK"))
++		signal(SIGUSR1, PspPhoneHandoffSignal);
++
+ 	if (!mainThreadIsRender) {
+ 		// Vulkan mode uses this.
+ 		// We should only be a message pump. This allows for lower latency
+ 		// input events, and so on.
+ 		while (true) {
++			if (g_pspphoneHandoff)
++				PspPhoneHandoff(window);
+ 			SDL_Event event;
+ 			if (SDL_WaitEventTimeout(&event, 100)) {
+ 				do {
+@@ -1837,6 +1889,8 @@ int main(int argc, char *argv[]) {
+ 			}
+ 		}
+ 	} else while (true) {
++		if (g_pspphoneHandoff)
++			PspPhoneHandoff(window);
+ 		{
+ 			SDL_Event event;
+ 			while (SDL_PollEvent(&event)) {
+diff --git a/UI/NativeApp.cpp b/UI/NativeApp.cpp
+index 4a26924..602d8a5 100644
+--- a/UI/NativeApp.cpp
++++ b/UI/NativeApp.cpp
+@@ -480,6 +480,8 @@ void NativeInit(int argc, const char *argv[], const char *savegame_dir, const ch
+ 		config = "./config";
+ 
+ 	g_Config.memStickDirectory = Path(config) / "ppsspp";
++	if (getenv("PSPPHONE_MEMSTICK"))
++		g_Config.memStickDirectory = Path(getenv("PSPPHONE_MEMSTICK"));
+ 	g_Config.flash0Directory = File::GetExeDirectory() / "assets/flash0";
+ 	if (getenv("HOME") != nullptr) {
+ 		g_Config.defaultCurrentDirectory = Path(getenv("HOME"));
+@@ -724,7 +726,7 @@ void NativeInit(int argc, const char *argv[], const char *savegame_dir, const ch
+ 	} else if (gotoDeveloperTools) {
+ 		g_screenManager->switchScreen(new MainScreen());
+ 		g_screenManager->push(new DeveloperToolsScreen(Path()));
+-	} else if (skipLogo && !boot_filename.empty()) {
++	} else if ((skipLogo || getenv("PSPPHONE_KIOSK")) && !boot_filename.empty()) {
+ 		INFO_LOG(Log::System, "Launching EmuScreen with boot filename '%s'", boot_filename.c_str());
+ 		g_screenManager->switchScreen(new EmuScreen(boot_filename));
+ 	} else {

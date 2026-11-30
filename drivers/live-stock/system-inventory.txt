@@ -1,0 +1,93 @@
+=== identity ===
+MUCH Snail
+Snail
+5.6.24
+4.2.2
+MT6592
+=== kernel ===
+/system/bin/sh: uname: not found
+Linux version 3.4.39 (jenkins@ubuntu) (gcc version 4.6.x-google 20120106 (prerelease) (GCC) ) #1 SMP PREEMPT Sat Oct 11 18:20:28 HKT 2014
+/system/bin/sh: cat: /proc/cmdline: Permission denied
+=== cpu ===
+Processor	: ARMv7 Processor rev 4 (v7l)
+processor	: 0
+BogoMIPS	: 1679.36
+
+Features	: swp half thumb fastmult vfp edsp thumbee neon vfpv3 tls vfpv4 idiva idivt 
+CPU implementer	: 0x41
+CPU architecture: 7
+CPU variant	: 0x0
+CPU part	: 0xc07
+CPU revision	: 4
+
+Hardware	: MT6592
+Revision	: 0000
+Serial		: 0000000000000000
+=== modules ===
+wlan_mt 630503 0 - Live 0x00000000
+mtk_wmt_wifi_soc 2479 0 - Live 0x00000000
+mtk_fm_drv 138400 0 - Live 0x00000000
+mtk_stp_gps_soc 37864 0 - Live 0x00000000
+mtk_stp_bt_soc 40391 0 - Live 0x00000000
+mtk_stp_wmt_soc 486860 3 wlan_mt,mtk_stp_gps_soc, Live 0x00000000
+mali 121259 39 - Live 0x00000000
+exfat_fs 17642 0 - Live 0x00000000
+exfat_core 78416 1 exfat_fs, Live 0x00000000
+ntfs 242621 0 - Live 0x00000000
+cifs 241816 0 - Live 0x00000000
+=== mounts ===
+rootfs / rootfs ro,relatime 0 0
+tmpfs /dev tmpfs rw,nosuid,relatime,mode=755 0 0
+devpts /dev/pts devpts rw,relatime,mode=600 0 0
+proc /proc proc rw,relatime 0 0
+sysfs /sys sysfs rw,relatime 0 0
+none /acct cgroup rw,relatime,cpuacct 0 0
+tmpfs /mnt/secure tmpfs rw,relatime,mode=700 0 0
+tmpfs /mnt/asec tmpfs rw,relatime,mode=755,gid=1000 0 0
+tmpfs /mnt/obb tmpfs rw,relatime,mode=755,gid=1000 0 0
+none /dev/cpuctl cgroup rw,relatime,cpu 0 0
+/emmc@android /system ext4 ro,noatime,noauto_da_alloc,commit=1,data=ordered 0 0
+/emmc@app /system/vendor/app ext4 ro,relatime,data=ordered 0 0
+/emmc@usrdata /data ext4 rw,nosuid,nodev,noatime,noauto_da_alloc,data=ordered 0 0
+/emmc@protect_f /protect_f ext4 rw,nosuid,nodev,noatime,nodelalloc,noauto_da_alloc,commit=1,data=ordered 0 0
+/emmc@protect_s /protect_s ext4 rw,nosuid,nodev,noatime,nodelalloc,noauto_da_alloc,commit=1,data=ordered 0 0
+/dev/block/loop0 /mnt/cd-rom iso9660 ro,relatime 0 0
+/dev/fuse /storage/sdcard0 fuse rw,nosuid,nodev,relatime,user_id=1023,group_id=1023,default_permissions,allow_other 0 0
+=== partitions ===
+major minor  #blocks  name
+
+   7        0       1254 loop0
+ 253        0    1048576 zram0
+ 179        0   15371264 mmcblk0
+ 179        1          1 mmcblk0p1
+ 179        2      10240 mmcblk0p2
+ 179        3      10240 mmcblk0p3
+ 179        4       6144 mmcblk0p4
+ 179        5     819200 mmcblk0p5
+ 179        6     204800 mmcblk0p6
+ 179        7     131072 mmcblk0p7
+ 179        8   14134272 mmcblk0p8
+ 179       64       4096 mmcblk0boot1
+ 179       32       4096 mmcblk0boot0
+=== module files ===
+-rw-r--r-- root     root       152500 2014-10-11 19:23 ccci.ko
+-rw-r--r-- root     root       144104 2014-10-11 19:23 ccci_plat.ko
+-rw-r--r-- root     root       303388 2014-10-11 19:23 cifs.ko
+-rw-r--r-- root     root        73144 2014-10-11 19:23 exfat_core.ko
+-rw-r--r-- root     root        26240 2014-10-11 19:23 exfat_fs.ko
+-rw-r--r-- root     root        16020 2014-10-11 19:23 hid-logitech-dj.ko
+-rw-r--r-- root     root       167656 2014-10-11 19:23 mali.ko
+-rw-r--r-- root     root       166540 2014-10-11 19:23 mtk_fm_drv.ko
+-rw-r--r-- root     root        12732 2014-10-11 19:23 mtk_stp_bt_soc.ko
+-rw-r--r-- root     root         9536 2014-10-11 19:23 mtk_stp_gps_soc.ko
+-rw-r--r-- root     root       302976 2014-10-11 19:23 mtk_stp_wmt_soc.ko
+-rw-r--r-- root     root        13744 2014-10-11 19:23 mtk_wmt_detect.ko
+-rw-r--r-- root     root         5432 2014-10-11 19:23 mtk_wmt_wifi_soc.ko
+-rw-r--r-- root     root       295876 2014-10-11 19:23 ntfs.ko
+-rw-r--r-- root     root         2304 2014-10-11 19:23 scsi_wait_scan.ko
+lrw-r--r-- root     root              2014-10-11 19:23 wlan.ko -> wlan_mtk_connsys_mt6592.ko
+-rw-r--r-- root     root       895816 2014-10-11 19:23 wlan_mt.ko
+=== usb ===
+mtp,adb
+mtp,adb
+running

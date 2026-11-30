@@ -1,0 +1,23 @@
+Sensor List:
+BMA056 3-axis Accelerometer                     | Bosch                            | 0x00000000 | maxRate=   0.00Hz | last=< -0.3,  0.2,  9.5>
+RPR410  Proximity Sensor                        | ROHM                             | 0x00000007 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+RPR410 Light Sensor                             | ROHM                             | 0x00000004 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+MPU3050c gyroscope Sensor                       | Invensensor                      | 0x00000003 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+BMM056 Orientation sensor                       | Bosch                            | 0x00000002 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+BMM056 3-axis Magnetic Field sensor             | Bosch                            | 0x00000001 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+Rotation Vector Sensor                          | Google Inc.                      | 0x5f726f76 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+Gravity Sensor                                  | Google Inc.                      | 0x5f677276 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+Linear Acceleration Sensor                      | Google Inc.                      | 0x5f6c696e | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+Orientation Sensor                              | Google Inc.                      | 0x5f797072 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+Corrected Gyroscope Sensor                      | Google Inc.                      | 0x5f636779 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+Gyroscope Bias (debug)                          | Google Inc.                      | 0x5f676273 | maxRate=   0.00Hz | last=<  0.0,  0.0,  0.0>
+9-axis fusion disabled (0 clients), gyro-rate= 200.00Hz, q=< 0, 0, 0, 0 > (0), b=< 0, 0, 0 >
+6 h/w sensors:
+handle=0x00000000, active-count=0, rates(ms)={  }, selected=66.7 ms
+handle=0x00000007, active-count=0, rates(ms)={  }, selected= 0.0 ms
+handle=0x00000004, active-count=0, rates(ms)={  }, selected= 0.0 ms
+handle=0x00000003, active-count=0, rates(ms)={  }, selected= 0.0 ms
+handle=0x00000002, active-count=0, rates(ms)={  }, selected= 0.0 ms
+handle=0x00000001, active-count=0, rates(ms)={  }, selected= 0.0 ms
+0 active connections
+Active sensors:

@@ -1,0 +1,6 @@
+#dialer {background-image: linear-gradient(to bottom,#1e4260,#112a40 33%,#091923);color:#f3f7fa;padding:12px;font-family:Roboto, sans-serif;}
+#dialer button {color:white;border:1px solid #698293;border-radius:5px;background-image:linear-gradient(to bottom,#536d80,#324957 48%,#283c49 50%,#253847);text-shadow:0 1px #142532;}
+#dialer button:active {background-image:linear-gradient(#187ba2,#124d69);}
+#dialer entry {font-size:26px;background:#122532;color:white;border:1px solid #688898;}
+#dialer #call {background-image:linear-gradient(#6aa448,#387936);font-weight:bold;}
+#dialer button:disabled {opacity:.55;}

@@ -1,0 +1,11 @@
+ccci_load_firmware
+check_md_header
+is_modem_debug_ver
+lib_aes_dec
+lib_verify
+load_firmware_func
+platform_deinit
+platform_init
+sec_aes_init
+sec_modem_auth_enabled
+sec_schip_enabled

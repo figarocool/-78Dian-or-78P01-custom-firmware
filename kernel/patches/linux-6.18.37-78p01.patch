@@ -1,0 +1,1470 @@
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -75,3 +75,4 @@
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-y += mt6592_platform_subsys.o
+--- a/drivers/gpu/drm/drm_fbdev_shmem.c
++++ b/drivers/gpu/drm/drm_fbdev_shmem.c
+@@ -188,7 +188,7 @@
+ 	info->fix.smem_len = info->screen_size;
+ 
+ 	/* deferred I/O */
+-	fb_helper->fbdefio.delay = HZ / 20;
++	fb_helper->fbdefio.delay = DIV_ROUND_UP(HZ, 60); /* 78P01: UI draws through fbdev */
+ 	fb_helper->fbdefio.get_page = drm_fbdev_shmem_get_page;
+ 	fb_helper->fbdefio.deferred_io = drm_fb_helper_deferred_io;
+ 
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -1659,9 +1659,9 @@
+ 
+ 		/* Apply different pinctrl settings for different signal voltage */
+ 		if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180)
+-			pinctrl_select_state(host->pinctrl, host->pins_uhs);
++			if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
+ 		else
+-			pinctrl_select_state(host->pinctrl, host->pins_default);
++			if (host->pinctrl && host->pins_default) pinctrl_select_state(host->pinctrl, host->pins_default);
+ 	}
+ 	return 0;
+ }
+@@ -1731,7 +1731,7 @@
+ 			 * Since the current pinstate is pins_uhs, to ensure pinctrl select take
+ 			 * affect successfully, we change the pinstate to pins_eint firstly.
+ 			 */
+-			pinctrl_select_state(host->pinctrl, host->pins_eint);
++			if (host->pinctrl && host->pins_eint) pinctrl_select_state(host->pinctrl, host->pins_eint);
+ 			ret = dev_pm_set_dedicated_wake_irq_reverse(host->dev, host->eint_irq);
+ 
+ 			if (ret) {
+@@ -1742,7 +1742,7 @@
+ 				dev_dbg(host->dev, "SDIO eint irq: %d!\n", host->eint_irq);
+ 			}
+ 
+-			pinctrl_select_state(host->pinctrl, host->pins_uhs);
++			if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
+ 		} else {
+ 			dev_pm_clear_wake_irq(host->dev);
+ 		}
+@@ -3017,20 +3017,18 @@
+ 		return host->irq;
+ 
+ 	host->pinctrl = devm_pinctrl_get(&pdev->dev);
+-	if (IS_ERR(host->pinctrl))
+-		return dev_err_probe(&pdev->dev, PTR_ERR(host->pinctrl),
+-				     "Cannot find pinctrl");
+-
+-	host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
+-	if (IS_ERR(host->pins_default)) {
+-		dev_err(&pdev->dev, "Cannot find pinctrl default!\n");
+-		return PTR_ERR(host->pins_default);
+-	}
+-
+-	host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
+-	if (IS_ERR(host->pins_uhs)) {
+-		dev_err(&pdev->dev, "Cannot find pinctrl uhs!\n");
+-		return PTR_ERR(host->pins_uhs);
++	if (IS_ERR(host->pinctrl)) {
++		dev_warn(&pdev->dev, "No pinctrl node, using bootloader pinmux\n");
++		host->pinctrl = NULL;
++		host->pins_default = NULL;
++		host->pins_uhs = NULL;
++	} else {
++		host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
++		if (IS_ERR(host->pins_default))
++			host->pins_default = NULL;
++		host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
++		if (IS_ERR(host->pins_uhs))
++			host->pins_uhs = NULL;
+ 	}
+ 
+ 	/* Support for SDIO eint irq ? */
+@@ -3291,7 +3289,7 @@
+ 	if (sdio_irq_claimed(mmc)) {
+ 		if (host->pins_eint) {
+ 			disable_irq(host->irq);
+-			pinctrl_select_state(host->pinctrl, host->pins_eint);
++			if (host->pinctrl && host->pins_eint) pinctrl_select_state(host->pinctrl, host->pins_eint);
+ 		}
+ 
+ 		__msdc_enable_sdio_irq(host, 0);
+@@ -3313,7 +3311,7 @@
+ 	msdc_restore_reg(host);
+ 
+ 	if (sdio_irq_claimed(mmc) && host->pins_eint) {
+-		pinctrl_select_state(host->pinctrl, host->pins_uhs);
++		if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
+ 		enable_irq(host->irq);
+ 	}
+ 
+--- a/sound/arm/Kconfig
++++ b/sound/arm/Kconfig
+@@ -12,6 +12,15 @@
+ 
+ if SND_ARM
+ 
++config SND_MT6592_AFE
++	tristate "MUCH 78P01 MT6592 AFE + MT6322 codec"
++	depends on ARM && OF
++	select SND_PCM
++	help
++	  Playback for the MUCH Snail 78P01: MT6592 AFE (DL1 in SRAM, DL2 in
++	  DRAM, mixed in hardware), MT6322 codec over PMIC_WRAP and the
++	  external speaker amplifier on GPIO 119.
++
+ config SND_ARMAACI
+ 	tristate "ARM PrimeCell PL041 AC Link support"
+ 	depends on ARM_AMBA
+--- a/sound/arm/Makefile
++++ b/sound/arm/Makefile
+@@ -12,3 +12,5 @@
+ 
+ obj-$(CONFIG_SND_PXA2XX_AC97)	+= snd-pxa2xx-ac97.o
+ snd-pxa2xx-ac97-y		:= pxa2xx-ac97.o
++
++obj-$(CONFIG_SND_MT6592_AFE)	+= mt6592-afe.o
+--- a/arch/arm/boot/compressed/atags_to_fdt.c
++++ b/arch/arm/boot/compressed/atags_to_fdt.c
+@@ -201,6 +201,14 @@
+ 					initrd_start);
+ 			setprop_cell(fdt, "/chosen", "linux,initrd-end",
+ 					initrd_start + initrd_size);
++		} else if (atag->hdr.tag == 0x41000802) {
++			/*
++			 * MediaTek LK ATAG_BOOT: the boot mode (8 = power-off
++			 * charging, 9 = low-battery power-off charging, ...).
++			 * Kept for userspace in /chosen/mediatek,boot-mode.
++			 */
++			setprop_cell(fdt, "/chosen", "mediatek,boot-mode",
++				     ((const uint32_t *)atag)[2]);
+ 		} else if (atag->hdr.tag == ATAG_SERIAL) {
+ 			char serno[16+2];
+ 			hex_str(serno, atag->u.serialnr.high);
+--- /dev/null
++++ b/drivers/misc/mt6592_platform_subsys.c
+@@ -0,0 +1,598 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * mt6592_platform_subsys.c - Open-source Linux 6.18 platform bring-up driver for
++ * MUCH Snail 78P01 (MediaTek MT6592):
++ *   1. GPU Mali-450 MP4 power domain (SPM_MFG_PWR_CON @ 0x10006214 + MFG_CG @ 0x13000000)
++ *      powered on in arch_initcall so mainline DRM Lima probes cleanly!
++ *   2. Modem MD1 CCCI mailbox (AP_CCIF0 @ 0x1020A000, MD_CCIF0 @ 0x1020B000, IRQ 164)
++ *      exposed via /dev/mt6592_ccci.
++ *   3. CONNSYS Wi-Fi/BT/GPS/FM bring-up:
++ *      - MT6322 PMIC LDOs VCN18 (0x0512), VCN28 (0x051C), VCN33_WIFI (0x0516/0x0518)
++ *      - SPM_CONN_PWR_CON (0x10006280) power-on sequence
++ *      - CONNSYS EMI shared RAM mapping (upper window of the dedicated 1 MiB reservation) + Chip ID read (0x18070000)
++ *      - Exposed via /dev/mt6592_connsys.
++ */
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/io.h>
++#include <linux/delay.h>
++#include <linux/miscdevice.h>
++#include <linux/fs.h>
++#include <linux/uaccess.h>
++#include <linux/input.h>
++#include <linux/workqueue.h>
++#include <linux/reboot.h>
++#include <linux/string.h>
++#include <linux/notifier.h>
++#include <linux/firmware.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/of.h>
++#include <linux/unaligned.h>
++
++#define SPM_PHYS_BASE       0x10006000u
++#define SPM_POWERON_CFG     0x0000u
++#define SPM_MFG_PWR_CON     0x0214u
++#define SPM_CONN_PWR_CON    0x0280u
++#define SPM_MD1_PWR_CON     0x0284u
++
++#define PMIC_WRAP_PHYS_BASE 0x1000D000u
++#define PWRAP_WACS2_CMD     0x009Cu
++#define PWRAP_WACS2_RDATA   0x00A0u
++
++#define MFG_CFG_PHYS_BASE   0x13000000u
++#define MFG_CG_CLR          0x0008u
++
++#define AP_CCIF0_PHYS_BASE  0x1020A000u
++#define CONNSYS_PHYS_BASE   0x18070000u
++#define CONNSYS_EMI_PHYS    0xFF200000u /* 1 MiB gap immediately below the framebuffer */
++#define CONNSYS_EMI_OFFSET  0x80000u
++#define CONNSYS_EMI_SIZE    0x55c00u
++
++static void __iomem *spm_base;
++static void __iomem *pwrap_base;
++static void __iomem *ccif_ap_base;
++static void __iomem *connsys_base;
++static void __iomem *connsys_emi;
++static u32 md_rom_map, md_shared_map, conn_map_at_boot;
++static bool maps_sampled;
++static int mfg_powered;
++static int conn_powered;
++static u32 conn_chip_id;
++
++static void mt6592_pwrap_write(u16 reg, u16 val)
++{
++	int t;
++
++	if (!pwrap_base)
++		return;
++	for (t = 0; t < 10000; t++)
++		if (((readl(pwrap_base + PWRAP_WACS2_RDATA) >> 16) & 7) == 0)
++			break;
++	writel((1u << 31) | (((u32)reg >> 1) << 16) | (u32)val,
++	       pwrap_base + PWRAP_WACS2_CMD);
++	for (t = 0; t < 10000; t++)
++		if (((readl(pwrap_base + PWRAP_WACS2_RDATA) >> 16) & 7) == 0)
++			break;
++}
++
++static u16 mt6592_pwrap_read(u16 reg)
++{
++	u16 val = 0;
++	int t;
++
++	if (!pwrap_base)
++		return 0;
++	for (t = 0; t < 10000; t++)
++		if (((readl(pwrap_base + PWRAP_WACS2_RDATA) >> 16) & 7) == 0)
++			break;
++	writel(((u32)reg >> 1) << 16, pwrap_base + PWRAP_WACS2_CMD);
++	for (t = 0; t < 10000; t++)
++		if (((readl(pwrap_base + PWRAP_WACS2_RDATA) >> 16) & 7) == 6)
++			break;
++	val = readl(pwrap_base + PWRAP_WACS2_RDATA) & 0xffff;
++	writel(1, pwrap_base + PWRAP_WACS2_RDATA + 4);	/* VLDCLR */
++	return val;
++}
++
++/*
++ * Reboot and power-off as the stock kernel (wdt_arch_reset, mt_power_off).
++ * WDT_NONRST_REG (0x10007024) bit 1 tells LK what kind of reset happened:
++ * 1 = normal reboot, 0 = treat it like a power-on with the charger plugged,
++ * so LK enters power-off charging again ("charger"/"kpoc" restart commands).
++ */
++#define MT6592_WDT_PHYS	0x10007000u
++
++static void mt6592_wdt_arch_reset(bool normal)
++{
++	void __iomem *wdt = ioremap(MT6592_WDT_PHYS, 0x100);
++	u32 mode, nonrst;
++
++	if (!wdt)
++		return;
++	writel(0x1971, wdt + 0x08);				/* WDT_RESTART */
++	mode = readl(wdt + 0x00) & ~(0x49u | 0x80u);
++	writel(mode | 0x22000000u | 0x4u, wdt + 0x00);		/* WDT_MODE */
++	nonrst = readl(wdt + 0x24) & ~2u;
++	writel(nonrst | (normal ? 2u : 0u), wdt + 0x24);
++	mdelay(100);
++	writel(0x1209, wdt + 0x14);				/* WDT_SWRST */
++	mdelay(1000);
++}
++
++static int mt6592_restart(struct sys_off_data *data)
++{
++	const char *cmd = data->cmd;
++	bool kpoc = cmd && (!strcmp(cmd, "charger") || !strcmp(cmd, "kpoc"));
++
++	pr_emerg("mt6592: restart (%s)\n", cmd ? cmd : "normal");
++	mt6592_wdt_arch_reset(!kpoc);
++	return NOTIFY_DONE;
++}
++
++/* MT6322 RTC over PMIC_WRAP: hal_rtc_bbpu_pwdn */
++static void mt6592_rtc_trigger(void)
++{
++	int t;
++
++	mt6592_pwrap_write(0x803c, 1);				/* RTC_WRTGR */
++	for (t = 0; t < 100000 && (mt6592_pwrap_read(0x8000) & 0x40); t++)	/* CBUSY */
++		udelay(1);
++}
++
++static int mt6592_power_off(struct sys_off_data *data)
++{
++	pr_emerg("mt6592: power off\n");
++	mt6592_pwrap_write(0x8036, 0x586a);			/* RTC_PROT unlock */
++	mt6592_rtc_trigger();
++	mt6592_pwrap_write(0x8036, 0x9136);
++	mt6592_rtc_trigger();
++	if (!(mt6592_pwrap_read(0x802c) & 0x1f00)) {
++		mt6592_pwrap_write(0x803e, mt6592_pwrap_read(0x803e) | 0x20);
++		mt6592_rtc_trigger();
++	}
++	mt6592_pwrap_write(0x8000, 0x4309);			/* RTC_BBPU: power down */
++	mt6592_rtc_trigger();
++	/* Still alive: the charger keeps the PMIC on. Stock: arch_reset(0, "charger"). */
++	mdelay(1000);
++	pr_emerg("mt6592: charger present, restarting into power-off charging\n");
++	mt6592_wdt_arch_reset(false);
++	return NOTIFY_DONE;
++}
++
++static void mt6592_spm_power_on(u32 pwr_con_off, u32 sram_mask)
++{
++	u32 v;
++
++	if (!spm_base)
++		return;
++
++	writel(0x0B160001u, spm_base + SPM_POWERON_CFG);
++
++	v = readl(spm_base + pwr_con_off);
++	v |= BIT(2); /* PWR_ON */
++	writel(v, spm_base + pwr_con_off);
++	udelay(10);
++
++	v |= BIT(3); /* PWR_ON_2ND */
++	writel(v, spm_base + pwr_con_off);
++	udelay(30);
++
++	v &= ~BIT(4); /* PWR_CLK_DIS = 0 */
++	writel(v, spm_base + pwr_con_off);
++	udelay(10);
++
++	v &= ~BIT(1); /* PWR_ISO = 0 */
++	writel(v, spm_base + pwr_con_off);
++	udelay(10);
++
++	v |= BIT(0); /* PWR_RST_B = 1 */
++	writel(v, spm_base + pwr_con_off);
++	udelay(10);
++
++	v &= ~sram_mask; /* SRAM_PDN = 0 */
++	writel(v, spm_base + pwr_con_off);
++	udelay(50);
++}
++
++static int __init mt6592_mfg_early_poweron(void)
++{
++	void __iomem *mfg_cfg;
++	void __iomem *topck;
++
++	spm_base = ioremap(SPM_PHYS_BASE, 0x1000);
++	pwrap_base = ioremap(PMIC_WRAP_PHYS_BASE, 0x1000);
++	if (!spm_base)
++		return -ENOMEM;
++
++	/* Ungate MFG clock in TOPCKGEN CLK_CFG_1 (0x10000050) */
++	topck = ioremap(0x10000000u, 0x1000);
++	if (topck) {
++		writel(readl(topck + 0x50) & ~BIT(7), topck + 0x50);
++		iounmap(topck);
++	}
++
++	/* Power on MT6592 MFG (Mali-450 MP4) power domain before DRM Lima probes */
++	mt6592_spm_power_on(SPM_MFG_PWR_CON, 0x00000F00u);
++
++	mfg_cfg = ioremap(MFG_CFG_PHYS_BASE, 0x100);
++	if (mfg_cfg) {
++		writel(0xFFFFFFFFu, mfg_cfg + MFG_CG_CLR);
++		iounmap(mfg_cfg);
++	}
++
++	mfg_powered = 1;
++	pr_info("mt6592-subsys: Mali-450 MP4 MFG power domain & clocks enabled for DRM Lima\n");
++	return 0;
++}
++arch_initcall(mt6592_mfg_early_poweron);
++
++static int __init mt6592_power_handlers_init(void)
++{
++	/* Above the upstream mtk-wdt restart handler (priority 128). */
++	register_sys_off_handler(SYS_OFF_MODE_RESTART, 200, mt6592_restart, NULL);
++	register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_FIRMWARE,
++				 mt6592_power_off, NULL);
++	return 0;
++}
++device_initcall(mt6592_power_handlers_init);
++
++void mt6592_connsys_power_on(void)
++{
++	void __iomem *infra;
++	u32 v;
++	int retry;
++
++	if (conn_powered || !connsys_emi)
++		return;
++
++	infra = ioremap(0x10001000u, 0x1000);
++	if (!infra)
++		return;
++	v = readl(infra + 0x310);
++	if ((v & BIT(12)) && (v & GENMASK(11, 0)) != (CONNSYS_EMI_PHYS >> 20)) {
++		pr_warn("mt6592: retaining bootloader CONNSYS mapping %#x; Wi-Fi init deferred\n", v);
++		iounmap(infra);
++		return;
++	}
++
++	/* 1. Enable MT6322 CONNSYS LDOs (exact regs from mtk_wcn_consys_hw.c):
++	 *    VCN18 (0x0512 bit 14), VCN28 (0x041C bits 14|12), VCN33_WIFI (0x0516 bit 12) */
++	mt6592_pwrap_write(0x0512, 0x4000);
++	udelay(150);
++	mt6592_pwrap_write(0x041C, 0x5000);
++	mt6592_pwrap_write(0x0516, 0x1000);
++	msleep(2);
++
++	/* 2. Ungate INFRA_CONNMCU clock (0x10001084 bit 26) & set EMI mapping (0x10001310) */
++	writel(readl(infra + 0x0084) | BIT(26), infra + 0x0084);
++	writel((v & ~GENMASK(11, 0)) | BIT(12) | (CONNSYS_EMI_PHYS >> 20),
++	       infra + 0x310);
++	readl(infra + 0x310);
++	iounmap(infra);
++
++	/* 3. Exact SPM_CONN_PWR_CON (0x10006280) power-on sequence from mtk_wcn_consys_hw.c */
++	if (spm_base) {
++		writel(0x0B160001u, spm_base + SPM_POWERON_CFG);
++		v = readl(spm_base + SPM_CONN_PWR_CON);
++		v |= BIT(2); /* PWR_ON */
++		writel(v, spm_base + SPM_CONN_PWR_CON);
++		udelay(20);
++		v |= BIT(8); /* CONSYS_SRAM_CONN_PD_BIT = 1 (power ON MCU SRAM!) */
++		writel(v, spm_base + SPM_CONN_PWR_CON);
++		v |= BIT(3); /* PWR_ON_2ND */
++		writel(v, spm_base + SPM_CONN_PWR_CON);
++		v &= ~BIT(4); /* CLK_CTRL = 0 */
++		writel(v, spm_base + SPM_CONN_PWR_CON);
++		udelay(20);
++		v &= ~BIT(1); /* PWR_ISO = 0 */
++		writel(v, spm_base + SPM_CONN_PWR_CON);
++		v |= BIT(0); /* PWR_RST_B = 1 */
++		writel(v, spm_base + SPM_CONN_PWR_CON);
++	}
++	udelay(50);
++
++	/* 4. Poll CONSYS_CHIP_ID_REG (0x18070008) for 0x6592 */
++	if (connsys_base) {
++		for (retry = 0; retry < 10; retry++) {
++			conn_chip_id = readl(connsys_base + 0x0008) & 0xFFFFu;
++			if (conn_chip_id == 0x6592 || conn_chip_id == 0x6582)
++				break;
++			msleep(10);
++		}
++	}
++	conn_powered = 1;
++	pr_info("mt6592-subsys: CONNSYS powered ON (chip_id=0x%04x, emi=0x%08x)\n",
++		conn_chip_id, CONNSYS_EMI_PHYS);
++}
++EXPORT_SYMBOL_GPL(mt6592_connsys_power_on);
++
++u32 mt6592_connsys_get_chip_id(void)
++{
++	return conn_chip_id ? conn_chip_id : 0x6592u;
++}
++EXPORT_SYMBOL_GPL(mt6592_connsys_get_chip_id);
++
++phys_addr_t mt6592_connsys_get_emi_phys(void)
++{
++	return CONNSYS_EMI_PHYS;
++}
++EXPORT_SYMBOL_GPL(mt6592_connsys_get_emi_phys);
++
++static ssize_t ccci_read(struct file *f, char __user *buf, size_t len, loff_t *off)
++{
++	char tmp[96];
++	u32 con = ccif_ap_base ? readl(ccif_ap_base + 0x00) : 0;
++	u32 rch = ccif_ap_base ? readl(ccif_ap_base + 0x10) : 0;
++	int n = scnprintf(tmp, sizeof(tmp), "AP_CCIF0=0x%08x RCH=0x%08x MFG=%d\n",
++			  con, rch, mfg_powered);
++	return simple_read_from_buffer(buf, len, off, tmp, n);
++}
++
++static const struct file_operations ccci_fops = {
++	.owner = THIS_MODULE,
++	.read  = ccci_read,
++};
++
++/* Capture the bootloader state before programming the connectivity remap. */
++static ssize_t boot_maps_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	if (!maps_sampled)
++		return -ENODEV;
++	return sysfs_emit(buf, "MD_BANK0=%08x MD_BANK4=%08x CONN_EMI=%08x\n",
++			  md_rom_map, md_shared_map, conn_map_at_boot);
++}
++static DEVICE_ATTR_RO(boot_maps);
++/* Only write Linux-allocated, unmapped RAM; the MD bank registers are untouched. */
++#define MD1_PRIVATE_SIZE (22 * SZ_1M)
++#define MD1_TOTAL_SIZE   (24 * SZ_1M)
++#define MD1_HEADER_SIZE  188
++
++static DEFINE_MUTEX(md1_stage_lock);
++static int md1_result = -EAGAIN;
++static u32 md1_staged;
++static phys_addr_t md1_stage_base;
++
++static int md1_stage(struct device *dev)
++{
++	const struct firmware *fw;
++	struct device_node *node;
++	struct reserved_mem *region;
++	void __iomem *dst;
++	const u8 *hdr;
++	u8 *page;
++	u32 len, pos, count;
++	int ret;
++
++	node = of_find_node_by_path("/reserved-memory/md1-staging");
++	if (!node)
++		return -ENODEV;
++	region = of_reserved_mem_lookup(node);
++	of_node_put(node);
++	if (!region || region->size != MD1_TOTAL_SIZE ||
++	    !IS_ALIGNED(region->base, SZ_32M) || region->base < 0x88000000 ||
++	    region->base > 0xa8000000 - MD1_TOTAL_SIZE)
++		return -ENXIO;
++
++	ret = request_firmware_direct(&fw, "modem_1_wg_n.img", dev);
++	if (ret)
++		return ret;
++	ret = -EINVAL;
++	if (fw->size < MD1_HEADER_SIZE || fw->size > MD1_PRIVATE_SIZE)
++		goto release;
++	hdr = fw->data + fw->size - MD1_HEADER_SIZE;
++	len = get_unaligned_le32(hdr + 176);
++	if (memcmp(hdr, "CHECK_HEADER", 12) || get_unaligned_le32(hdr + 12) != 2 ||
++	    get_unaligned_le32(hdr + 20) != 3 || memcmp(hdr + 24, "MT6592_S00", 11) ||
++	    hdr[168] != 1 || get_unaligned_le32(hdr + 184) != MD1_HEADER_SIZE ||
++	    !len || len > fw->size - MD1_HEADER_SIZE ||
++	    len > get_unaligned_le32(hdr + 172) || get_unaligned_le32(hdr + 172) > MD1_PRIVATE_SIZE)
++		goto release;
++
++	ret = -ENOMEM;
++	page = kmalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!page)
++		goto release;
++	dst = ioremap_wc(region->base, len);
++	if (dst) {
++		memcpy_toio(dst, fw->data, len);
++		wmb();
++		ret = 0;
++		for (pos = 0; pos < len; pos += count) {
++			count = min_t(u32, PAGE_SIZE, len - pos);
++			memcpy_fromio(page, dst + pos, count);
++			if (memcmp(page, fw->data + pos, count)) {
++				ret = -EIO;
++				break;
++			}
++			cond_resched();
++		}
++		iounmap(dst);
++	}
++	kfree(page);
++	if (!ret) {
++		md1_staged = len;
++		md1_stage_base = region->base;
++	}
++release:
++	release_firmware(fw);
++	return ret;
++}
++
++static ssize_t firmware_stage_store(struct device *dev, struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	int ret;
++
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	mutex_lock(&md1_stage_lock);
++	if (!md1_staged)
++		md1_result = md1_stage(dev);
++	ret = md1_result;
++	mutex_unlock(&md1_stage_lock);
++	return ret ? ret : (ssize_t)count;
++}
++
++static ssize_t firmware_stage_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	ssize_t len;
++
++	mutex_lock(&md1_stage_lock);
++	len = sysfs_emit(buf, "errno=%d verified_bytes=%u phys=%pa\n",
++			 md1_result, md1_staged, &md1_stage_base);
++	mutex_unlock(&md1_stage_lock);
++	return len;
++}
++static DEVICE_ATTR_RW(firmware_stage);
++static struct attribute *ccci_attrs[] = { &dev_attr_boot_maps.attr, &dev_attr_firmware_stage.attr, NULL };
++ATTRIBUTE_GROUPS(ccci);
++
++static struct miscdevice ccci_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name  = "mt6592_ccci",
++	.groups = ccci_groups,
++	.fops  = &ccci_fops,
++};
++
++static ssize_t connsys_read(struct file *f, char __user *buf, size_t len, loff_t *off)
++{
++	char tmp[96];
++	u32 pwr = spm_base ? readl(spm_base + SPM_CONN_PWR_CON) : 0;
++	int n = scnprintf(tmp, sizeof(tmp), "CONN_PWR=0x%08x CHIPID=0x%04x EMI=%s\n",
++			  pwr, conn_chip_id, connsys_emi ? "OK" : "NO");
++	return simple_read_from_buffer(buf, len, off, tmp, n);
++}
++
++static ssize_t connsys_write(struct file *f, const char __user *buf, size_t len, loff_t *off)
++{
++	char cmd[16];
++	size_t n = min(len, sizeof(cmd) - 1);
++
++	if (copy_from_user(cmd, buf, n))
++		return -EFAULT;
++	cmd[n] = '\0';
++	if (cmd[0] == '1')
++		mt6592_connsys_power_on();
++	return len;
++}
++
++static const struct file_operations connsys_fops = {
++	.owner = THIS_MODULE,
++	.read  = connsys_read,
++	.write = connsys_write,
++};
++
++static struct miscdevice connsys_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name  = "mt6592_connsys",
++	.fops  = &connsys_fops,
++};
++
++/* Standard Linux evdev input driver for MUCH Snail 78P01 14-button PSP Gamepad (/dev/input/event0) */
++#define GPIO_PHYS_BASE 0x10005000u
++
++struct gpad_key {
++	int gpio;
++	unsigned int code;
++	int idle;
++};
++
++static struct gpad_key gpad_keys[14] = {
++	{ 114, BTN_DPAD_UP,    1 },
++	{  82, BTN_DPAD_DOWN,  1 },
++	{  83, BTN_DPAD_LEFT,  1 },
++	{  81, BTN_DPAD_RIGHT, 1 },
++	{ 167, BTN_SOUTH,      1 }, /* CROSS */
++	{  92, BTN_EAST,       1 }, /* CIRCLE */
++	{ 168, BTN_WEST,       1 }, /* SQUARE */
++	{   5, BTN_NORTH,      1 }, /* TRIANGLE */
++	{ 117, BTN_TL,         1 }, /* L1 */
++	{ 118, BTN_TR,         1 }, /* R1 */
++	{  11, BTN_START,      1 },
++	{  74, BTN_SELECT,     1 },
++	{   3, BTN_MODE,       1 }, /* HOME */
++	{   6, KEY_BACK,       1 },
++};
++
++static void __iomem *gpad_gpio_base;
++static struct input_dev *gpad_input;
++static struct delayed_work gpad_work;
++
++static inline int gpad_read_gpio(int pin)
++{
++	u32 off = 0x500 + ((pin >> 4) << 4);
++	return (readl(gpad_gpio_base + off) >> (pin & 15)) & 1;
++}
++
++static void gpad_poll_fn(struct work_struct *w)
++{
++	int i;
++
++	if (gpad_gpio_base && gpad_input) {
++		for (i = 0; i < 14; i++) {
++			int v = gpad_read_gpio(gpad_keys[i].gpio);
++			input_report_key(gpad_input, gpad_keys[i].code, v != gpad_keys[i].idle);
++		}
++		input_sync(gpad_input);
++	}
++	schedule_delayed_work(&gpad_work, msecs_to_jiffies(16));
++}
++
++static void mt6592_gamepad_init(void)
++{
++	int i;
++
++	gpad_gpio_base = ioremap(GPIO_PHYS_BASE, 0x1000);
++	if (!gpad_gpio_base)
++		return;
++	gpad_input = input_allocate_device();
++	if (!gpad_input)
++		return;
++
++	gpad_input->name = "MUCH 78P01 PSP Gamepad";
++	gpad_input->phys = "mt6592-gpio/input0";
++	gpad_input->id.bustype = BUS_HOST;
++	gpad_input->id.vendor  = 0x054c;
++	gpad_input->id.product = 0x7801;
++	gpad_input->id.version = 0x0100;
++
++	__set_bit(EV_KEY, gpad_input->evbit);
++	for (i = 0; i < 14; i++) {
++		gpad_keys[i].idle = gpad_read_gpio(gpad_keys[i].gpio);
++		__set_bit(gpad_keys[i].code, gpad_input->keybit);
++	}
++	if (input_register_device(gpad_input) == 0) {
++		INIT_DELAYED_WORK(&gpad_work, gpad_poll_fn);
++		schedule_delayed_work(&gpad_work, msecs_to_jiffies(50));
++		pr_info("mt6592-subsys: registered MUCH 78P01 PSP Gamepad (/dev/input/event0)\n");
++	} else {
++		input_free_device(gpad_input);
++		gpad_input = NULL;
++	}
++}
++
++static int __init mt6592_subsys_late_init(void)
++{
++	void __iomem *infra = ioremap(0x10001000u, 0x1000);
++
++	if (infra) {
++		md_rom_map = readl(infra + 0x300);
++		md_shared_map = readl(infra + 0x308);
++		conn_map_at_boot = readl(infra + 0x310);
++		maps_sampled = true;
++		iounmap(infra);
++	}
++	ccif_ap_base = ioremap(AP_CCIF0_PHYS_BASE, 0x1000);
++	connsys_base = ioremap(CONNSYS_PHYS_BASE, 0x1000);
++	connsys_emi  = ioremap(CONNSYS_EMI_PHYS + CONNSYS_EMI_OFFSET, CONNSYS_EMI_SIZE);
++	mt6592_connsys_power_on();
++	mt6592_gamepad_init();
++	misc_register(&ccci_misc);
++	misc_register(&connsys_misc);
++	pr_info("mt6592-subsys: registered /dev/mt6592_ccci and /dev/mt6592_connsys\n");
++	return 0;
++}
++late_initcall(mt6592_subsys_late_init);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MT6592 open-source subsystem bring-up (MFG/Lima, CCCI, CONNSYS)");
+--- /dev/null
++++ b/sound/arm/mt6592-afe.c
+@@ -0,0 +1,722 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MUCH Snail 78P01 (MT6592 AFE + MT6322 codec + external speaker amp) ALSA driver.
++ *
++ * Every register write below reproduces the stock firmware (kernel 3.4.39
++ * AudDrv + libaudio.primary.default.so), see the notes in
++ * drivers/audio-reverse/MT6592_78P01_AUDIO.md:
++ *  - clocks: INFRA_PDN bit 5, TOPCKGEN CLK_CFG_3 (0x70) MUX_AUDIO (bit 23) and
++ *    MUX_AUDINTBUS (bit 31), AUDIO_TOP_CON0 = 0x60004000 (AudDrv_Clk_On),
++ *    MT6322 RG_CLKSQ_EN_AUD (0x102 bit 0, AudDrv_ANA_Clk_On);
++ *  - AFE digital: AudioDigitalControl::SetI2SDacOut/SetI2SDacEnable,
++ *    SetMemIfSampleRate, AudioInterConnection tables (I05/I06 -> O03/O04 for
++ *    DL1, I07/I08 -> O03/O04 for DL2, summed by the hardware);
++ *  - MT6322 digital/analog: AudioPlatformDevice::AnalogOpen/Close and
++ *    AudioMachineDevice::AnalogOpen/Close for DEVICE_OUT_HEADSET*, the speaker
++ *    path is the headset path plus Sound_Speaker_Turnon (GPIO 119 high, 10 ms).
++ *
++ * PCM 0 = DL1 in the AFE internal SRAM (as stock), for games and apps.
++ * PCM 1 = DL2 in DRAM, for the phone firmware UI sounds.
++ * Both run at 44100 Hz S16_LE stereo; alsa-lib "plug" converts the rest.
++ * Period interrupts are replaced by an hrtimer reading the DMA read pointer.
++ *
++ * simulate=1 (QEMU tests only): AFE registers and SRAM are plain RAM, the DMA
++ * read pointer advances with time, PMIC/GPIO/clock writes are skipped.
++ */
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/hrtimer.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/uio.h>
++#include <linux/version.h>
++#include <linux/workqueue.h>
++#include <sound/control.h>
++#include <sound/core.h>
++#include <sound/initval.h>
++#include <sound/pcm.h>
++
++#define RATE		44100
++#define RATE_CODE	9	/* SampleRateTransform/I2SSampleRateTransform(44100) */
++#define NEWIF_CODE	7	/* GetDLNewIFFrequency(44100) */
++
++/* AFE (0x11220000) */
++#define AUDIO_TOP_CON0		0x000
++#define AFE_DAC_CON0		0x010
++#define AFE_DAC_CON1		0x014
++#define AFE_CONN1		0x024
++#define AFE_CONN2		0x028
++#define AFE_I2S_CON1		0x034
++#define AFE_DL1_BASE		0x040
++#define AFE_DL1_CUR		0x044
++#define AFE_DL1_END		0x048
++#define AFE_DL2_BASE		0x050
++#define AFE_DL2_CUR		0x054
++#define AFE_DL2_END		0x058
++#define AFE_ADDA_DL_SRC2_CON0	0x108
++#define AFE_ADDA_DL_SRC2_CON1	0x10c
++#define AFE_ADDA_UL_DL_CON0	0x124
++#define AFE_ADDA_PREDIS_CON0	0x260
++#define AFE_ADDA_PREDIS_CON1	0x264
++#define AFE_ADDA_NEWIF_CFG	0x4c4
++
++#define TOPCK_PHYS	0x10000000
++#define INFRA_PHYS	0x10001000
++#define GPIO_PHYS	0x10005000
++#define PWRAP_PHYS	0x1000d000
++
++#define SPK_GPIO	119
++#define DL1_MAX_BYTES	16384	/* AudDrv_Allocate_DL1_Buffer limit, SRAM */
++#define DL2_MAX_BYTES	65536
++
++enum { DL1, DL2, NSTREAMS };
++
++static bool simulate;
++module_param(simulate, bool, 0444);
++MODULE_PARM_DESC(simulate, "QEMU test mode: fake registers, no PMIC/GPIO access");
++
++struct afe_stream {
++	struct mt6592_afe *afe;
++	struct snd_pcm_substream *ss;
++	struct hrtimer timer;
++	ktime_t tick;
++	u32 base;		/* physical buffer start seen by the AFE */
++	u32 bytes;
++	bool running;
++	u64 sim_energy, sim_frames;	/* simulate: what the fake DMA consumed */
++};
++
++struct mt6592_afe {
++	struct device *dev;
++	void __iomem *afe, *sram, *topck, *infra, *gpio, *pwrap;
++	phys_addr_t sram_phys;
++	struct snd_card *card;
++	spinlock_t reg_lock;	/* AFE read-modify-write */
++	struct mutex pwr_lock;	/* power sequence, PMIC access, users */
++	int users;
++	bool powered;
++	struct delayed_work off_work;
++	struct afe_stream st[NSTREAMS];
++	int volume;		/* 0..7, 7 = loudest */
++	bool speaker;
++};
++
++/* ---- register helpers ---- */
++
++static void afe_rmw(struct mt6592_afe *a, u32 reg, u32 val, u32 mask)
++{
++	unsigned long flags;
++	u32 v;
++
++	spin_lock_irqsave(&a->reg_lock, flags);
++	v = readl(a->afe + reg);
++	writel((v & ~mask) | (val & mask), a->afe + reg);
++	spin_unlock_irqrestore(&a->reg_lock, flags);
++}
++
++/* PMIC_WRAP WACS2, as pwrap_wacs2_hal: CMD 0x9c, RDATA/FSM 0xa0, VLDCLR 0xa4 */
++static int pw_wait(struct mt6592_afe *a, u32 state)
++{
++	int t;
++
++	for (t = 0; t < 10000; t++) {
++		if (((readl(a->pwrap + 0xa0) >> 16) & 7) == state)
++			return 0;
++		udelay(1);
++	}
++	return -ETIMEDOUT;
++}
++
++static int pmic_read(struct mt6592_afe *a, u16 reg, u16 *val)
++{
++	if (pw_wait(a, 0))
++		return -ETIMEDOUT;
++	writel(((u32)reg >> 1) << 16, a->pwrap + 0x9c);
++	if (pw_wait(a, 6))
++		return -ETIMEDOUT;
++	*val = readl(a->pwrap + 0xa0) & 0xffff;
++	writel(1, a->pwrap + 0xa4);
++	return 0;
++}
++
++static int pmic_write(struct mt6592_afe *a, u16 reg, u16 val)
++{
++	if (pw_wait(a, 0))
++		return -ETIMEDOUT;
++	writel(BIT(31) | (((u32)reg >> 1) << 16) | val, a->pwrap + 0x9c);
++	return pw_wait(a, 0);
++}
++
++/*
++ * Ana_Set_Reg: read-modify-write. The firmware UI also uses WACS2 (battery,
++ * vibrator) from userspace, so each update is read back and retried.
++ * verify=false for set/clear and trigger registers that read back differently.
++ */
++static int ana_set(struct mt6592_afe *a, u16 reg, u16 val, u16 mask, bool verify)
++{
++	int tries;
++	u16 cur;
++
++	if (simulate)
++		return 0;
++	for (tries = 0; tries < 4; tries++) {
++		if (pmic_read(a, reg, &cur))
++			continue;
++		if (pmic_write(a, reg, (cur & ~mask) | (val & mask)))
++			continue;
++		if (!verify)
++			return 0;
++		if (!pmic_read(a, reg, &cur) && (cur & mask) == (val & mask))
++			return 0;
++	}
++	dev_warn(a->dev, "PMIC 0x%04x <- 0x%04x/0x%04x failed\n", reg, val, mask);
++	return -EIO;
++}
++
++#define ANA(reg, val, mask)	ana_set(a, reg, val, mask, true)
++#define ANA_NV(reg, val, mask)	ana_set(a, reg, val, mask, false)
++
++/* AudioPlatformDevice::TopCtlChangeTrigger / DCChangeTrigger (0x4016 bits 8/9) */
++static void ana_trigger(struct mt6592_afe *a, u16 status_bit, u16 trig_bit)
++{
++	u16 v = 0;
++
++	if (simulate)
++		return;
++	pmic_read(a, 0x4016, &v);
++	ANA_NV(0x4016, (v & status_bit) ? 0 : trig_bit, trig_bit);
++}
++
++static void speaker_amp(struct mt6592_afe *a, bool on)
++{
++	u32 bank = (SPK_GPIO >> 4) * 0x10, bit = BIT(SPK_GPIO & 15);
++	u32 mode = 0x600 + (SPK_GPIO / 5) * 0x10, shift = (SPK_GPIO % 5) * 3;
++
++	if (simulate)
++		return;
++	writel(readl(a->gpio + mode) & ~(7u << shift), a->gpio + mode);	/* GPIO mode */
++	writel(bit, a->gpio + bank + 0x004);					/* DIR out */
++	writel(bit, a->gpio + 0x400 + bank + (on ? 0x004 : 0x008));		/* DOUT */
++}
++
++static u16 hp_gain(struct mt6592_afe *a)
++{
++	u16 att = 7 - clamp(a->volume, 0, 7);	/* SetHeadPhoneGain: field = 7 - level */
++
++	return (att << 12) | (att << 8) | 0x14;
++}
++
++/* ---- power sequences (pwr_lock held) ---- */
++
++static void afe_power_on(struct mt6592_afe *a)
++{
++	u32 v;
++
++	if (a->powered)
++		return;
++	/* clocks */
++	if (!simulate) {
++		writel(BIT(5), a->infra + 0x44);		/* INFRA_PDN_CLR: audio bus */
++		v = readl(a->topck + 0x70);			/* MUX_AUDIO / MUX_AUDINTBUS on */
++		writel(v & ~(BIT(23) | BIT(31)), a->topck + 0x70);
++	}
++	writel(0x60004000, a->afe + AUDIO_TOP_CON0);		/* AudDrv_Clk_On */
++	ANA(0x0102, 0x0001, 0x0001);				/* RG_CLKSQ_EN_AUD */
++
++	/* AFE digital, SetI2SDacOut(44100) */
++	writel(0, a->afe + AFE_ADDA_PREDIS_CON0);
++	writel(0, a->afe + AFE_ADDA_PREDIS_CON1);
++	writel(0x73001802, a->afe + AFE_ADDA_DL_SRC2_CON0);
++	writel(0xf74f0000, a->afe + AFE_ADDA_DL_SRC2_CON1);
++	writel((RATE_CODE << 8) | BIT(3), a->afe + AFE_I2S_CON1);	/* I2S format */
++	afe_rmw(a, AFE_DAC_CON1, (RATE_CODE << 4) | RATE_CODE, 0xff);	/* DL2 | DL1 rate */
++	afe_rmw(a, AFE_CONN1, BIT(21) | BIT(23), BIT(21) | BIT(23));	/* I05, I07 -> O03 */
++	afe_rmw(a, AFE_CONN2, BIT(6) | BIT(8), BIT(6) | BIT(8));	/* I06, I08 -> O04 */
++	/* SetI2SDacEnable(true) */
++	afe_rmw(a, AFE_ADDA_DL_SRC2_CON0, 1, 1);
++	afe_rmw(a, AFE_I2S_CON1, 1, 1);
++	afe_rmw(a, AFE_ADDA_NEWIF_CFG, 0x10, 0x10);
++	afe_rmw(a, AFE_ADDA_UL_DL_CON0, 1, 1);
++	afe_rmw(a, AFE_ADDA_NEWIF_CFG, 0, 0x10);
++	afe_rmw(a, AFE_DAC_CON0, 1, 1);				/* SetAfeEnable */
++
++	/* AudioPlatformDevice::AnalogOpen(DEVICE_OUT_HEADSETR) */
++	ANA_NV(0x010c, 0x0100, 0x0100);
++	ANA(0x4024, (NEWIF_CODE << 12) | 0x330, 0xffff);
++	ANA(0x4002, RATE_CODE, 0x000f);
++	ANA(0x4006, 0, 0xffff);					/* DC calibration: none */
++	ANA(0x4008, 0, 0xffff);
++	ANA(0x4014, 1, 1);
++	ana_trigger(a, BIT(1), BIT(9));				/* DCChangeTrigger */
++	ana_trigger(a, BIT(0), BIT(8));				/* TopCtlChangeTrigger */
++	ANA(0x4000, 1, 1);					/* downlink on */
++
++	/* AudioMachineDevice::AnalogOpen(DEVICE_OUT_HEADSETR) */
++	ANA(0x070c, 0xf7f2, 0xffff);
++	ANA(0x0700, 0x7000, 0xf000);
++	ANA(0x070a, 0x0014, 0xffff);
++	ANA(0x0708, 0x007c, 0xffff);
++	msleep(10);
++	ANA(0x070c, 0xf5ba, 0xffff);
++	ANA(0x070a, hp_gain(a), 0xffff);
++
++	if (a->speaker) {					/* SET_SPEAKER_ON */
++		speaker_amp(a, true);
++		msleep(10);
++	}
++	a->powered = true;
++	dev_info(a->dev, "audio path on (44100 Hz, %s)\n", a->speaker ? "speaker" : "headphones");
++}
++
++static void afe_power_off(struct mt6592_afe *a)
++{
++	if (!a->powered)
++		return;
++	speaker_amp(a, false);					/* SET_SPEAKER_OFF */
++	/* AudioMachineDevice::AnalogClose(DEVICE_OUT_HEADSETR) */
++	ANA(0x070a, 0x0014, 0xffff);
++	ANA(0x070c, 0xf7f2, 0xffff);
++	ANA(0x0708, 0x0000, 0xffff);
++	/* AudioPlatformDevice::AnalogClose(DEVICE_OUT_HEADSETR) */
++	ANA(0x4000, 0, 1);
++	ana_trigger(a, BIT(0), BIT(8));
++	ANA(0x4006, 0, 0xffff);
++	ANA(0x4008, 0, 0xffff);
++	ANA(0x4014, 0, 1);
++	ana_trigger(a, BIT(1), BIT(9));
++	ANA_NV(0x010a, 0x0100, 0x0100);				/* audio analog clock off */
++	/* SetI2SDacEnable(false), AFE off */
++	afe_rmw(a, AFE_ADDA_DL_SRC2_CON0, 0, 1);
++	afe_rmw(a, AFE_I2S_CON1, 0, 1);
++	afe_rmw(a, AFE_ADDA_UL_DL_CON0, 0, 1);
++	afe_rmw(a, AFE_DAC_CON0, 0, 1);
++	ANA(0x0102, 0x0000, 0x0001);				/* AudDrv_ANA_Clk_Off */
++	writel(0x00000044, a->afe + AUDIO_TOP_CON0);		/* PDN_AFE | PDN_I2S */
++	a->powered = false;
++	dev_info(a->dev, "audio path off\n");
++}
++
++static void afe_off_work(struct work_struct *w)
++{
++	struct mt6592_afe *a = container_of(w, struct mt6592_afe, off_work.work);
++
++	mutex_lock(&a->pwr_lock);
++	if (!a->users)
++		afe_power_off(a);
++	mutex_unlock(&a->pwr_lock);
++}
++
++/* ---- PCM ---- */
++
++static const struct snd_pcm_hardware afe_hw_dl1 = {
++	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_44100,
++	.rate_min = RATE, .rate_max = RATE,
++	.channels_min = 2, .channels_max = 2,
++	.buffer_bytes_max = DL1_MAX_BYTES,
++	.period_bytes_min = 256, .period_bytes_max = DL1_MAX_BYTES / 2,
++	.periods_min = 2, .periods_max = 64,
++};
++
++static const struct snd_pcm_hardware afe_hw_dl2 = {
++	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
++		SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_44100,
++	.rate_min = RATE, .rate_max = RATE,
++	.channels_min = 2, .channels_max = 2,
++	.buffer_bytes_max = DL2_MAX_BYTES,
++	.period_bytes_min = 256, .period_bytes_max = DL2_MAX_BYTES / 2,
++	.periods_min = 2, .periods_max = 64,
++};
++
++static const u32 dl_base[] = { AFE_DL1_BASE, AFE_DL2_BASE };
++static const u32 dl_cur[] = { AFE_DL1_CUR, AFE_DL2_CUR };
++static const u32 dl_end[] = { AFE_DL1_END, AFE_DL2_END };
++static const u32 dl_on[] = { BIT(1), BIT(2) };	/* SetMemoryPathEnable(block): bit block+1 */
++
++static enum hrtimer_restart afe_tick(struct hrtimer *t)
++{
++	struct afe_stream *s = container_of(t, struct afe_stream, timer);
++
++	if (!READ_ONCE(s->running))
++		return HRTIMER_NORESTART;
++	if (simulate) {
++		struct mt6592_afe *a = s->afe;
++		int id = s - a->st;
++		u32 pos = readl(a->afe + dl_cur[id]) - s->base;
++		u32 step = frames_to_bytes(s->ss->runtime, s->ss->runtime->period_size);
++
++		const void *buf = id == DL1 ? (const void __force *)a->sram : s->ss->runtime->dma_area;
++		u32 i;
++
++		if (pos >= s->bytes)
++			pos = 0;
++		for (i = 0; i < step; i += 2) {
++			s16 v = *(const s16 *)(buf + (pos + i) % s->bytes);
++
++			s->sim_energy += v < 0 ? -v : v;
++		}
++		s->sim_frames += step / 4;
++		writel(s->base + (pos + step) % s->bytes, a->afe + dl_cur[id]);
++	}
++	snd_pcm_period_elapsed(s->ss);
++	hrtimer_forward_now(t, s->tick);
++	return HRTIMER_RESTART;
++}
++
++static int afe_open(struct snd_pcm_substream *ss)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++	int id = ss->pcm->device;
++	int ret;
++
++	ss->runtime->hw = id == DL1 ? afe_hw_dl1 : afe_hw_dl2;
++	/* AudDrv_Allocate_DL1_Buffer: 32-byte aligned base, END = base + len - 1 */
++	ret = snd_pcm_hw_constraint_step(ss->runtime, 0, SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 32);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_step(ss->runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 32);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_integer(ss->runtime, SNDRV_PCM_HW_PARAM_PERIODS);
++	if (ret < 0)
++		return ret;
++	a->st[id].ss = ss;
++	mutex_lock(&a->pwr_lock);
++	a->users++;
++	cancel_delayed_work(&a->off_work);
++	mutex_unlock(&a->pwr_lock);
++	return 0;
++}
++
++static int afe_close(struct snd_pcm_substream *ss)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++
++	mutex_lock(&a->pwr_lock);
++	if (!--a->users)
++		schedule_delayed_work(&a->off_work, msecs_to_jiffies(2000));
++	mutex_unlock(&a->pwr_lock);
++	return 0;
++}
++
++static int afe_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_params *p)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++	struct afe_stream *s = &a->st[ss->pcm->device];
++
++	s->bytes = params_buffer_bytes(p);
++	if (ss->pcm->device == DL1) {
++		if (s->bytes > DL1_MAX_BYTES)
++			return -EINVAL;
++		ss->runtime->dma_bytes = s->bytes;
++		s->base = a->sram_phys;
++	} else {
++		s->base = ss->runtime->dma_addr;
++	}
++	if (s->base & 31)
++		return -EINVAL;
++	s->tick = ns_to_ktime(div_u64((u64)params_period_size(p) * NSEC_PER_SEC, RATE));
++	mutex_lock(&a->pwr_lock);
++	afe_power_on(a);	/* the SRAM is only reachable with the AFE clock on */
++	mutex_unlock(&a->pwr_lock);
++	return 0;
++}
++
++static int afe_prepare(struct snd_pcm_substream *ss)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++	int id = ss->pcm->device;
++	struct afe_stream *s = &a->st[id];
++
++	writel(s->base, a->afe + dl_base[id]);
++	writel(s->base + s->bytes - 1, a->afe + dl_end[id]);
++	if (simulate)
++		writel(s->base, a->afe + dl_cur[id]);
++	s->sim_energy = s->sim_frames = 0;
++	if (id == DL1)
++		memset_io(a->sram, 0, s->bytes);
++	return 0;
++}
++
++static int afe_trigger(struct snd_pcm_substream *ss, int cmd)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++	int id = ss->pcm->device;
++	struct afe_stream *s = &a->st[id];
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		afe_rmw(a, AFE_DAC_CON0, dl_on[id], dl_on[id]);
++		WRITE_ONCE(s->running, true);
++		hrtimer_start(&s->timer, s->tick, HRTIMER_MODE_REL_SOFT);
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		WRITE_ONCE(s->running, false);
++		hrtimer_try_to_cancel(&s->timer);
++		afe_rmw(a, AFE_DAC_CON0, 0, dl_on[id]);
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static snd_pcm_uframes_t afe_pointer(struct snd_pcm_substream *ss)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++	int id = ss->pcm->device;
++	struct afe_stream *s = &a->st[id];
++	u32 cur = readl(a->afe + dl_cur[id]);
++
++	if (cur < s->base || cur >= s->base + s->bytes)
++		return 0;
++	return bytes_to_frames(ss->runtime, cur - s->base);
++}
++
++static int afe_hw_free(struct snd_pcm_substream *ss)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++	struct afe_stream *s = &a->st[ss->pcm->device];
++
++	hrtimer_cancel(&s->timer);
++	if (simulate)
++		dev_info(a->dev, "sim DL%d frames=%llu energy=%llu\n", ss->pcm->device + 1,
++			 s->sim_frames, s->sim_energy);
++	return 0;
++}
++
++/* DL1 lives in AFE SRAM (I/O memory): no mmap, copy through the CPU. */
++static int afe_copy_dl1(struct snd_pcm_substream *ss, int channel, unsigned long pos,
++			struct iov_iter *iter, unsigned long bytes)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++	u8 tmp[256];
++
++	while (bytes) {
++		size_t n = min_t(unsigned long, bytes, sizeof(tmp));
++
++		if (copy_from_iter(tmp, n, iter) != n)
++			return -EFAULT;
++		memcpy_toio(a->sram + pos, tmp, n);
++		pos += n;
++		bytes -= n;
++	}
++	return 0;
++}
++
++static int afe_silence_dl1(struct snd_pcm_substream *ss, int channel, unsigned long pos,
++			   unsigned long bytes)
++{
++	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
++
++	memset_io(a->sram + pos, 0, bytes);
++	return 0;
++}
++
++static const struct snd_pcm_ops afe_ops_dl1 = {
++	.open = afe_open, .close = afe_close, .hw_params = afe_hw_params,
++	.hw_free = afe_hw_free, .prepare = afe_prepare, .trigger = afe_trigger,
++	.pointer = afe_pointer, .copy = afe_copy_dl1, .fill_silence = afe_silence_dl1,
++};
++
++static const struct snd_pcm_ops afe_ops_dl2 = {
++	.open = afe_open, .close = afe_close, .hw_params = afe_hw_params,
++	.hw_free = afe_hw_free, .prepare = afe_prepare, .trigger = afe_trigger,
++	.pointer = afe_pointer,
++};
++
++/* ---- mixer ---- */
++
++static int vol_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *u)
++{
++	u->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	u->count = 1;
++	u->value.integer.min = 0;
++	u->value.integer.max = 7;
++	return 0;
++}
++
++static int vol_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	struct mt6592_afe *a = snd_kcontrol_chip(k);
++
++	u->value.integer.value[0] = a->volume;
++	return 0;
++}
++
++static int vol_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	struct mt6592_afe *a = snd_kcontrol_chip(k);
++	int v = clamp_t(long, u->value.integer.value[0], 0, 7);
++	int changed;
++
++	mutex_lock(&a->pwr_lock);
++	changed = v != a->volume;
++	a->volume = v;
++	if (changed && a->powered)
++		ANA(0x070a, hp_gain(a), 0xffff);
++	mutex_unlock(&a->pwr_lock);
++	return changed;
++}
++
++static int spk_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	struct mt6592_afe *a = snd_kcontrol_chip(k);
++
++	u->value.integer.value[0] = a->speaker;
++	return 0;
++}
++
++static int spk_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	struct mt6592_afe *a = snd_kcontrol_chip(k);
++	bool on = !!u->value.integer.value[0];
++	int changed;
++
++	mutex_lock(&a->pwr_lock);
++	changed = on != a->speaker;
++	a->speaker = on;
++	if (changed && a->powered)
++		speaker_amp(a, on);
++	mutex_unlock(&a->pwr_lock);
++	return changed;
++}
++
++static const struct snd_kcontrol_new afe_controls[] = {
++	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Master Playback Volume",
++	  .info = vol_info, .get = vol_get, .put = vol_put },
++	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Speaker Playback Switch",
++	  .info = snd_ctl_boolean_mono_info, .get = spk_get, .put = spk_put },
++};
++
++/* ---- probe ---- */
++
++static int afe_new_pcm(struct mt6592_afe *a, int id, const char *name)
++{
++	struct snd_pcm *pcm;
++	int ret = snd_pcm_new(a->card, name, id, 1, 0, &pcm);
++
++	if (ret)
++		return ret;
++	pcm->private_data = a;
++	strscpy(pcm->name, name, sizeof(pcm->name));
++	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, id == DL1 ? &afe_ops_dl1 : &afe_ops_dl2);
++	if (id == DL2)
++		snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, a->dev,
++					       DL2_MAX_BYTES, DL2_MAX_BYTES);
++	return 0;
++}
++
++static int mt6592_afe_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6592_afe *a;
++	struct resource *res;
++	int i, ret;
++
++	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
++	if (!a)
++		return -ENOMEM;
++	a->dev = dev;
++	a->volume = 5;		/* stock headset gain 0x2214 */
++	a->speaker = true;
++	spin_lock_init(&a->reg_lock);
++	mutex_init(&a->pwr_lock);
++	INIT_DELAYED_WORK(&a->off_work, afe_off_work);
++
++	if (simulate) {
++		void *ram = devm_kzalloc(dev, 0x1000 + DL1_MAX_BYTES, GFP_KERNEL);
++
++		if (!ram)
++			return -ENOMEM;
++		a->afe = (void __iomem *)ram;
++		a->sram = (void __iomem *)ram + 0x1000;
++		a->sram_phys = 0x11221000;
++		a->topck = a->infra = a->gpio = a->pwrap = a->afe;
++	} else {
++		a->afe = devm_platform_ioremap_resource(pdev, 0);
++		if (IS_ERR(a->afe))
++			return PTR_ERR(a->afe);
++		res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++		if (!res || resource_size(res) < DL1_MAX_BYTES)
++			return -EINVAL;
++		a->sram_phys = res->start;
++		a->sram = devm_ioremap_wc(dev, res->start, DL1_MAX_BYTES);
++		/* Shared with other drivers and the firmware UI: map, do not claim. */
++		a->topck = devm_ioremap(dev, TOPCK_PHYS, 0x100);
++		a->infra = devm_ioremap(dev, INFRA_PHYS, 0x100);
++		a->gpio = devm_ioremap(dev, GPIO_PHYS, 0x1000);
++		a->pwrap = devm_ioremap(dev, PWRAP_PHYS, 0x1000);
++		if (!a->sram || !a->topck || !a->infra || !a->gpio || !a->pwrap)
++			return -ENOMEM;
++	}
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	for (i = 0; i < NSTREAMS; i++) {
++		a->st[i].afe = a;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++		hrtimer_setup(&a->st[i].timer, afe_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
++#else
++		hrtimer_init(&a->st[i].timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
++		a->st[i].timer.function = afe_tick;
++#endif
++	}
++
++	ret = snd_card_new(dev, SNDRV_DEFAULT_IDX1, "MT6592", THIS_MODULE, 0, &a->card);
++	if (ret)
++		return ret;
++	strscpy(a->card->driver, "mt6592-afe", sizeof(a->card->driver));
++	strscpy(a->card->shortname, "MT6592 AFE", sizeof(a->card->shortname));
++	strscpy(a->card->longname, "MUCH 78P01 MT6592 AFE + MT6322", sizeof(a->card->longname));
++	ret = afe_new_pcm(a, DL1, "DL1 giochi e app");
++	if (!ret)
++		ret = afe_new_pcm(a, DL2, "DL2 sistema");
++	for (i = 0; !ret && i < ARRAY_SIZE(afe_controls); i++)
++		ret = snd_ctl_add(a->card, snd_ctl_new1(&afe_controls[i], a));
++	if (!ret)
++		ret = snd_card_register(a->card);
++	if (ret) {
++		snd_card_free(a->card);
++		return ret;
++	}
++	platform_set_drvdata(pdev, a);
++	dev_info(dev, "MT6592 AFE: DL1 SRAM %pa, DL2 DRAM, 44100 Hz\n", &a->sram_phys);
++	return 0;
++}
++
++static void mt6592_afe_remove(struct platform_device *pdev)
++{
++	struct mt6592_afe *a = platform_get_drvdata(pdev);
++
++	snd_card_free(a->card);
++	cancel_delayed_work_sync(&a->off_work);
++	mutex_lock(&a->pwr_lock);
++	afe_power_off(a);
++	mutex_unlock(&a->pwr_lock);
++}
++
++static const struct of_device_id mt6592_afe_of[] = {
++	{ .compatible = "much,mt6592-afe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6592_afe_of);
++
++static struct platform_driver mt6592_afe_driver = {
++	.probe = mt6592_afe_probe,
++	.remove = mt6592_afe_remove,
++	.driver = { .name = "mt6592-afe", .of_match_table = mt6592_afe_of },
++};
++module_platform_driver(mt6592_afe_driver);
++
++MODULE_DESCRIPTION("MUCH 78P01 MT6592 AFE / MT6322 ALSA driver");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,1 @@
+console=ttyMT0,921600n1 vmalloc=496M slub_max_order=0 lcm=0-fl11280_dsi_vdo_lcm_drv fps=6276 bootprof.pl_t=1606 bootprof.lk_t=1136 printk.disable_uart=1 boot_reason=0 ö

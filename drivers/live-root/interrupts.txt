@@ -1,0 +1,72 @@
+           CPU0       
+ 14:      10622         -  debug-signal
+ 29:      14189         -  timer
+ 88:          0         -  mtk_cpuxgpt0
+ 89:          0         -  mtk_cpuxgpt1
+ 90:          0         -  mtk_cpuxgpt2
+ 91:          0         -  mtk_cpuxgpt3
+ 92:          0         -  mtk_cpuxgpt4
+ 93:          0         -  mtk_cpuxgpt5
+ 94:          0         -  mtk_cpuxgpt6
+ 95:          0         -  mtk_cpuxgpt7
+ 96:        189         -  musb-hdrc.0
+102:          0         -  mtk-thermal
+103:      12180         -  mtk-msdc
+104:          0         -  mtk-msdc
+108:        884         -  mt-i2c
+109:        534         -  mt-i2c
+110:        995         -  mt-i2c
+115:          0         -  mtk-uart
+121:          0         -  GDMA1
+122:          0         -  GDMA2
+137:          0         -  M4U_device
+138:          0         -  M4U_device
+139:          0         -  M4U_device
+140:          0         -  M4U_device
+142:          0         -  mt-spi.0
+149:          7         -  ptp
+158:          0         -  mt_emi_mpu, mt_devapc
+168:        230         -  Afe_ISR_Handle
+176:         12         -  mt6592-gpt
+177:        441         -  EINT
+187:          0         -  pmic_wrap
+188:          0         -  mtk-kpd
+189:          0         -  mt-spm
+200:          0         -  MAU0
+201:          0         -  MAU1
+202:          0         -  MAU2
+203:          0         -  Vcodec
+204:          0         -  Vcodec
+205:          1         -  jpeg_enc_driver
+207:          0         -  isp
+216:       8722         -  mtk_disp
+217:       3802         -  mtk_disp
+218:          0         -  mtk_disp
+219:       1071         -  mtk_disp
+220:       2908         -  mtk_disp
+221:          1         -  mtkfb
+223:          0         -  mtk_disp
+225:        895         -  mtk_disp
+227:          0         -  mtk_disp
+232:          0         -  MAU5
+233:          0         -  MJC
+234:       2363         -  mali_gp_irq_handlers
+235:          0         -  mali_mmu_irq_handlers
+236:          0         -  mali_pp_irq_handlers
+237:          0         -  mali_mmu_irq_handlers
+238:          0         -  mali_pp_irq_handlers
+239:          0         -  mali_mmu_irq_handlers
+240:          0         -  mali_pp_irq_handlers
+241:          0         -  mali_mmu_irq_handlers
+242:          0         -  mali_pp_irq_handlers
+243:          0         -  mali_mmu_irq_handlers
+244:       1651         -  mali_pp_irq_handlers
+252:          0         -  BTCVSD_ISR_Handle
+FIQ:              fiq_glue
+IPI0:          0          0          0          0          0          0          0          0  Timer broadcast interrupts
+IPI1:      16342      16409       9605       5249      14670       8682       3651       2128  Rescheduling interrupts
+IPI2:          4          5          5          5          2          5          5          4  Function call interrupts
+IPI3:          4          2          0          0          0          0          2          0  Single function call interrupts
+IPI4:          0          0          0          0          0          0          0          0  CPU stop interrupts
+IPI5:          0          0          0          0          0          0          0          0  CPU backtrace
+Err:          0

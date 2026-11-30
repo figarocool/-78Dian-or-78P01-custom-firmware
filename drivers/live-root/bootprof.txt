@@ -1,0 +1,27 @@
+----------------------------------------
+0	    BOOT PROF (unit:msec)
+----------------------------------------
+      1606        : preloader
+      1136        : lk
+----------------------------------------
+      3105.900692 : Kernel_init_done
+      3222.954153 : INIT: on init start
+      3366.268846 : INIT:eMMC:Mount_START
+      7097.411615 : INIT:eMMC:Mount_END
+      7097.580154 : INIT:PROTECT:Mount_START
+      7163.306154 : INIT:PROTECT:Mount_END
+      7229.060230 : post-fs-data: on modem start
+      7298.562461 : INIT: user build setting
+      9463.194308 : BOOT_Animation:START
+     17728.433385 : Android:PackageManagerService_Start
+     17920.663154 : Android:PMS_scan_START
+     18008.360693 : Android:PMS_scan_done:/system/framework
+     19026.575770 : Android:PMS_scan_done:/system/app
+     19078.357693 : Android:PMS_scan_done:/vendor/app
+     19080.616923 : Android:PMS_scan_data_start
+     19080.840385 : Android:PMS_scan_data_done:/data/app
+     19081.011616 : Android:PMS_scan_data_done:/data/app-private
+     19081.126462 : Android:PMS_scan_END
+     19145.528923 : Android:PMS_READY
+     22871.580616 : BOOT_Animation:END
+----------------------------------------

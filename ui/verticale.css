@@ -1,0 +1,23 @@
+#telefono{display:none}
+@media(orientation:portrait){
+ body{background:radial-gradient(ellipse at 10% 60%,#03b7df,transparent 50%),linear-gradient(155deg,#061025,#073f78 48%,#0889bd 68%,#031833)}
+ main,body>canvas{display:none}
+ time{position:absolute;inset:0 0 auto;padding:.35em 4%;height:4.8%;text-align:right;background:linear-gradient(#303438,#111518);font:500 clamp(12px,3.3vw,22px) Arial,sans-serif}
+ #telefono{position:absolute;inset:6% 0 0;display:flex;flex-direction:column;align-items:center;justify-content:space-between;padding:5vh 0 2vh;font-family:Roboto,Arial,sans-serif}
+ #telefono button{color:white}
+ #telefono button:focus-visible,#telefono button.selezionato{outline:2px solid #9eeeff;outline-offset:3px}
+ .lettore{width:88%;max-width:530px;display:flex;align-items:center;gap:1em;text-align:left;padding:.75em;border:1px solid #ccecff88;border-radius:10px;background:linear-gradient(#63859dbe,#142a418f 51%,#06233ad9);box-shadow:0 3px 9px #00162980}
+ .nota,.app-icon{display:grid;place-items:center;border-radius:18%;box-shadow:inset 0 1px 2px #fffb,0 2px 4px #0008;background:linear-gradient(#56abea,#084494);font-size:2em;width:1.65em;height:1.65em}
+ .traccia{flex:1;min-width:0;display:grid;gap:.4em}.traccia strong{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.traccia small{color:#daebf4}
+ .album{position:relative;width:60%;max-width:380px;aspect-ratio:1.65;transform:rotate(-4deg);isolation:isolate}
+ .album:before,.album:after,.album img{position:absolute;inset:0;width:100%;height:100%;border:4px solid #e0e7eb;box-sizing:border-box;box-shadow:0 4px 10px #00192ba8}
+ .album:before,.album:after{content:'';z-index:-1;background:center/cover url(immagini/deserto.jpg);transform:translate(-9%,5%) rotate(-8deg)}
+ .album:after{background-image:url(immagini/monti.jpg);transform:translate(9%,4%) rotate(12deg)}
+ .album img{object-fit:cover}
+ .dock{width:100%;display:flex;justify-content:space-evenly;padding:1em 0 .5em;background:linear-gradient(transparent,#0b263dc7);border-bottom:1px solid #83ccec65}
+ .dock button{display:grid;justify-items:center;gap:.5em;font-size:clamp(12px,3.4vw,20px)}
+ .dock button:nth-child(2) i{background:linear-gradient(#97db7f,#20734d)}.dock button:nth-child(3) i{background:linear-gradient(#ffbb71,#b3471e)}.dock button:nth-child(4) i{background:linear-gradient(#b3bac7,#3d5165)}
+ .app-icon{font-style:normal}
+}
+
+#chiama .app-icon{background:linear-gradient(#9fdd7d,#3f9142 50%,#276b33)}

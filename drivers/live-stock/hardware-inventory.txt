@@ -1,0 +1,197 @@
+=== system modules ===
+-rw-r--r-- root     root       152500 2014-10-11 19:23 ccci.ko
+-rw-r--r-- root     root       144104 2014-10-11 19:23 ccci_plat.ko
+-rw-r--r-- root     root       303388 2014-10-11 19:23 cifs.ko
+-rw-r--r-- root     root        73144 2014-10-11 19:23 exfat_core.ko
+-rw-r--r-- root     root        26240 2014-10-11 19:23 exfat_fs.ko
+-rw-r--r-- root     root        16020 2014-10-11 19:23 hid-logitech-dj.ko
+-rw-r--r-- root     root       167656 2014-10-11 19:23 mali.ko
+-rw-r--r-- root     root       166540 2014-10-11 19:23 mtk_fm_drv.ko
+-rw-r--r-- root     root        12732 2014-10-11 19:23 mtk_stp_bt_soc.ko
+-rw-r--r-- root     root         9536 2014-10-11 19:23 mtk_stp_gps_soc.ko
+-rw-r--r-- root     root       302976 2014-10-11 19:23 mtk_stp_wmt_soc.ko
+-rw-r--r-- root     root        13744 2014-10-11 19:23 mtk_wmt_detect.ko
+-rw-r--r-- root     root         5432 2014-10-11 19:23 mtk_wmt_wifi_soc.ko
+-rw-r--r-- root     root       295876 2014-10-11 19:23 ntfs.ko
+-rw-r--r-- root     root         2304 2014-10-11 19:23 scsi_wait_scan.ko
+lrw-r--r-- root     root              2014-10-11 19:23 wlan.ko -> wlan_mtk_connsys_mt6592.ko
+-rw-r--r-- root     root       895816 2014-10-11 19:23 wlan_mt.ko
+=== system hw ===
+-rw-r--r-- root     root         5348 2014-10-11 19:23 audio.primary.default.so
+-rw-r--r-- root     root       141076 2014-10-11 19:23 audio_policy.default.so
+-rw-r--r-- root     root         5292 2014-10-11 19:23 audio_policy.stub.so
+-rw-r--r-- root     root      1011292 2014-10-11 19:23 bluetooth.default.so
+-rw-r--r-- root     root        50440 2014-10-11 19:23 camera.default.so
+-rw-r--r-- root     root        46464 2014-10-11 19:23 gps.default.so
+-rw-r--r-- root     root        13816 2014-10-11 19:23 gralloc.default.so
+-rw-r--r-- root     root        21656 2014-08-01 11:08 gralloc.mt6592.so
+-rw-r--r-- root     root        99712 2014-10-11 19:23 hwcomposer.mt6592.so
+-rw-r--r-- root     root         9408 2014-10-11 19:23 keystore.default.so
+-rw-r--r-- root     root        13604 2014-10-11 19:23 libaudio.r_submix.default.so
+-rw-r--r-- root     root         9488 2014-10-11 19:23 libaudio.usb.default.so
+-rw-r--r-- root     root         9496 2014-10-11 19:23 lights.default.so
+-rw-r--r-- root     root         5292 2014-10-11 19:23 local_time.default.so
+-rw-r--r-- root     root         5292 2014-10-11 19:23 power.default.so
+-rw-r--r-- root     root        26280 2014-10-11 19:23 sensors.default.so
+=== vendor hw ===
+-rw-r--r-- root     root        25876 2014-08-01 11:08 audio.a2dp.blueangel.so
+-rw-r--r-- root     root       231152 2014-08-01 11:08 bluetooth.blueangel.so
+=== input devices ===
+I: Bus=0014 Vendor=0000 Product=0000 Version=0000
+N: Name="joystick"
+P: Phys=
+S: Sysfs=/devices/virtual/input/input0
+U: Uniq=
+H: Handlers=event0 cpufreq 
+B: PROP=0
+B: EV=b
+B: KEY=60000000 0 0 0 0 0 1680 0 0 0
+B: ABS=27
+
+I: Bus=0019 Vendor=2454 Product=6500 Version=0010
+N: Name="mtk-kpd"
+P: Phys=
+S: Sysfs=/devices/platform/mtk-kpd/input/input1
+U: Uniq=
+H: Handlers=event1 cpufreq 
+B: PROP=0
+B: EV=3
+B: KEY=80 180018 0 40000800 1c1ed0 0 1012000 c0240000
+
+I: Bus=0019 Vendor=0000 Product=0000 Version=0000
+N: Name="ACCDET"
+P: Phys=
+S: Sysfs=/devices/virtual/input/input2
+U: Uniq=
+H: Handlers=event2 cpufreq 
+B: PROP=0
+B: EV=3
+B: KEY=80 0 78 0 40c0000 0 0 0
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name="hwmdata"
+P: Phys=
+S: Sysfs=/devices/virtual/input/input3
+U: Uniq=
+H: Handlers=event3 cpufreq 
+B: PROP=0
+B: EV=5
+B: REL=2
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name="mtk-tpd"
+P: Phys=
+S: Sysfs=/devices/virtual/input/input4
+U: Uniq=
+H: Handlers=mouse0 event4 cpufreq 
+B: PROP=2
+B: EV=b
+B: KEY=400 0 0 0 0 0 0 0 0 0 0
+B: ABS=2630000 1000003
+
+=== platform devices ===
+Accdet_Driver
+AudDrv_driver_device.0
+AudioMTKBTCVSD.0
+CLK
+M4U_device.0
+MJC.0
+MTK_SMI.0
+alarmtimer
+als_ps
+android_pmem.1
+battery
+battery_meter
+camera-isp.0
+camera-pipemgr
+camera-sysram.0
+ccci-helper.0
+dbg_reg_dump.0
+devapc
+dummy_cam_cal.0
+dummy_char.0
+dummy_eeprom.0
+etb
+etm.0
+etm.1
+etm.2
+etm.3
+etm.4
+etm.5
+etm.6
+etm.7
+fan53555-user
+fan5405-user
+fiq_debugger
+fm
+gsensor
+gyroscope
+hid-keyboard
+hwmsensor
+image_sensor
+image_sensor_bus2
+ion-drv.0
+kd_camera_flashlight.0
+leds-mt65xx
+lens_actuator
+m_acc_pl
+m_mag_pl
+mali-utgard.0
+masp
+mmp.0
+msensor
+mt-auxadc
+mt-battery
+mt-cpufreq
+mt-freqhopping
+mt-gpio
+mt-i2c.0
+mt-i2c.1
+mt-i2c.2
+mt-i2cd.0
+mt-pmic
+mt-ptp
+mt-pwm.0
+mt-rtc
+mt-spi.0
+mt-wifi
+mt3326-gps
+mt6333-user
+mt6605
+mt_cpu_hotplug
+mt_usb
+mtk-kpd
+mtk-msdc.0
+mtk-msdc.1
+mtk-spm-mcdi
+mtk-therm-mon
+mtk-thermal
+mtk-tpd
+mtk-uart.0
+mtk-uart.1
+mtk-uart.2
+mtk-uart.3
+mtk-wdt.0
+mtk_almk.0
+mtk_btif
+mtk_disp.0
+mtk_jpeg.0
+mtk_vibrator
+mtkadc
+mtkfb.0
+mtkfb_vsync.0
+musb-hdrc.0
+ncp6335-user
+nop_usb_xceiv
+orientation
+pmic_mt
+regulatory.0
+sim-switch
+swsusp-helper
+=== key build props ===
+mt6592
+
+MT6592
+MUCH Snail
+user
+release-keys

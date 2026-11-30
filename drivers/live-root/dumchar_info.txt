@@ -1,0 +1,27 @@
+Part_Name	Size	StartAddr	Type	MapTo	Region
+preloader    0x0000000000040000   0x0000000000000000   2   /dev/misc-sd     BOOT_1
+mbr          0x0000000000080000   0x0000000000000000   2   /dev/block/mmcblk0     USER
+ebr1         0x0000000000080000   0x0000000000080000   2   /dev/block/mmcblk0p1   USER
+pro_info     0x0000000000300000   0x0000000000100000   2   /dev/block/mmcblk0     USER
+nvram        0x0000000000500000   0x0000000000400000   2   /dev/block/mmcblk0     USER
+protect_f    0x0000000000a00000   0x0000000000900000   2   /dev/block/mmcblk0p2   USER
+protect_s    0x0000000000a00000   0x0000000001300000   2   /dev/block/mmcblk0p3   USER
+seccfg       0x0000000000040000   0x0000000001d00000   2   /dev/block/mmcblk0     USER
+uboot        0x0000000000060000   0x0000000001d40000   2   /dev/block/mmcblk0     USER
+bootimg      0x0000000000a00000   0x0000000001da0000   2   /dev/block/mmcblk0     USER
+recovery     0x0000000000a00000   0x00000000027a0000   2   /dev/block/mmcblk0     USER
+sec_ro       0x0000000000600000   0x00000000031a0000   2   /dev/block/mmcblk0p4   USER
+misc         0x0000000000080000   0x00000000037a0000   2   /dev/block/mmcblk0     USER
+logo         0x0000000000800000   0x0000000003820000   2   /dev/block/mmcblk0     USER
+ebr2         0x0000000000080000   0x0000000004020000   2   /dev/block/mmcblk0     USER
+expdb        0x0000000000f60000   0x00000000040a0000   2   /dev/block/mmcblk0     USER
+android      0x0000000032000000   0x0000000005000000   2   /dev/block/mmcblk0p5   USER
+app          0x000000000c800000   0x0000000037000000   2   /dev/block/mmcblk0p6   USER
+cache        0x0000000008000000   0x0000000043800000   2   /dev/block/mmcblk0p7   USER
+usrdata      0x000000035eb00000   0x000000004b800000   2   /dev/block/mmcblk0p8   USER
+bmtpool      0x0000000001500000   0x00000000ffff00a8   2   /dev/block/mmcblk0     USER
+Part_Name:Partition name you should open;
+Size:size of partition
+StartAddr:Start Address of partition;
+Type:Type of partition(MTD=1,EMMC=2)
+MapTo:actual device you operate
