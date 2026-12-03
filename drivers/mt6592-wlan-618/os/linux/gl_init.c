@@ -2971,7 +2971,8 @@ bailout:
             if (i4Status < 0) {
                 /* dump HIF/DMA registers */
                 HifRegDump(prGlueInfo->prAdapter);
-                if (prGlueInfo->rHifInfo.DmaOps->DmaRegDump != NULL)
+                if (prGlueInfo->rHifInfo.DmaOps != NULL &&
+                    prGlueInfo->rHifInfo.DmaOps->DmaRegDump != NULL)
                     prGlueInfo->rHifInfo.DmaOps->DmaRegDump(&prGlueInfo->rHifInfo);
                 break;
             }
@@ -3384,30 +3385,9 @@ static int __init initWlan(void)
 {
     int ret = 0, i;
 
-    DBGLOG(INIT, INFO, ("initWlan\n"));
+    /* 78P01: set the debug classes BEFORE the bus registration, so the
+     * probe/firmware-download errors are actually printed. */
 
-#if CFG_ENABLE_WIFI_DIRECT
-    spin_lock_init(&g_p2p_lock);
-#endif
-
-    /* memory pre-allocation */
-    kalInitIOBuffer();
-
-    ret = ((glRegisterBus(wlanProbe, wlanRemove) == WLAN_STATUS_SUCCESS) ? 0: -EIO);
-
-    if (ret == -EIO) {
-        kalUninitIOBuffer();
-        return ret;
-    }
-
-#if (CFG_CHIP_RESET_SUPPORT)
-    glResetInit();
-#endif
-
-    /* register set_dbg_level handler to mtk_wmt_wifi */
-    register_set_dbg_level_handler(set_dbg_level_handler);
-
-    /* Set the initial DEBUG CLASS of each module */
 #if DBG
     for (i = 0; i < DBG_MODULE_NUM; i++) {
         aucDebugModule[i] = DBG_CLASS_MASK; //enable all
@@ -3434,6 +3414,31 @@ static int __init initWlan(void)
     aucDebugModule[DBG_INTR_IDX] = 0;
     aucDebugModule[DBG_MEM_IDX] = 0;
 #endif /* DBG */
+
+    DBGLOG(INIT, INFO, ("initWlan\n"));
+
+#if CFG_ENABLE_WIFI_DIRECT
+    spin_lock_init(&g_p2p_lock);
+#endif
+
+    /* memory pre-allocation */
+    kalInitIOBuffer();
+
+    ret = ((glRegisterBus(wlanProbe, wlanRemove) == WLAN_STATUS_SUCCESS) ? 0: -EIO);
+
+    if (ret == -EIO) {
+        kalUninitIOBuffer();
+        return ret;
+    }
+
+#if (CFG_CHIP_RESET_SUPPORT)
+    glResetInit();
+#endif
+
+    /* register set_dbg_level handler to mtk_wmt_wifi */
+    register_set_dbg_level_handler(set_dbg_level_handler);
+
+
 
     return ret;
 } /* end of initWlan() */

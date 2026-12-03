@@ -83,16 +83,9 @@ static inline int disable_clock(int id, char *name)
 #define MT6323_POWER_LDO_VCN33_WIFI 0
 #define VOL_3300 3300
 #endif
-static inline int hwPowerOn(int powerId, int powerVolt, char *mode_name)
-{
-	(void)powerId; (void)powerVolt; (void)mode_name;
-	return 1;
-}
-static inline int hwPowerDown(int powerId, char *mode_name)
-{
-	(void)powerId; (void)mode_name;
-	return 1;
-}
+/* Real MT6322 VCN33 (Wi-Fi PA) control, implemented in mt6592_wmt_bridge.c */
+int hwPowerOn(int powerId, int powerVolt, char *mode_name);
+int hwPowerDown(int powerId, char *mode_name);
 
 #ifndef ASSERT_BREAK
 #define ASSERT_BREAK(_exp) do { if (!(_exp)) break; } while (0)

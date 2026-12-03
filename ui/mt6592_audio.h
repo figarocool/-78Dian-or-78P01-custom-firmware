@@ -15,9 +15,9 @@
 #include <sound/asound.h>
 
 #define UI_RATE    44100
-#define UI_PERIOD  512
-#define UI_BUFFER  2048
-#define UI_TARGET  1536u /* frames kept queued (~35 ms) */
+#define UI_PERIOD  1024
+#define UI_BUFFER  8192
+#define UI_TARGET  6144u /* frames kept queued (~140 ms, prevents UI frame-time underruns) */
 #define UI_IDLE_CLOSE (UI_RATE * 3 / 2) /* close the PCM after 1.5 s of silence */
 
 static volatile uint32_t *pwrap_mmio = (volatile uint32_t *)0;
@@ -247,6 +247,9 @@ static void mt6592_audio_pump(void) {
 
 static void audio_play_boot_chime(void) {
     if (!audio_ok || !opt_tones) return;
+    wav_play("/persist/boot.wav");
+    if (!wav_map) wav_play("/system/share/pspphone/boot.wav");
+    if (wav_map) { mt6592_audio_pump(); return; }
     static const int notes[4] = { 523, 659, 784, 1046 };
     for (int i = 0; i < 4; i++) {
         audio_play_tone(notes[i], notes[i] / 2, 120, 10000);

@@ -1,6 +1,5 @@
-/* One snapshot per activation. The computer sees only the diagnostic CD. */
-#define DG "/sys/kernel/config/usb_gadget/diag"
-#define LUN DG "/functions/mass_storage.0/lun.0"
+/* One snapshot per activation, shown as the PSPDIAG CD (lun.2 of the
+ * composite gadget). Live debugging goes through the serial shell instead. */
 static const char *diag_status = "AVVIA";
 static char report[65536];
 static int used;
@@ -20,6 +19,18 @@ static void note(const char *s) {
     while (*s && used < (int)sizeof(report)-1) report[used++] = *s++;
 }
 
+static void note_number(int value) {
+    if (value < 0) { note("non disponibile"); return; }
+    char digits[12];
+    int i = sizeof(digits) - 1;
+    digits[i] = 0;
+    do {
+        digits[--i] = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    note(digits + i);
+}
+
 static void probe(const char *path) {
     note("\n"); note(path); note("\n");
     int fd = sc3(5, (long)path, 0, 0);
@@ -35,21 +46,78 @@ static void probe(const char *path) {
     sc1(6, fd);
 }
 
-static int attribute(const char *path, const char *value) {
-    int fd = sc3(5, (long)path, 1, 0);
+static int save_report(const char *path) {
+    int fd = sc3(5, (long)path, 01101, 0644);
     if (fd < 0) return 0;
-    int n = 0;
-    while (value[n]) n++;
-    int ok = diag_write(fd, value, n);
+    int ok = diag_write(fd, report, used);
+    if (ok) ok = sc1(118, fd) == 0; /* fsync before removing the card */
     sc1(6, fd);
     return ok;
+}
+
+static int diag_path_exists(const char *path) {
+    int fd = sc3(5, (long)path, ARM_O_DIRECTORY, 0);
+    if (fd < 0) return 0;
+    sc1(6, fd);
+    return 1;
+}
+
+static const char *diag_usb_state(void) {
+    if (!diag_active) return diag_status;
+    char udc[64], path[112], state[32];
+    find_first_udc(udc, sizeof(udc));
+    if (!*udc) return "ATTIVA - UDC PERSO";
+    str_cat_path(path, sizeof(path), "/sys/class/udc", udc);
+    int end = 0;
+    while (path[end]) end++;
+    const char suffix[] = "/state";
+    for (unsigned i = 0; i < sizeof(suffix); i++) path[end + i] = suffix[i];
+    int fd = sc3(5, (long)path, 0, 0);
+    if (fd < 0) return diag_status;
+    long n = sc3(3, fd, (long)state, sizeof(state) - 1);
+    sc1(6, fd);
+    if (n <= 0) return diag_status;
+    state[n] = 0;
+    if (n >= 10 && state[0] == 'c') return "ATTIVA - PC CONFIGURATO";
+    if (state[0] == 'n') return "ATTIVA - PC NON RILEVATO";
+    return "ATTIVA - ENUMERAZIONE USB";
+}
+
+static const char *usb_probe_status(void) {
+    if (!diag_path_exists("/sys/bus/platform/devices/11200000.usb"))
+        return "USB: NODO ASSENTE";
+    if (!diag_path_exists("/sys/bus/platform/devices/11210000.t-phy/driver"))
+        return "USB: PHY NON ASSOCIATO";
+    if (!diag_path_exists("/sys/bus/platform/devices/11200000.usb/driver"))
+        return "USB: DRIVER NON ASSOCIATO";
+    char udc[64];
+    find_first_udc(udc, sizeof(udc));
+    return *udc ? "USB: UDC PRESENTE" : "USB: DRIVER OK, UDC ASSENTE";
 }
 
 static int prepare_report(const char *udc) {
     used = 0;
     note("MUCH 78P01 - diagnostica al momento dell'attivazione\nUDC: ");
     note(*udc ? udc : "assente");
+    if (!*udc) { note("\n"); note(usb_probe_status()); }
     note("\nTouch I2C: "); note(touch_ok ? "lettura riuscita" : "nessuna lettura valida");
+    note("\nTouch ultimo errore I2C: "); note_number(-i2c0_err);
+    note("\nFAN5405 programmazione (0=ok, 1=mai, altro=errno): ");
+    note_number(fan5405_setup_result < 0 ? -fan5405_setup_result : fan5405_setup_result);
+    fan5405_poll_charger();
+    hw_poll_battery();
+    note("\nFAN5405 registro 0 (decimale): "); note_number(charger_register);
+    note("\nFAN5405 stato: "); note_number(charger_sample);
+    note("\nFAN5405 codice guasto: "); note_number(charger_sample == 3 ? charger_register & 7 : -1);
+    note("\nTensione batteria (mV): "); note_number(battery_sample_mv);
+    note("\nBATON1 sensore temperatura (mV): ");
+    int sensor_mv = hw_read_battery_adc(5, 0x071a, 1800);
+    note_number(sensor_mv);
+    int temperature = hw_battery_temperature(sensor_mv);
+    note("\nTemperatura batteria (C): ");
+    if (temperature == 255) note("non disponibile");
+    else if (temperature < 0) { note("-"); note_number(-temperature); }
+    else note_number(temperature);
     note("\nBatteria stimata: "); note(battery_percent_text());
     probe("/proc/version");
     probe("/proc/modules");
@@ -80,9 +148,13 @@ static int prepare_report(const char *udc) {
     if (n > 0) used += n;
     else note("Log non disponibile\n");
     note("\n");
-    if (persist_mounted) {
-        int out = sc3(5, (long)"/persist/diagnostica.txt", 01101, 0644);
-        if (out >= 0) { diag_write(out, report, used); sc1(6, out); }
+    int saved_persist = persist_mounted && save_report("/persist/diagnostica.txt");
+    if (emmc_mounted) save_report("/mnt/internal/diagnostica.txt");
+    int saved_sd = sd_mounted && save_report("/mnt/sdcard/diagnostica.txt");
+    if (!*udc) {
+        diag_status = saved_sd ? "UDC ASSENTE - DOC SU SD" :
+                      saved_persist ? "UDC ASSENTE - SALVATO" : "UDC ASSENTE";
+        return 1;
     }
     int fd = sc3(5, (long)"/diag.iso", 2, 0);
     if (fd < 0) return 0;
@@ -104,30 +176,17 @@ static int prepare_report(const char *udc) {
 
 static void diag_toggle(void) {
     if (diag_active) {
-        if (!attribute(DG "/UDC", "\n")) { diag_status = "ERRORE USCITA"; return; }
+        ug_lun_eject(2);
         diag_active = 0;
-        attribute(LUN "/file", "\n");
         diag_status = "AVVIA";
         return;
     }
-    if (usb_active) { diag_status = "SCOLLEGA USB DISCO"; return; }
     char udc[64];
     find_first_udc(udc, sizeof(udc));
     if (!prepare_report(udc)) { diag_status = "ERRORE REPORT"; return; }
-    if (!*udc) { diag_status = "UDC ASSENTE"; return; }
-    sc5(21, (long)"configfs", (long)"/sys/kernel/config", (long)"configfs", 0, 0);
-    sc3(39, (long)DG, 0755, 0);
-    sc3(39, (long)DG "/configs/c.1", 0755, 0);
-    sc3(39, (long)DG "/functions/mass_storage.0", 0755, 0);
-    long link = sc3(83, (long)DG "/functions/mass_storage.0", (long)DG "/configs/c.1/disk", 0);
-    if ((link < 0 && link != -17) || !attribute(DG "/idVendor", "0x1d6b") ||
-        !attribute(DG "/idProduct", "0x0104") || !attribute(LUN "/cdrom", "1") ||
-        !attribute(LUN "/ro", "1") || !attribute(LUN "/file", "/diag.iso") ||
-        !attribute(DG "/UDC", udc)) {
-        attribute(LUN "/file", "\n");
-        diag_status = "ERRORE GADGET USB";
-        return;
-    }
+    if (!*udc) return;
+    if (!usb_gadget_start()) { diag_status = usb_gadget_error; return; }
+    if (!ug_lun_insert(2, "/diag.iso")) { diag_status = "ERRORE IMMAGINE USB"; return; }
     diag_active = 1;
     diag_status = "ATTIVA - TERMINA";
 }

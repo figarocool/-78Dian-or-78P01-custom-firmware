@@ -62,3 +62,19 @@ __pycache__/
 # Script e configurazioni Android stock (riferimento locale)
 /drivers/avvio/
 /drivers/config/
+
+# Acquisizioni locali, ripristino e asset da fornire separatamente
+/drivers/live-stock/cam_gprs_dump/
+/drivers/live-stock/forever_archive/
+/drivers/live-stock/rf_dump/
+/drivers/live-stock/stock_ccci_*_*.txt
+/release/recovery_boot/
+/release/recovery_full/
+/release/logo-pspphone.bin
+/assets/sounds/*.wav
+/games/*/build/
+/games/sdlpop/data/
+/tools/phone/chgprobe
+/tools/phone/gpiodump
+/tools/phone/memrw
+/tools/phone/pmicrw

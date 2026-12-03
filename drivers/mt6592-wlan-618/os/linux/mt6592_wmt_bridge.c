@@ -9,6 +9,9 @@
 #include "gl_os.h"
 #include "gl_rst.h"
 
+int mt6592_wmt_min_start(void);
+void mt6592_wmt_min_stop(void);
+
 static MTK_WCN_WMT_WLAN_CB_INFO g_wmt_wlan_cb;
 static int g_wmt_wlan_registered;
 
@@ -17,12 +20,29 @@ INT32 mtk_wcn_wmt_wlan_reg(P_MTK_WCN_WMT_WLAN_CB_INFO pWmtWlanCbInfo)
 	if (!pWmtWlanCbInfo)
 		return -EINVAL;
 
-	g_wmt_wlan_cb = *pWmtWlanCbInfo;
-	g_wmt_wlan_registered = 1;
-
-	/* Power on MT6592 CONNSYS hardware (VCN18/VCN28/VCN33 + SPM_CONN_PWR_CON) */
+	/* Verify the hardware answered before accessing the WLAN bus. */
 	mt6592_connsys_power_on();
 	msleep(10);
+	if (mt6592_connsys_get_chip_id() != 0x6592 &&
+	    mt6592_connsys_get_chip_id() != 0x6582) {
+		pr_err("mt6592-wlan: CONNSYS did not respond (chip id %#x)\n",
+		       mt6592_connsys_get_chip_id());
+		return -ENODEV;
+	}
+
+	/* Android boots the CONNSYS MCU (patches, calibration, coex) before
+	 * wmt_func_wifi_on() calls the WLAN probe. */
+	{
+		int ret = mt6592_wmt_min_start();
+
+		if (ret) {
+			pr_err("mt6592-wlan: WMT bring-up failed (%d), Wi-Fi not probed\n", ret);
+			return -ENODEV;
+		}
+	}
+
+	g_wmt_wlan_cb = *pWmtWlanCbInfo;
+	g_wmt_wlan_registered = 1;
 
 	pr_info("mt6592-wlan: WMT bridge registered (chip_id=0x%04x, emi=0x%08x), probing WLAN...\n",
 		mt6592_connsys_get_chip_id(),
@@ -38,6 +58,7 @@ INT32 mtk_wcn_wmt_wlan_reg(P_MTK_WCN_WMT_WLAN_CB_INFO pWmtWlanCbInfo)
 
 INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 {
+	mt6592_wmt_min_stop();
 	if (g_wmt_wlan_registered && g_wmt_wlan_cb.wlan_remove_cb)
 		g_wmt_wlan_cb.wlan_remove_cb();
 	memset(&g_wmt_wlan_cb, 0, sizeof(g_wmt_wlan_cb));
@@ -69,10 +90,29 @@ INT32 mtk_wcn_wmt_msgcb_unreg(ENUM_WMTDRV_TYPE_T eType)
 	return 0;
 }
 
-/* PMIC VCN33 WIFI LDO is already controlled by mt6592_connsys_power_on() */
+/* MT6322 VCN33 Wi-Fi PA LDO, as stock HifAhbProbe()/HifAhbRemove():
+ * hwPowerOn(VCN33_WIFI, 3.3 V) = VOSEL 0x416[3:2]=0 + EN 0x418[12],
+ * upmu_set_vcn33_on_ctrl_wifi() = ON_CTRL 0x418[14] (1 = HW mode). */
+extern int mt6592_pmic_rmw(u16 reg, u16 mask, u16 val);
+
+int hwPowerOn(int powerId, int powerVolt, char *mode_name)
+{
+	(void)powerId; (void)powerVolt; (void)mode_name;
+	mt6592_pmic_rmw(0x0416, 0x3 << 2, 0);
+	mt6592_pmic_rmw(0x0418, BIT(12), BIT(12));
+	return 1;
+}
+
+int hwPowerDown(int powerId, char *mode_name)
+{
+	(void)powerId; (void)mode_name;
+	mt6592_pmic_rmw(0x0418, BIT(12), 0);
+	return 1;
+}
+
 void upmu_set_vcn33_on_ctrl_wifi(unsigned int val)
 {
-	(void)val;
+	mt6592_pmic_rmw(0x0418, BIT(14), val ? BIT(14) : 0);
 }
 
 /* WMT debug/p2p callback registration shims */

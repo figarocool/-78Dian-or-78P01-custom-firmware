@@ -89,7 +89,13 @@ def main():
             for m in t.getmembers():
                 if m.name.startswith(".") or m.isdev():
                     continue
-                t.extract(m, SYSROOT, filter="tar")
+                if m.issym() and m.linkname.startswith("/"):
+                    rel_depth = m.name.strip("/").count("/")
+                    m.linkname = ("../" * rel_depth) + m.linkname.lstrip("/")
+                try:
+                    t.extract(m, SYSROOT, filter="tar")
+                except tarfile.OutsideDestinationError:
+                    pass
         print(name, rec["V"])
 
 

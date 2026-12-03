@@ -95,14 +95,39 @@ static inline int gpio_read_raw(int pin) {
 static uint8_t idle_gpio[200];
 static uint8_t prev_gpio[200];
 
-static const int gpins_78p01[14] = { 3, 5, 6, 11, 74, 81, 82, 83, 92, 114, 117, 118, 167, 168 };
+#define PSP_PIN_START 11
+#define PSP_PIN_SELECT 74
+
+static const int gpins_78p01[14] = { 3, 5, 6, PSP_PIN_START, PSP_PIN_SELECT, 81, 82, 83, 92, 114, 117, 118, 167, 168 };
+
+static void init_select_gpio(void) {
+    if (!gpio_base) return;
+    /* Stock keypad setup: GPIO function, input, active-low with pull-up.
+     * LK leaves GPIO74 in alternate mode with its direction bit set. */
+    volatile uint32_t *gpio = (volatile uint32_t *)gpio_base;
+    const unsigned group = PSP_PIN_SELECT & ~15u;
+    const uint32_t bit = 1u << (PSP_PIN_SELECT & 15);
+    const unsigned mode = 0x600 + (PSP_PIN_SELECT / 5) * 0x10;
+    const unsigned shift = (PSP_PIN_SELECT % 5) * 3;
+    gpio[mode / 4] &= ~(7u << shift);
+    gpio[(group + 0x08) / 4] = bit;          /* DIR clear */
+    /* GPIO74 uses the keypad PUPD register, not the general pull banks. */
+    gpio[0xDA4 / 4] = 1u << 0;              /* enable pull */
+    gpio[0xDA8 / 4] = 1u << 2;              /* select pull-up */
+    /* Stock keypad setup for L1 (GPIO 117) and R1 (GPIO 118): MODE 0, INPUT, PULL-UP.
+     * LK leaves GPIO 117/118 with DIR=1 (output) and PULLEN=0. */
+    gpio[0x770 / 4] &= ~((7u << 6) | (7u << 9)); /* MODE 0 for GPIO 117, 118 */
+    gpio[0x078 / 4] = (1u << 5) | (1u << 6);     /* DIR clear (input) */
+    gpio[0x174 / 4] = (1u << 5) | (1u << 6);     /* PULLEN set */
+    gpio[0x274 / 4] = (1u << 5) | (1u << 6);     /* PULLSEL set (pull-up) */
+}
 
 static void init_gpio_baseline(void) {
     if (!gpio_base) return;
     /* Do NOT touch pull registers (0x100/0x200 differ on MT6592 high pins); sample clean idle state */
     for (int p = 0; p < 200; p++) {
         uint8_t v = (uint8_t)gpio_read_raw(p);
-        idle_gpio[p] = v;
+        idle_gpio[p] = p == PSP_PIN_SELECT ? 1 : v;
         prev_gpio[p] = v;
     }
 }
@@ -120,6 +145,8 @@ static int is_portrait = 1; /* Default at boot: PSP Phone mode! */
 static int orient_mode = 0; /* 0=MANUALE (default, no auto-switch), 1=AUTO (SENSORE) */
 static int mpu_ok = 0;
 static int touch_ok = 0;
+static int charger_register = -1;
+static int charger_sample = -1;
 static int chg_state = 0; /* 0=unknown/ready, 1=charging, 2=full */
 static volatile uint32_t *i2c0_mmio = (volatile uint32_t *)0;
 static volatile uint32_t *i2c1_mmio = (volatile uint32_t *)0;
@@ -158,27 +185,35 @@ static const char *const p_wp_names[6] = {
     "DAL TEMA", "AURORA COSMICA", "TRAMONTO OCEANO", "NOTTE STELLATA", "GRIGLIA CYBER", "CRISTALLO BLU"
 };
 static int opt_usb_dual = 1;
-static int opt_usb_auto = 1;
+static int opt_usb_auto = 0;
+static int opt_key_unlock = 1; /* 1=Unlock screensaver with console buttons too */
 static int usb_active = 0;
 static int diag_active;
 static void mount_storage(void);
 static int phone_settings_open = 0;
 static int phone_set_sel = 0;
 static int emmc_mounted = 0;
+static const char *internal_fs = "NON MONTATA";
+static int persist_mounted;
+static unsigned now_ms(void);
 static int sd_mounted = 0;
 
-static void write_file_str(const char *path, const char *val) {
+static int write_file_str(const char *path, const char *val) {
     int fd = (int)sc3(5, (long)path, 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
     if (fd < 0) fd = (int)sc3(5, (long)path, 1 /* O_WRONLY */, 0);
-    if (fd < 0) return;
+    if (fd < 0) return 0;
     long n = 0; while (val[n]) n++;
-    sc3(4, fd, (long)val, n);
+    long written = sc3(4, fd, (long)val, n);
     sc1(6, fd);
+    return written == n;
 }
+
+/* ARM EABI open(2): this flag differs from asm-generic. */
+#define ARM_O_DIRECTORY 040000
 
 static void find_first_udc(char *out, int cap) {
     out[0] = 0;
-    int dfd = (int)sc3(5, (long)"/sys/class/udc", 0200000, 0);
+    int dfd = (int)sc3(5, (long)"/sys/class/udc", ARM_O_DIRECTORY, 0);
     if (dfd < 0) return;
     uint8_t buf[512];
     long n = sc3(217, dfd, (long)buf, sizeof(buf));
@@ -196,49 +231,295 @@ static void find_first_udc(char *out, int cap) {
     sc1(6, dfd);
 }
 
-static void usb_mass_storage_toggle(void) {
-    if (diag_active) return;
-    if (usb_active) {
-        write_file_str("/sys/kernel/config/usb_gadget/g1/UDC", "\n");
-        write_file_str("/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0/lun.0/file", "\n");
-        write_file_str("/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0/lun.1/file", "\n");
-        usb_active = 0;
-        /* Automatically remount internal storage & MicroSD so copied ISO/MP3/photos appear immediately! */
-        mount_storage();
-        return;
-    }
-    /* Unmount storage cleanly before exposing raw block devices over USB */
-    if (emmc_mounted) { sc3(52, (long)"/mnt/internal", 0, 0); emmc_mounted = 0; } /* __NR_umount2 = 52 */
-    if (sd_mounted)   { sc3(52, (long)"/mnt/sdcard",   0, 0); sd_mounted = 0; }
+static void str_cat_path(char *dst, int cap, const char *dir, const char *name) {
+    int i = 0;
+    while (*dir && i < cap - 2) dst[i++] = *dir++;
+    if (i > 0 && dst[i - 1] != '/' && i < cap - 2) dst[i++] = '/';
+    while (*name && i < cap - 1) dst[i++] = *name++;
+    dst[i] = 0;
+}
 
+/* One composite USB gadget, bound once at boot and never torn down:
+ *   - acm.GS0:          serial port with a busybox shell (debug, /dev/ttyACM* on the PC)
+ *   - mass_storage.0:   lun.0 internal memory, lun.1 microSD, lun.2 diagnostic CD
+ * The disks are "inserted" only when the user picks USB mode, like a PSP; until
+ * then the PC sees empty removable drives. Swapping media on a bound gadget is
+ * what the removable/forced_eject attributes are for, so the UDC is never
+ * rebound and the serial shell survives USB mode changes. */
+#define UG "/sys/kernel/config/usb_gadget/g1"
+#define UG_MS UG "/functions/mass_storage.0"
+static int usb_gadget_bound = 0;
+static const char *usb_gadget_error = "NON AVVIATO";
+
+static int ug_path_exists(const char *path) {
+    int fd = (int)sc3(5, (long)path, 0, 0);
+    if (fd < 0) return 0;
+    sc1(6, fd);
+    return 1;
+}
+
+static void ug_lun_eject(int n) {
+    char path[96];
+    str_cat_path(path, sizeof(path), UG_MS, n == 0 ? "lun.0" : n == 1 ? "lun.1" : "lun.2");
+    char attr[112];
+    str_cat_path(attr, sizeof(attr), path, "forced_eject");
+    write_file_str(attr, "1\n");
+    str_cat_path(attr, sizeof(attr), path, "file");
+    write_file_str(attr, "\n");
+}
+
+static int ug_lun_insert(int n, const char *file) {
+    char path[96], attr[112], value[72];
+    str_cat_path(path, sizeof(path), UG_MS, n == 0 ? "lun.0" : n == 1 ? "lun.1" : "lun.2");
+    str_cat_path(attr, sizeof(attr), path, "file");
+    int i = 0;
+    while (file[i] && i < (int)sizeof(value) - 2) { value[i] = file[i]; i++; }
+    value[i++] = '\n'; value[i] = 0;
+    return write_file_str(attr, value);
+}
+
+static void usb_shell_spawn(void);
+
+static int usb_gadget_start(void) {
+    if (usb_gadget_bound) return 1;
     sc5(21, (long)"configfs", (long)"/sys/kernel/config", (long)"configfs", 0, 0);
-    sc3(39, (long)"/sys/kernel/config/usb_gadget/g1", 0755, 0);
-    write_file_str("/sys/kernel/config/usb_gadget/g1/idVendor", "0x1d6b\n");
-    write_file_str("/sys/kernel/config/usb_gadget/g1/idProduct", "0x0104\n");
-    sc3(39, (long)"/sys/kernel/config/usb_gadget/g1/strings/0x409", 0755, 0);
-    write_file_str("/sys/kernel/config/usb_gadget/g1/strings/0x409/manufacturer", "MUCH\n");
-    write_file_str("/sys/kernel/config/usb_gadget/g1/strings/0x409/product", "78P01 PSP\n");
-    sc3(39, (long)"/sys/kernel/config/usb_gadget/g1/configs/c.1", 0755, 0);
-    sc3(39, (long)"/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0", 0755, 0);
-    sc3(39, (long)"/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0/lun.0", 0755, 0);
-    write_file_str("/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0/lun.0/removable", "1\n");
-    write_file_str("/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0/lun.0/file", "/dev/mmcblk0p8\n");
+    if (!ug_path_exists("/sys/kernel/config/usb_gadget")) { usb_gadget_error = "CONFIGFS ASSENTE"; return 0; }
+    sc3(39, (long)UG, 0755, 0);
+    write_file_str(UG "/idVendor", "0x1d6b\n");
+    write_file_str(UG "/idProduct", "0x0104\n");
+    write_file_str(UG "/bcdDevice", "0x0618\n");
+    sc3(39, (long)UG "/strings/0x409", 0755, 0);
+    write_file_str(UG "/strings/0x409/manufacturer", "MUCH\n");
+    write_file_str(UG "/strings/0x409/product", "78P01 PSP Phone\n");
+    write_file_str(UG "/strings/0x409/serialnumber", "78P01PSP\n");
+    sc3(39, (long)UG "/configs/c.1", 0755, 0);
+    sc3(39, (long)UG "/configs/c.1/strings/0x409", 0755, 0);
+    write_file_str(UG "/configs/c.1/strings/0x409/configuration", "Debug + Memory\n");
+    write_file_str(UG "/configs/c.1/MaxPower", "500\n");
 
-    if (opt_usb_dual) {
-        sc3(39, (long)"/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0/lun.1", 0755, 0);
-        write_file_str("/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0/lun.1/removable", "1\n");
-        write_file_str("/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0/lun.1/file", "/dev/mmcblk1p1\n");
-    }
+    sc3(39, (long)UG "/functions/acm.GS0", 0755, 0);
+    sc3(39, (long)UG_MS, 0755, 0);
+    sc3(39, (long)UG_MS "/lun.1", 0755, 0);
+    sc3(39, (long)UG_MS "/lun.2", 0755, 0);
+    if (!ug_path_exists(UG_MS "/lun.2/file")) { usb_gadget_error = "ERRORE LUN"; return 0; }
+    /* Windows/Linux probe reads near the end of the LUN: a STALL there hangs
+     * the MUSB bulk-in endpoint, so pad short reads instead of halting. */
+    write_file_str(UG_MS "/stall", "0\n");
+    write_file_str(UG_MS "/lun.0/removable", "1\n");
+    write_file_str(UG_MS "/lun.1/removable", "1\n");
+    write_file_str(UG_MS "/lun.2/removable", "1\n");
+    write_file_str(UG_MS "/lun.2/cdrom", "1\n");
+    write_file_str(UG_MS "/lun.2/ro", "1\n");
+    write_file_str(UG_MS "/lun.0/inquiry_string", "MUCH    MEMORIA INTERNA 0618\n");
+    write_file_str(UG_MS "/lun.1/inquiry_string", "MUCH    MICROSD         0618\n");
+    write_file_str(UG_MS "/lun.2/inquiry_string", "MUCH    PSPDIAG         0618\n");
 
-    /* __NR_symlink = 83 */
-    sc3(83, (long)"/sys/kernel/config/usb_gadget/g1/functions/mass_storage.0",
-            (long)"/sys/kernel/config/usb_gadget/g1/configs/c.1/mass_storage.0", 0);
+    /* __NR_symlink = 83; -17 = already linked */
+    sc3(83, (long)UG "/functions/acm.GS0", (long)UG "/configs/c.1/acm.GS0", 0);
+    sc3(83, (long)UG_MS, (long)UG "/configs/c.1/mass_storage.0", 0);
 
     char udc[64];
     find_first_udc(udc, sizeof(udc));
-    if (udc[0]) {
-        write_file_str("/sys/kernel/config/usb_gadget/g1/UDC", udc);
+    if (!udc[0]) { usb_gadget_error = "UDC ASSENTE"; return 0; }
+    int fd = (int)sc3(5, (long)UG "/UDC", 1, 0);
+    if (fd < 0) { usb_gadget_error = "ERRORE UDC"; return 0; }
+    int len = 0; while (udc[len]) len++;
+    long r = sc3(4, fd, (long)udc, len);
+    sc1(6, fd);
+    if (r != len && r != -16 /* EBUSY: already bound to us */) {
+        usb_gadget_error = r == -16 ? "UDC OCCUPATO" : "ERRORE BIND";
+        return 0;
+    }
+    usb_gadget_bound = 1;
+    usb_gadget_error = "";
+    usb_shell_spawn();
+    return 1;
+}
+
+/* Busybox shell on the gadget serial port. A dedicated child keeps respawning
+ * it, so a PC disconnect (hangup) just restarts it. PID 1 only ever waits for
+ * specific PIDs, so this child is never reaped by mistake. */
+static void usb_shell_spawn(void) {
+    static int spawned;
+    if (spawned) return;
+    long pid = sc1(2, 0); /* fork */
+    if (pid != 0) { if (pid > 0) spawned = 1; return; }
+    static char *const argv[] = { "sh", 0 };
+    static char *const envp[] = {
+        "PATH=/bin:/sbin:/system/bin", "HOME=/", "TERM=vt100",
+        "PS1=78p01# ", "LD_LIBRARY_PATH=/system/lib", 0
+    };
+    for (;;) {
+        long child = sc1(2, 0);
+        if (child == 0) {
+            sc1(66, 0); /* setsid */
+            int tty = (int)sc3(5, (long)"/dev/ttyGS0", 2 /* O_RDWR */, 0);
+            if (tty < 0) sc1(1, 1);
+            sc3(54, tty, 0x540E /* TIOCSCTTY */, 0);
+            sc3(63, tty, 0, 0); sc3(63, tty, 1, 0); sc3(63, tty, 2, 0); /* dup2 */
+            if (tty > 2) sc1(6, tty);
+            sc3(11, (long)"/bin/busybox", (long)argv, (long)envp);
+            sc1(1, 127);
+        }
+        if (child > 0) { int st; sc4(114, child, (long)&st, 0, 0); }
+        sleep_ms(1000);
+    }
+}
+
+/* Hosts stop polling a removable LUN that was empty when they enumerated it
+ * ("Media removed, stopped polling" in Linux), so inserting the memory later
+ * goes unnoticed and no drive shows up. Re-enumerate after changing media:
+ * the PC sees a new device that already holds the disks. The serial shell
+ * just respawns. */
+static void usb_gadget_reconnect(void) {
+    char udc[64];
+    if (!usb_gadget_bound) return;
+    find_first_udc(udc, sizeof(udc));
+    if (!udc[0]) return;
+    write_file_str(UG "/UDC", "\n");
+    sleep_ms(400);
+    int fd = (int)sc3(5, (long)UG "/UDC", 1, 0);
+    if (fd < 0) return;
+    int len = 0; while (udc[len]) len++;
+    sc3(4, fd, (long)udc, len);
+    sc1(6, fd);
+}
+
+/* PSP-style USB mode: unmount on the phone, then expose the raw partitions. */
+static void usb_mass_storage_toggle(void) {
+    if (usb_active) {
+        ug_lun_eject(0);
+        ug_lun_eject(1);
+        usb_active = 0;
+        usb_gadget_reconnect();
+        /* Remount so copied ISO/MP3/photos appear immediately. */
+        mount_storage();
+        return;
+    }
+    if (!usb_gadget_start()) return;
+    if (emmc_mounted) {
+        if (sc3(52, (long)"/mnt/internal", 0, 0) < 0) return;
+        emmc_mounted = 0;
+    }
+    if (sd_mounted) {
+        if (sc3(52, (long)"/mnt/sdcard", 0, 0) < 0) {
+            mount_storage();
+            return;
+        }
+        sd_mounted = 0;
+    }
+    int ok = ug_lun_insert(0, "/dev/mmcblk0p8");
+    if (opt_usb_dual && ug_path_exists("/dev/mmcblk1p1")) ug_lun_insert(1, "/dev/mmcblk1p1");
+    else if (opt_usb_dual && ug_path_exists("/dev/mmcblk1")) ug_lun_insert(1, "/dev/mmcblk1");
+    if (ok) {
         usb_active = 1;
+        usb_gadget_reconnect();
+    } else {
+        ug_lun_eject(0);
+        ug_lun_eject(1);
+        mount_storage();
+    }
+}
+
+
+/* PSP-style "Formatta memoria interna": the USRDATA partition (mmcblk0p8,
+ * 13.5 GB, Android's ext4 /data) becomes FAT32 like a Memory Stick / the
+ * PSP Go internal memory, so Windows can open it over USB. Two presses
+ * within 5 s are needed, because it erases everything on it. */
+static unsigned format_armed_at;
+static const char *format_result;
+
+static const char *internal_format_status(void) {
+    if (format_armed_at && now_ms() - format_armed_at < 5000) return "PREMI ANCORA: CANCELLA TUTTO";
+    if (format_result) return format_result;
+    return internal_fs;
+}
+
+static void internal_format_press(void) {
+    unsigned now = now_ms();
+    if (!format_armed_at || now - format_armed_at >= 5000) {
+        format_armed_at = now ? now : 1;
+        format_result = 0;
+        return;
+    }
+    format_armed_at = 0;
+    if (usb_active) { format_result = "SCOLLEGA PRIMA IL DISCO USB"; return; }
+    if (emmc_mounted) {
+        if (sc3(52, (long)"/mnt/internal", 0, 0) < 0) { format_result = "MEMORIA IN USO, RIAVVIA E RIPROVA"; return; }
+        emmc_mounted = 0;
+    }
+    format_result = "FORMATTAZIONE...";
+    long pid = sc1(2, 0); /* fork */
+    if (pid == 0) {
+        /* KBYTES = USRDATA size in the scatter: Linux 6.18 extends p8 over
+         * the reserved BMTPOOL at the end of the eMMC, which must stay untouched. */
+        static char *const argv[] = { "mkfs.vfat", "-F", "32", "-n", "PSP", "/dev/mmcblk0p8", "14135296", 0 };
+        static char *const envp[] = { "PATH=/bin", 0 };
+        sc3(11, (long)"/bin/busybox", (long)argv, (long)envp);
+        sc1(1, 127);
+    }
+    int status = -1;
+    if (pid > 0) sc4(114, pid, (long)&status, 0, 0);
+    sc1(36, 0); /* sync */
+    mount_storage();
+    if (pid > 0 && status == 0 && internal_fs[0] == 'F')
+        format_result = "FAT32 PRONTA (13.5 GB)";
+    else
+        format_result = "FORMATTAZIONE FALLITA";
+}
+
+
+/* microSD inserted or removed while running (the kernel polls the slot:
+ * broken-cd in the DT). Not while the cards are lent to the PC. */
+static void sd_hotplug_poll(void) {
+    if (usb_active) return;
+    int present = sc3(33, (long)"/dev/mmcblk1", 0, 0) == 0; /* access(F_OK) */
+    if (present && !sd_mounted) mount_storage();
+    else if (!present && sd_mounted) {
+        sc3(52, (long)"/mnt/sdcard", 2 /* MNT_DETACH */, 0);
+        sd_mounted = 0;
+    }
+}
+
+
+/* Wi-Fi driver load, guarded against boot loops. A marker in /persist is
+ * written (and synced) before finit_module and removed after 60 s of normal
+ * running: if a boot finds it, the previous load crashed or hung the phone
+ * (watchdog reset), so Wi-Fi is skipped and the marker becomes
+ * wifi_crashed for debugging. Loaded in a child so PID 1 (display, buttons,
+ * watchdog kick) never blocks on the driver. Console loglevel 8 makes the
+ * driver messages reach pstore/ramoops too (tty0 is KD_GRAPHICS). */
+#define WIFI_MARK "/persist/wifi_loading"
+static unsigned wifi_mark_set_at;
+
+static void wifi_autoload(unsigned now) {
+    if (!persist_mounted) return;
+    int fd = (int)sc3(5, (long)WIFI_MARK, 0, 0);
+    if (fd >= 0) {
+        sc1(6, fd);
+        sc3(38 /* rename */, (long)WIFI_MARK, (long)"/persist/wifi_crashed", 0);
+        sc1(36, 0);
+        return;
+    }
+    if (sc3(33, (long)"/persist/wifi_disabled", 0, 0) == 0) return;
+    if (sc3(33, (long)"/persist/wifi/off", 0, 0) == 0) return;  /* switched off by the user */
+    write_file_str("/proc/sys/kernel/printk", "8\n");
+    write_file_str(WIFI_MARK, "1\n");
+    sc1(36, 0); /* sync: the marker must survive a hang */
+    wifi_mark_set_at = now ? now : 1;
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        int wfd = (int)sc3(5, (long)"/system/lib/modules/wlan_mt.ko", 0, 0);
+        if (wfd >= 0) sc3(379 /* __NR_finit_module */, wfd, (long)"", 0);
+        sc1(1, 0);
+    }
+}
+
+static void wifi_autoload_poll(unsigned now) {
+    if (wifi_mark_set_at && now - wifi_mark_set_at > 60000) {
+        sc1(10 /* unlink */, (long)WIFI_MARK);
+        sc1(36, 0);
+        wifi_mark_set_at = 0;
     }
 }
 
@@ -257,13 +538,6 @@ static int file_count = 0;
 static const char *file_hint = "";
 static const char *launch_msg = "";
 
-static void str_cat_path(char *dst, int cap, const char *dir, const char *name) {
-    int i = 0;
-    while (*dir && i < cap - 2) dst[i++] = *dir++;
-    if (i > 0 && dst[i - 1] != '/' && i < cap - 2) dst[i++] = '/';
-    while (*name && i < cap - 1) dst[i++] = *name++;
-    dst[i] = 0;
-}
 
 static int system_mounted = 0;
 static int persist_mounted = 0;
@@ -282,12 +556,7 @@ static void mount_storage(void) {
         if (sc5(21, (long)"/dev/mmcblk0p5", (long)"/system", (long)"ext4", 1 /* MS_RDONLY */, 0) == 0) {
             system_mounted = 1;
             write_file_str("/sys/class/misc/mt6592_ccci/firmware_stage", "1");
-            /* Auto-load MT6592 CONNSYS internal Wi-Fi driver (wlan_mt.ko -> wlan0) */
-            int wfd = (int)sc3(5, (long)"/system/lib/modules/wlan_mt.ko", 0, 0);
-            if (wfd >= 0) {
-                sc3(379 /* __NR_finit_module */, wfd, (long)"", 0);
-                sc1(6, wfd);
-            }
+            /* Wi-Fi driver: loaded later by wifi_autoload(), after USB debug is up. */
         }
     }
     if (!persist_mounted) {
@@ -297,17 +566,26 @@ static void mount_storage(void) {
     sc5(21, (long)"/dev/mmcblk0p7", (long)"/cache", (long)"ext4", 0, 0);
 
     if (!emmc_mounted) {
-        if (sc5(21, (long)"/dev/mmcblk0p8", (long)"/mnt/internal", (long)"ext4",  0, 0) == 0 ||
-            sc5(21, (long)"/dev/mmcblk0p8", (long)"/mnt/internal", (long)"exfat", 0, 0) == 0 ||
-            sc5(21, (long)"/dev/mmcblk0p8", (long)"/mnt/internal", (long)"vfat",  0, 0) == 0) {
+        if (sc5(21, (long)"/dev/mmcblk0p8", (long)"/mnt/internal", (long)"vfat", 0, (long)"utf8,shortname=mixed") == 0)
+            internal_fs = "FAT32";
+        else if (sc5(21, (long)"/dev/mmcblk0p8", (long)"/mnt/internal", (long)"exfat", 0, 0) == 0)
+            internal_fs = "EXFAT";
+        else if (sc5(21, (long)"/dev/mmcblk0p8", (long)"/mnt/internal", (long)"ext4", 0, 0) == 0)
+            internal_fs = "EXT4 (NON PER WINDOWS)";
+        else
+            internal_fs = "NON MONTATA";
+        if (internal_fs[0] != 'N') {
             emmc_mounted = 1;
-            sc3(39, (long)"/mnt/internal/ISO", 0775, 0);
-            sc3(39, (long)"/mnt/internal/PSP", 0775, 0);
-            sc3(39, (long)"/mnt/internal/PSP/GAME", 0775, 0);
-            sc3(39, (long)"/mnt/internal/PICTURE", 0775, 0);
-            sc3(39, (long)"/mnt/internal/MUSIC", 0775, 0);
-            sc3(39, (long)"/mnt/internal/VIDEO", 0775, 0);
-            sc3(39, (long)"/mnt/internal/WhatsApp", 0775, 0);
+            /* World-writable so the PC can copy games over USB when the
+             * memory is still Android ext4 (owners differ); FAT ignores it. */
+            static const char *const dirs[] = {
+                "/mnt/internal/ISO", "/mnt/internal/PSP", "/mnt/internal/PSP/GAME",
+                "/mnt/internal/PSP/SAVEDATA", "/mnt/internal/PICTURE",
+                "/mnt/internal/MUSIC", "/mnt/internal/VIDEO", "/mnt/internal/WhatsApp" };
+            for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+                sc3(39, (long)dirs[i], 0777, 0);
+                sc3(15, (long)dirs[i], 0777, 0); /* chmod: mkdir is masked by umask */
+            }
         }
     }
     if (!sd_mounted) {
@@ -318,6 +596,10 @@ static void mount_storage(void) {
             sc5(21, (long)"/dev/mmcblk1",   (long)"/mnt/sdcard", (long)"vfat",  0, 0) == 0 ||
             sc5(21, (long)"/dev/mmcblk1",   (long)"/mnt/sdcard", (long)"exfat", 0, 0) == 0) {
             sd_mounted = 1;
+            static const char *const sd_dirs[] = { "/mnt/sdcard/ISO", "/mnt/sdcard/PSP",
+                "/mnt/sdcard/PSP/GAME", "/mnt/sdcard/PSP/SAVEDATA" };
+            for (unsigned i = 0; i < sizeof(sd_dirs) / sizeof(sd_dirs[0]); i++)
+                sc3(39, (long)sd_dirs[i], 0777, 0);
         }
     }
 }
@@ -325,9 +607,44 @@ static void mount_storage(void) {
 /* Native PBPx (magic "PBPX") & PPSSPP launcher: see game_session.h */
 static int g_fbfd = -1;
 static uint16_t *g_fb = (uint16_t *)0;
-static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game);
-static void exec_and_wait(const char *exe, const char *arg1) {
-    gs_session(g_fbfd, g_fb, exe, arg1);
+static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game, int game_menu_chord);
+static void play_psp_gameboot(int fbfd, uint16_t *fb);
+static void play_native_gameboot(int fbfd, uint16_t *fb);
+static void restore_display_after_game(void);
+static void play_native_preview(const char *path);
+
+static int copy_game_payload(int fd, const char *path, uint32_t size, int mode) {
+    int out = (int)sc3(5, (long)path, 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, mode);
+    if (out < 0) return 0;
+    uint8_t buf[4096];
+    while (size) {
+        long count = sc3(3, fd, (long)buf, size < sizeof(buf) ? size : sizeof(buf));
+        if (count <= 0) break;
+        long written = 0;
+        while (written < count) {
+            long n = sc3(4, out, (long)(buf + written), count - written);
+            if (n <= 0) break;
+            written += n;
+        }
+        if (written != count) break;
+        size -= (uint32_t)count;
+    }
+    sc1(6, out);
+    if (size) sc1(10, (long)path);
+    return size == 0;
+}
+
+static void exec_and_wait(const char *exe, const char *arg1, int game_menu_chord) {
+    int previous_orientation = is_portrait;
+    if (arg1) {
+        is_portrait = 0;
+        play_psp_gameboot(g_fbfd, g_fb);
+    } else {
+        play_native_gameboot(g_fbfd, g_fb);
+    }
+    gs_session(g_fbfd, g_fb, exe, arg1, game_menu_chord);
+    is_portrait = previous_orientation;
+    restore_display_after_game();
 }
 
 static void launch_game_file(const char *path) {
@@ -337,26 +654,25 @@ static void launch_game_file(const char *path) {
     long n = sc3(3, fd, (long)hdr, 72);
     if (n == 72 && hdr[0] == 'P' && hdr[1] == 'B' && hdr[2] == 'P' && hdr[3] == 'X') {
         uint32_t off = *(uint32_t *)(hdr + 64);
-        uint32_t sz  = *(uint32_t *)(hdr + 68);
-        sc3(19, fd, (long)off, 0);
-        int ofd = (int)sc3(5, (long)"/tmp/run.elf", 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, 0755);
-        if (ofd >= 0) {
-            uint8_t buf[2048];
-            uint32_t rem = sz;
-            while (rem > 0) {
-                long chunk = rem > sizeof(buf) ? (long)sizeof(buf) : (long)rem;
-                long r = sc3(3, fd, (long)buf, chunk);
-                if (r <= 0) break;
-                sc3(4, ofd, (long)buf, r);
-                rem -= (uint32_t)r;
-            }
-            sc1(6, ofd);
-            sc1(6, fd);
-            launch_msg = "";
-            exec_and_wait("/tmp/run.elf", (const char *)0);
-            init_gpio_baseline(); /* refresh button baseline on return */
+        uint32_t sz = *(uint32_t *)(hdr + 68);
+        uint8_t extension[8];
+        int game_menu_chord = off >= sizeof(hdr) + sizeof(extension) &&
+            sc3(3, fd, (long)extension, sizeof(extension)) == sizeof(extension) &&
+            extension[0] == 'P' && extension[1] == 'B' &&
+            extension[2] == 'C' && extension[3] == '1' && (extension[4] & 1);
+        int ready = off >= sizeof(hdr) && sz > 0 &&
+                    sc3(19, fd, (long)off, 0) >= 0 &&
+                    copy_game_payload(fd, "/tmp/run.elf", sz, 0755);
+        sc1(6, fd);
+        if (!ready) {
+            launch_msg = "PACCHETTO PBPX NON VALIDO";
             return;
         }
+        launch_msg = "";
+        play_native_preview(path);
+        exec_and_wait("/tmp/run.elf", (const char *)0, game_menu_chord);
+        init_gpio_baseline();
+        return;
     }
     sc1(6, fd);
 
@@ -372,7 +688,7 @@ static void launch_game_file(const char *path) {
         if (tfd >= 0) {
             sc1(6, tfd);
             launch_msg = "";
-            exec_and_wait(ppsspp_bins[i], path);
+            exec_and_wait(ppsspp_bins[i], path, 0);
             init_gpio_baseline();
             return;
         }
@@ -381,7 +697,7 @@ static void launch_game_file(const char *path) {
 }
 
 static void scan_dir_append(const char *path) {
-    int dfd = (int)sc3(5, (long)path, 0200000 /* O_RDONLY|O_DIRECTORY */, 0);
+    int dfd = (int)sc3(5, (long)path, ARM_O_DIRECTORY, 0);
     if (dfd < 0) return;
     uint8_t buf[1024];
     for (;;) {
@@ -434,19 +750,20 @@ static void load_psp_files_for_selection(int cat, int item) {
         scan_dir_append("/mnt/sdcard/PSP/GAME");
     } else if (cat == 4 && item == 2) { /* GIOCO -> SAVEDATA */
         file_hint = "CARTELLA: /PSP/SAVEDATA";
+        scan_dir_append("/mnt/internal/PSP/SAVEDATA");
         scan_dir_append("/mnt/internal/media/0/PSP/SAVEDATA");
         scan_dir_append("/mnt/sdcard/PSP/SAVEDATA");
     } else if (cat == 1) { /* FOTO */
         file_hint = item == 0 ? "INTERNA: /PICTURE O /DCIM" : "MICROSD: /PICTURE O /DCIM";
-        if (item == 0) { scan_dir_append("/mnt/internal/media/0/PICTURE"); scan_dir_append("/mnt/internal/media/0/DCIM"); }
+        if (item == 0) { scan_dir_append("/mnt/internal/PICTURE"); scan_dir_append("/mnt/internal/DCIM"); scan_dir_append("/mnt/internal/media/0/PICTURE"); scan_dir_append("/mnt/internal/media/0/DCIM"); }
         else { scan_dir_append("/mnt/sdcard/PICTURE"); scan_dir_append("/mnt/sdcard/DCIM"); }
     } else if (cat == 2) { /* MUSICA */
         file_hint = item == 0 ? "INTERNA: /MUSIC" : "MICROSD: /MUSIC";
-        if (item == 0) { scan_dir_append("/mnt/internal/media/0/MUSIC"); scan_dir_append("/mnt/internal/media/0/Music"); }
+        if (item == 0) { scan_dir_append("/mnt/internal/MUSIC"); scan_dir_append("/mnt/internal/media/0/MUSIC"); scan_dir_append("/mnt/internal/media/0/Music"); }
         else { scan_dir_append("/mnt/sdcard/MUSIC"); scan_dir_append("/mnt/sdcard/Music"); }
     } else if (cat == 3) { /* VIDEO */
         file_hint = item == 0 ? "INTERNA: /VIDEO" : "MICROSD: /VIDEO";
-        if (item == 0) { scan_dir_append("/mnt/internal/media/0/VIDEO"); scan_dir_append("/mnt/internal/media/0/Movies"); }
+        if (item == 0) { scan_dir_append("/mnt/internal/VIDEO"); scan_dir_append("/mnt/internal/media/0/VIDEO"); scan_dir_append("/mnt/internal/media/0/Movies"); }
         else { scan_dir_append("/mnt/sdcard/VIDEO"); scan_dir_append("/mnt/sdcard/Movies"); }
     }
 }
@@ -556,11 +873,16 @@ static int mpu6050_read_accel(int *ax, int *ay) {
     return 0;
 }
 
+static int fan5405_setup_result = 1; /* 1 = not written yet */
 static void fan5405_poll_charger(void) {
+    charger_register = -1;
+    charger_sample = -1;
     if (!i2c1_mmio) return;
     uint8_t st = 0;
     if (mtk_i2c_read_regs(i2c1_mmio, 0x6A, 0x00, &st, 1) == 0) {
         int s = (st >> 4) & 3;
+        charger_register = st;
+        charger_sample = s;
         chg_state = (s == 1) ? 1 : ((s == 2) ? 2 : 0);
     }
 }
@@ -694,13 +1016,79 @@ static const uint8_t font5x7[][7] = {
     ['?' - 32] = {0x0e,0x11,0x01,0x02,0x04,0x00,0x04},
     ['Y' - 32] = {0x11,0x11,0x0a,0x04,0x04,0x04,0x04},
     ['Z' - 32] = {0x1f,0x01,0x02,0x04,0x08,0x10,0x1f},
+    /* lowercase and the remaining ASCII symbols (classic 5x7 font) */
+    ['"' - 32] = {0x0a,0x0a,0x0a,0x00,0x00,0x00,0x00},
+    ['#' - 32] = {0x0a,0x0a,0x1f,0x0a,0x1f,0x0a,0x0a},
+    ['$' - 32] = {0x04,0x0f,0x14,0x0e,0x05,0x1e,0x04},
+    ['&' - 32] = {0x08,0x14,0x14,0x08,0x15,0x12,0x0d},
+    ['\'' - 32] = {0x04,0x04,0x04,0x00,0x00,0x00,0x00},
+    ['*' - 32] = {0x04,0x15,0x0e,0x1f,0x0e,0x15,0x04},
+    [',' - 32] = {0x00,0x00,0x00,0x00,0x0c,0x04,0x08},
+    [';' - 32] = {0x00,0x0c,0x0c,0x00,0x0c,0x04,0x08},
+    ['=' - 32] = {0x00,0x00,0x1f,0x00,0x1f,0x00,0x00},
+    ['@' - 32] = {0x0e,0x11,0x01,0x0d,0x15,0x15,0x0e},
+    ['[' - 32] = {0x0e,0x08,0x08,0x08,0x08,0x08,0x0e},
+    ['\\' - 32] = {0x00,0x10,0x08,0x04,0x02,0x01,0x00},
+    [']' - 32] = {0x0e,0x02,0x02,0x02,0x02,0x02,0x0e},
+    ['^' - 32] = {0x04,0x0a,0x11,0x00,0x00,0x00,0x00},
+    ['_' - 32] = {0x00,0x00,0x00,0x00,0x00,0x00,0x1f},
+    ['`' - 32] = {0x08,0x04,0x02,0x00,0x00,0x00,0x00},
+    ['a' - 32] = {0x00,0x00,0x0e,0x01,0x0f,0x11,0x0f},
+    ['b' - 32] = {0x10,0x10,0x16,0x19,0x11,0x11,0x1e},
+    ['c' - 32] = {0x00,0x00,0x0e,0x10,0x10,0x11,0x0e},
+    ['d' - 32] = {0x01,0x01,0x0d,0x13,0x11,0x11,0x0f},
+    ['e' - 32] = {0x00,0x00,0x0e,0x11,0x1f,0x10,0x0e},
+    ['f' - 32] = {0x06,0x09,0x08,0x1c,0x08,0x08,0x08},
+    ['g' - 32] = {0x00,0x0f,0x11,0x11,0x0f,0x01,0x0e},
+    ['h' - 32] = {0x10,0x10,0x16,0x19,0x11,0x11,0x11},
+    ['i' - 32] = {0x04,0x00,0x0c,0x04,0x04,0x04,0x0e},
+    ['j' - 32] = {0x02,0x00,0x06,0x02,0x02,0x12,0x0c},
+    ['k' - 32] = {0x10,0x10,0x12,0x14,0x18,0x14,0x12},
+    ['l' - 32] = {0x0c,0x04,0x04,0x04,0x04,0x04,0x0e},
+    ['m' - 32] = {0x00,0x00,0x1a,0x15,0x15,0x11,0x11},
+    ['n' - 32] = {0x00,0x00,0x16,0x19,0x11,0x11,0x11},
+    ['o' - 32] = {0x00,0x00,0x0e,0x11,0x11,0x11,0x0e},
+    ['p' - 32] = {0x00,0x00,0x1e,0x11,0x1e,0x10,0x10},
+    ['q' - 32] = {0x00,0x00,0x0d,0x13,0x0f,0x01,0x01},
+    ['r' - 32] = {0x00,0x00,0x16,0x19,0x10,0x10,0x10},
+    ['s' - 32] = {0x00,0x00,0x0e,0x10,0x0e,0x01,0x1e},
+    ['t' - 32] = {0x08,0x08,0x1c,0x08,0x08,0x09,0x06},
+    ['u' - 32] = {0x00,0x00,0x11,0x11,0x11,0x13,0x0d},
+    ['v' - 32] = {0x00,0x00,0x11,0x11,0x11,0x0a,0x04},
+    ['w' - 32] = {0x00,0x00,0x11,0x11,0x15,0x15,0x0a},
+    ['x' - 32] = {0x00,0x00,0x11,0x0a,0x04,0x0a,0x11},
+    ['y' - 32] = {0x00,0x00,0x11,0x11,0x0f,0x01,0x0e},
+    ['z' - 32] = {0x00,0x00,0x1f,0x02,0x04,0x08,0x1f},
+    ['{' - 32] = {0x02,0x04,0x04,0x08,0x04,0x04,0x02},
+    ['|' - 32] = {0x04,0x04,0x04,0x04,0x04,0x04,0x04},
+    ['}' - 32] = {0x08,0x04,0x04,0x02,0x04,0x04,0x08},
+    ['~' - 32] = {0x00,0x00,0x08,0x15,0x02,0x00,0x00},
 };
 
 static void draw_text(uint16_t *dst, int x, int y, const char *s, int scale, int r, int g, int b, int a) {
     while (*s) {
         char c = *s++;
         if (c >= 'a' && c <= 'z') c -= 32;
-        if (c >= 32 && c <= 'Z') {
+        if (c >= 32 && c <= '~') {
+            const uint8_t *gl = font5x7[c - 32];
+            for (int row = 0; row < 7; row++) {
+                uint8_t bits = gl[row];
+                for (int col = 0; col < 5; col++) {
+                    if (bits & (1 << (4 - col))) {
+                        fill_rect(dst, x + col * scale + 2, y + row * scale + 2, scale, scale, 0, 22, 48, a / 2);
+                        fill_rect(dst, x + col * scale, y + row * scale, scale, scale, r, g, b, a);
+                    }
+                }
+            }
+        }
+        x += 6 * scale;
+    }
+}
+/* Case-sensitive text (SSIDs, passwords): full printable ASCII. */
+static void draw_text_cs(uint16_t *dst, int x, int y, const char *s, int scale, int r, int g, int b, int a) {
+    while (*s) {
+        unsigned char c = (unsigned char)*s++;
+        if (c >= 32 && c <= '~') {
             const uint8_t *gl = font5x7[c - 32];
             for (int row = 0; row < 7; row++) {
                 uint8_t bits = gl[row];
@@ -940,7 +1328,7 @@ static const Category cats[NUM_CATS] = {
             "STATO BATTERIA E SCHERMO",
             "TONI TASTI E VOLUME",
             "SCHERMO FL11280 720X1280",
-            "WI-FI (MT6592 / USB OTG)",
+            "WI-FI: RETI, PASSWORD, IP",
             "BLUETOOTH (MT6592 CONNSYS)",
             "78P01 MT6592 LINUX 6.18.37",
             "RIAVVIO HARDWARE PULITO"
@@ -952,7 +1340,9 @@ static const Category cats[NUM_CATS] = {
     {"GIOCO",  3, {"MEMORY STICK (INTERNA)", "SCHEDA MICROSD", "UTILITA DATI SALVATI"},
                   {"MEMORIA INTERNA EMMC", "SCHEDA ESTERNA SD", "GESTIONE SALVATAGGI"}},
     {"RETE",   2, {"BROWSER PER INTERNET", "RETE USB GADGET"}, {"NAVIGAZIONE WEB", "RETE VIA CAVO USB"}},
-    {"SWITCH PHONE", 1, {"TORNA A PSP PHONE"}, {"PASSA ALLA MODALITA TELEFONO"}},
+    {"SWITCH PHONE", 4,
+     {"TORNA A PSP PHONE", "RUBRICA CONTATTI", "CHIAMATE RECENTI", "STATO SIM & RETE"},
+     {"PASSA ALLA MODALITA TELEFONO", "CHIAMA CONTATTI DIRETTAMENTE IN XMB", "RICEVUTE, PERSE E INVIATE IN XMB", "OPERATORI, DUAL SIM, 2G/3G IN XMB"}},
 };
 
 static int cur_cat = 0;   /* Start on IMPOSTAZIONI or GIOCO; let's start on GIOCO (4) */
@@ -996,9 +1386,99 @@ static void blit_fb(int fd, uint16_t *fb) {
 
 #include "mt6592_audio.h"
 #include "mt6592_hw.h"
+#include "mt6592_clk.h"
+#include "charge_ctl.h"
+
+enum battery_cycle_step { CYCLE_IDLE, CYCLE_LOW, CYCLE_CONNECT, CYCLE_CHARGE, CYCLE_DONE };
+static enum battery_cycle_step battery_cycle;
+static int battery_cycle_samples;
+
+static void battery_cycle_toggle(void) {
+    battery_cycle = (battery_cycle == CYCLE_IDLE || battery_cycle == CYCLE_DONE)
+                    ? CYCLE_LOW : CYCLE_IDLE;
+    battery_cycle_samples = 0;
+}
+
+static const char *battery_cycle_status(void) {
+    static const char *const labels[] = {
+        "AVVIA", "ATTENDI 4% STIMATO", "COLLEGA CARICATORE",
+        "ATTENDI FINE CARICA", "CICLO COMPLETATO"
+    };
+    return labels[battery_cycle];
+}
+
+static void battery_cycle_poll(void) {
+    if (battery_cycle == CYCLE_LOW) {
+        if (charger_sample == 0 && hw_bat_pct >= 0 && hw_bat_pct <= 4) {
+            if (++battery_cycle_samples >= 3) battery_cycle = CYCLE_CONNECT;
+        } else battery_cycle_samples = 0;
+    } else if (battery_cycle == CYCLE_CONNECT && charger_sample == 1) {
+        battery_cycle = CYCLE_CHARGE;
+        battery_cycle_samples = 0;
+    } else if (battery_cycle == CYCLE_CHARGE) {
+        if (charger_sample == 2 && hw_bat_pct >= 90) {
+            if (++battery_cycle_samples >= 3) {
+                recalibrate_indicator();
+                battery_cycle = CYCLE_DONE;
+            }
+        } else battery_cycle_samples = 0;
+    }
+}
+
 #include "mt6592_net.h"
+#include "mt6592_wifi.h"
+#include "ntp_sync.h"
+#include "remote_srv.h"
+#include "modem_ctl.h"
+#include "mt6592_bt.h"
 #include "usb_diagnostics.h"
 #include "game_session.h"
+#include "vsh_menu.h"
+#include "psp_game_meta.h"
+#include "psp_gameboot.h"
+
+static void play_native_preview(const char *path) {
+    /* The package at this path may have been replaced while browsing. */
+    pgm_load_game_meta((const char *)0);
+    pgm_load_game_meta(path);
+    if (!pgm_preview_size) return;
+
+    static const char clip[] = "/tmp/pbpx-preview.mpg";
+    int fd = pgm_open_ro(path);
+    if (fd < 0) return;
+    int ready = pgm_seek_fd(fd, pgm_preview_off) == 0 &&
+                copy_game_payload(fd, clip, pgm_preview_size, 0600);
+    pgm_close_fd(fd);
+    if (!ready) return;
+
+    pcm_close();
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        const char *argv[] = { "/bin/psp_media", "--preview", clip, (const char *)0 };
+        const char *envp[] = { (const char *)0 };
+        sc3(11, (long)argv[0], (long)argv, (long)envp);
+        sc1(248, 127);
+    }
+    if (pid > 0) {
+        int status = 0;
+        unsigned start = now_ms();
+        while (sc4(114, pid, (long)&status, 1, 0) == 0) {
+            if (now_ms() - start > 10000u) {
+                sc3(37, pid, 9 /* SIGKILL */, 0);
+                sc4(114, pid, (long)&status, 0, 0);
+                break;
+            }
+            wdt_disarm_and_kick();
+            sleep_ms(25);
+        }
+    }
+    sc1(10, (long)clip);
+}
+
+
+static void xmb_render_phone_sub(int px, int py, int pw, int ph);
+static void xmb_confirm_phone_sub(void);
+static int  xmb_max_phone_sub(void);
 
 static void render_submenu_panel(void) {
     /* Authentic PSP right-side slide-in settings drawer using unified theme colors */
@@ -1054,16 +1534,18 @@ static void render_submenu_panel(void) {
         }
         draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA/ESEGUI   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
     } else if (cur_cat == 0 && cur_item == 4) {
-        /* Data e Ora live adjustment */
-        const char *lbl[4] = {"ORA (+1)", "MINUTI (+5)", "GIORNO (+1)", "MESE (+1)"};
-        int vals[4] = {clk_hour, clk_min, clk_day, clk_mon};
-        for (int i = 0; i < 4; i++) {
-            int y = py + 92 + i * 70;
-            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 10, pw - 40, 50, 200, 240, 255, 55);
-            draw_text(frame_buf, px + 36, y + 6, lbl[i], 3, 255, 255, 255, i == sub_sel ? 255 : 185);
-            draw_2d(frame_buf, px + pw - 96, y + 6, vals[i], 3, 255, 240, 140, 255);
+        /* Data e Ora: NTP automatico + regolazione manuale */
+        const char *lbl[5] = {"ORA AUTO (NTP)", "ORA (+1)", "MINUTI (+5)", "GIORNO (+1)", "MESE (+1)"};
+        int vals[5] = {0, clk_hour, clk_min, clk_day, clk_mon};
+        for (int i = 0; i < 5; i++) {
+            int y = py + 84 + i * 62;
+            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 8, pw - 40, 46, 200, 240, 255, 55);
+            draw_text(frame_buf, px + 36, y + 4, lbl[i], 3, 255, 255, 255, i == sub_sel ? 255 : 185);
+            if (i == 0) draw_text(frame_buf, px + pw - 290, y + 8, ntp_status_str(), 2,
+                                  opt_ntp ? 140 : 255, opt_ntp ? 255 : 190, opt_ntp ? 170 : 140, 255);
+            else draw_2d(frame_buf, px + pw - 96, y + 4, vals[i], 3, 255, 240, 140, 255);
         }
-        draw_text(frame_buf, px + 28, py + ph - 40, "X:INCREMENTA   O:INDIETRO", 2, 185, 232, 255, 220);
+        draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA/INCREMENTA   O:INDIETRO", 2, 185, 232, 255, 220);
     } else if (cur_cat == 0 && cur_item == 0) {
         /* Connessione USB */
         draw_text(frame_buf, px + 28, py + 92,  usb_active ? "STATO: PENNA USB ATTIVA!" : "STATO: DISCONNESSA", 3,
@@ -1076,12 +1558,19 @@ static void render_submenu_panel(void) {
     } else if (cur_cat == 0 && cur_item == 5) {
         /* Risparmio Energetico: Luminosita LCD reale (DISP_BLS) + Vibrazione (MT6322 VIBR) */
         static const char *const bstr[5] = {"LUMINOSITA: 20%", "LUMINOSITA: 40%", "LUMINOSITA: 60%", "LUMINOSITA: 80%", "LUMINOSITA: 100%"};
-        const char *popts[4] = { bstr[hw_bls_level % 5], opt_vibrate ? "VIBRAZIONE: ON" : "VIBRAZIONE: OFF", p_bat_pct ? "MOSTRA %: ON" : "MOSTRA %: OFF", "RICALIBRA INDICATORE" };
-        for (int i = 0; i < 4; i++) {
-            int y = py + 86 + i * 54;
-            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 10, pw - 40, 52, th->hi_r, th->hi_g, th->hi_b, 120);
+        const char *popts[5] = {
+            bstr[hw_bls_level % 5],
+            opt_vibrate ? "VIBRAZIONE: ON" : "VIBRAZIONE: OFF",
+            p_bat_pct ? "MOSTRA %: ON" : "MOSTRA %: OFF",
+            "CICLO BATTERIA 4-100%",
+            opt_key_unlock ? "SBLOCCO CON TASTI: SI" : "SBLOCCO CON TASTI: NO"
+        };
+        for (int i = 0; i < 5; i++) {
+            int y = py + 82 + i * 52;
+            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 8, pw - 40, 46, th->hi_r, th->hi_g, th->hi_b, 120);
             draw_text(frame_buf, px + 36, y + 6, popts[i], 3, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 195);
         }
+        draw_text(frame_buf, px + 28, py + 288, battery_cycle_status(), 2, th->acc_r, th->acc_g, th->acc_b, 255);
         draw_text(frame_buf, px + 28, py + 320, "CARICA STIMATA", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
         draw_text(frame_buf, px + 240, py + 320, battery_percent_text(), 2, th->acc_r, th->acc_g, th->acc_b, 255);
         draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
@@ -1102,26 +1591,35 @@ static void render_submenu_panel(void) {
         draw_text(frame_buf, px + 28, py + 356, audio_dma_running ? "AUDIO ALSA: IN RIPRODUZIONE" : "AUDIO ALSA: PRONTO", 2, th->acc_r, th->acc_g, th->acc_b, 240);
         draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA / SUONA   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
     } else if (cur_cat == 0 && cur_item == 8) {
-        /* Impostazioni di Rete: DHCP / Statico (Normale) + IPv4 / IPv6 */
+        /* Impostazioni di Rete: Wi-Fi, SSH/FTP, DHCP/Statico + IPv4/IPv6 — 100% nativo in XMB */
         static const char *const vnames[3] = {"PROTOCOLLO: SOLO IPV4", "PROTOCOLLO: SOLO IPV6", "PROTOCOLLO: IPV4 + IPV6"};
-        static const char *const pnames[3] = {"IP STATICO: 192.168.7.2", "IP STATICO: 192.168.1.50", "IP STATICO: 10.0.0.50"};
-        const char *nopts[4] = {
+        const char *nopts[7] = {
+            wifi_enabled ? (wifi_state == WST_CONNECTED ? "WI-FI: ON (CONNESSO)" : "WI-FI: ON (ATTIVO)") : "WI-FI: OFF",
+            wifi_scan_at > 0 ? "WI-FI: SCANSIONE IN CORSO..." : "SCANSIONA RETI WI-FI",
+            remote_ssh_en ? "SSH SERVER (PORTA 22): ON" : "SSH SERVER (PORTA 22): OFF",
+            remote_ftp_en ? "FTP SERVER (PORTA 21): ON" : "FTP SERVER (PORTA 21): OFF",
             net_mode == 0 ? "MODALITA: DHCP (AUTO)" : "MODALITA: STATICO (NORMALE)",
             vnames[net_ip_ver % 3],
-            pnames[net_static_preset % 3],
             "APPLICA E CONNETTI ORA"
         };
-        for (int i = 0; i < 4; i++) {
-            int y = py + 76 + i * 56;
-            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 6, pw - 40, 44, th->hi_r, th->hi_g, th->hi_b, 120);
-            draw_text(frame_buf, px + 34, y + 4, nopts[i], 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 200);
+        int total = 7 + (wifi_enabled ? wifi_ap_cnt : 0);
+        int start = sub_sel >= 7 ? sub_sel - 6 : 0;
+        for (int vi = 0; vi < 7 && start + vi < total; vi++) {
+            int i = start + vi;
+            int y = py + 72 + vi * 38;
+            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 4, pw - 40, 34, th->hi_r, th->hi_g, th->hi_b, 120);
+            if (i < 7) {
+                draw_text(frame_buf, px + 34, y + 3, nopts[i], 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 200);
+            } else {
+                int ai = i - 7;
+                draw_text(frame_buf, px + 34, y + 3, wifi_aps[ai].ssid, 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 205);
+                draw_text(frame_buf, px + pw - 160, y + 3, wifi_aps[ai].saved >= 0 ? "SALVATA" : "RETE", 2, th->acc_r, th->acc_g, th->acc_b, 235);
+            }
         }
-        draw_text(frame_buf, px + 28, py + 312, net_status, 2, th->acc_r, th->acc_g, th->acc_b, 255);
-        draw_text(frame_buf, px + 28, py + 348, "IPV4:", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
-        draw_text(frame_buf, px + 110, py + 348, net_ipv4_str, 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 255);
-        draw_text(frame_buf, px + 28, py + 382, "IPV6:", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
-        draw_text(frame_buf, px + 110, py + 382, net_ipv6_str, 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 255);
-        draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA / APPLICA   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
+        draw_text(frame_buf, px + 28, py + 346, "IPV4:", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
+        draw_text(frame_buf, px + 110, py + 346, net_ipv4_str, 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 255);
+        draw_text(frame_buf, px + 28, py + 378, net_status, 2, th->acc_r, th->acc_g, th->acc_b, 255);
+        draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA / CONNETTI   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
     } else if (cur_cat == 0 && cur_item == 10) {
         /* Info sistema */
         draw_text(frame_buf, px + 28, py + 92,  "DISPOSITIVO: MUCH SNAIL 78P01", 2, 230, 248, 255, 255);
@@ -1134,6 +1632,31 @@ static void render_submenu_panel(void) {
         draw_text(frame_buf, px + 28, py + 352, emmc_mounted ? "EMMC INTERNA: MONTATA" : "EMMC INTERNA: NON MONTATA", 2, 160, 255, 190, 255);
         draw_text(frame_buf, px + 28, py + 388, sd_mounted ? "SCHEDA MICROSD: MONTATA" : "SCHEDA MICROSD: ASSENTE", 2, 160, 255, 190, 255);
         draw_text(frame_buf, px + 28, py + ph - 40, "O:INDIETRO", 2, 185, 232, 255, 220);
+    } else if (cur_cat == 0 && cur_item == 9) {
+        /* Impostazioni Bluetooth — 100% nativo in XMB! */
+        const char *bopts[3] = {
+            bt_enabled ? "BLUETOOTH: ON (ATTIVO)" : "BLUETOOTH: OFF",
+            bt_discoverable ? "VISIBILE A TUTTI: ON" : "VISIBILE A TUTTI: OFF",
+            bt_job_pid > 0 ? "SCANSIONE IN CORSO..." : "SCANSIONA DISPOSITIVI"
+        };
+        int total = 3 + (bt_enabled ? bt_dev_cnt : 0);
+        int start = sub_sel >= 7 ? sub_sel - 6 : 0;
+        for (int vi = 0; vi < 7 && start + vi < total; vi++) {
+            int i = start + vi;
+            int y = py + 76 + vi * 42;
+            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 4, pw - 40, 36, th->hi_r, th->hi_g, th->hi_b, 120);
+            if (i < 3) {
+                draw_text(frame_buf, px + 34, y + 4, bopts[i], 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 200);
+            } else {
+                int di = i - 3;
+                draw_text(frame_buf, px + 34, y + 4, bt_devs[di].name, 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 205);
+                draw_text(frame_buf, px + pw - 160, y + 4, bt_devs[di].connected ? "CONNESSO" : "ABBINA", 2, th->acc_r, th->acc_g, th->acc_b, 235);
+            }
+        }
+        draw_text(frame_buf, px + 28, py + 382, bt_msg[0] ? bt_msg : bt_state_str(), 2, th->acc_r, th->acc_g, th->acc_b, 245);
+        draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA / CONNETTI   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
+    } else if (cur_cat == 6 && cur_item > 0) {
+        xmb_render_phone_sub(px, py, pw, ph);
     } else if (cur_cat == 0 && cur_item == 11) {
         draw_text(frame_buf, px + 28, py + 120, "PREMI X PER RIAVVIARE ORA", 3, 255, 235, 140, 255);
         draw_text(frame_buf, px + 28, py + ph - 40, "X:RIAVVIA   O:ANNULLA", 2, 185, 232, 255, 220);
@@ -1145,15 +1668,31 @@ static void render_submenu_panel(void) {
             draw_text(frame_buf, px + 28, py + 190, "COPIA ISO/EBOOT/FOTO/MP3 NELLE", 2, 210, 240, 255, 230);
             draw_text(frame_buf, px + 28, py + 220, "CARTELLE PSP DELLA MEMORIA O SD.", 2, 210, 240, 255, 230);
         } else {
-            int start = sub_sel > 5 ? sub_sel - 5 : 0;
-            for (int i = start; i < file_count && i < start + 7; i++) {
-                int y = py + 114 + (i - start) * 52;
-                if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 6, pw - 40, 40, 200, 240, 255, 55);
+            int list_top = py + 114;
+            int max_rows = 7;
+            if (cur_cat == 4 && sub_sel >= 0 && sub_sel < file_count) {
+                pgm_load_game_meta(file_paths[sub_sel]);
+                if (pgm_has_icon) {
+                    /* PSP EBOOT-style game preview: ICON0 (216x120) + title */
+                    int ix = px + 28, iy = py + 106, iw = 216, ih = 120;
+                    fill_rect(frame_buf, ix - 3, iy - 3, iw + 6, ih + 6, 255, 255, 255, 195);
+                    pgm_draw_icon(frame_buf, ix, iy, iw, ih);
+                    const char *gtitle = pgm_title[0] ? pgm_title : file_list[sub_sel];
+                    draw_text(frame_buf, ix + iw + 18, iy + 14, gtitle, 2, 255, 255, 255, 255);
+                    draw_text(frame_buf, ix + iw + 18, iy + 84, "PREMI X PER AVVIARE", 2, 255, 235, 150, 240);
+                    list_top = py + 242;
+                    max_rows = 5;
+                }
+            }
+            int start = sub_sel >= max_rows ? sub_sel - max_rows + 1 : 0;
+            for (int i = start; i < file_count && i < start + max_rows; i++) {
+                int y = list_top + (i - start) * 48;
+                if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 6, pw - 40, 38, 200, 240, 255, 65);
                 draw_text(frame_buf, px + 34, y + 4, file_list[i], 2, 255, 255, 255, i == sub_sel ? 255 : 195);
             }
         }
         if (launch_msg[0]) draw_text(frame_buf, px + 28, py + ph - 72, launch_msg, 2, 255, 220, 120, 255);
-        draw_text(frame_buf, px + 28, py + ph - 40, "X:AVVIA   O:INDIETRO", 2, 185, 232, 255, 220);
+        draw_text(frame_buf, px + 28, py + ph - 40, "X:APRI   SEL:ELIMINA   O:INDIETRO", 2, 185, 232, 255, 220);
     } else {
         draw_text(frame_buf, px + 28, py + 100, cats[cur_cat].sub[cur_item], 2, 230, 248, 255, 255);
         if (cur_cat == 0 && (cur_item == 7 || cur_item == 8)) {
@@ -1164,11 +1703,63 @@ static void render_submenu_panel(void) {
     }
 }
 
+static void draw_cellular_status_bar(uint16_t *dst, int x, int y) {
+    const unified_theme_t *th = &themes[cur_theme];
+    /* Mini antenna mast + waves */
+    fill_rect(dst, x + 7, y + 6, 3, 22, th->txt_r, th->txt_g, th->txt_b, 235);
+    fill_rect(dst, x + 2, y + 4, 13, 3, th->acc_r, th->acc_g, th->acc_b, 240);
+    fill_rect(dst, x + 4, y + 9, 9, 2, th->acc_r, th->acc_g, th->acc_b, 210);
+    /* 5 colored signal bars (red -> amber -> lime -> green) */
+    int bars = opt_airplane ? 0 : (md_sig_bars > 5 ? 5 : md_sig_bars);
+    static const uint8_t br[5] = { 245, 255, 195, 110,  55 };
+    static const uint8_t bg[5] = {  85, 185, 240, 245, 245 };
+    static const uint8_t bb[5] = {  65,  50,  65,  95, 130 };
+    for (int b = 0; b < 5; b++) {
+        int bh = 6 + b * 4;
+        int bx = x + 22 + b * 8;
+        int by = y + 28 - bh;
+        int lit = (b < bars);
+        fill_rect(dst, bx, by, 5, bh,
+                  lit ? br[b] : 115, lit ? bg[b] : 125, lit ? bb[b] : 140, lit ? 255 : 115);
+    }
+    /* Operator name + RAT */
+    const char *op = opt_airplane ? "AEREO" :
+        ((md_sim_state[0] == SIM_ST_READY || md_sim_state[1] == SIM_ST_READY)
+            ? md_sim_operator_label(md_first_ready_sim())
+            : (md_ready ? "NESSUNA SIM" : "MODEM..."));
+    draw_text(dst, x + 70, y + 6, op, 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 245);
+    int op_w = 0; while (op[op_w]) op_w++;
+    int nx = x + 70 + op_w * 12 + 12;
+    if (!opt_airplane && (md_actual_rat == 2 || md_actual_rat == 3)) {
+        draw_text(dst, nx, y + 6, md_actual_rat == 3 ? "3G" : "2G", 2, th->acc_r, th->acc_g, th->acc_b, 245);
+        nx += 34;
+    }
+    if (md_missed_cnt > 0) {
+        fill_rect(dst, nx, y + 2, 92, 26, 205, 42, 48, 240);
+        char mb[12];
+        mb[0] = (char)('0' + (md_missed_cnt > 9 ? 9 : md_missed_cnt));
+        mb[1] = ' '; mb[2] = 'P'; mb[3] = 'E'; mb[4] = 'R'; mb[5] = 'S'; mb[6] = md_missed_cnt == 1 ? 'A' : 'E'; mb[7] = 0;
+        draw_text(dst, nx + 8, y + 7, mb, 2, 255, 255, 255, 255);
+    }
+    if (md_in_call) {
+        fill_rect(dst, 430, y - 4, 330, 36, 26, 152, 74, 245);
+        draw_border(dst, 430, y - 4, 330, 36, 2, 165, 255, 195, 255);
+        draw_text(dst, 452, y + 6, "IN CHIAMATA - TOCCA", 2, 255, 255, 255, 255);
+    }
+}
+
 static void render_xmb_landscape(int fd, uint16_t *fb, int tick) {
     const unified_theme_t *th = &themes[cur_theme];
-    uint32_t *d32 = (uint32_t *)frame_buf;
-    const uint32_t *s32 = (const uint32_t *)bg_land;
-    for (int i = 0; i < (PW * PH) / 2; i++) d32[i] = s32[i];
+    int use_pic1 = 0;
+    if (sub_open && cur_cat == 4 && file_count > 0 && sub_sel >= 0 && sub_sel < file_count) {
+        pgm_load_game_meta(file_paths[sub_sel]);
+        if (pgm_has_pic1) { pgm_draw_pic1_land(frame_buf); use_pic1 = 1; }
+    }
+    if (!use_pic1) {
+        uint32_t *d32 = (uint32_t *)frame_buf;
+        const uint32_t *s32 = (const uint32_t *)bg_land;
+        for (int i = 0; i < (PW * PH) / 2; i++) d32[i] = s32[i];
+    }
 
     anim_cat_x  += ((cur_cat  * 256) - anim_cat_x)  / 3;
     anim_item_y += ((cur_item * 256) - anim_item_y) / 3;
@@ -1185,8 +1776,11 @@ static void render_xmb_landscape(int fd, uint16_t *fb, int tick) {
         }
     }
 
+    draw_cellular_status_bar(frame_buf, 34, 26);
     draw_clock(frame_buf, LW - 390, 32, 3);
     draw_battery(frame_buf, LW - 95, 30, tick);
+    draw_wifi_status_icon(frame_buf, LW - 450, 30);
+    draw_bt_status_icon(frame_buf, LW - 504, 30);
 
     int anchor_x = sub_open ? 230 : 390;
     int step_x = 168;
@@ -1249,16 +1843,18 @@ static void handle_submenu_confirm(void) {
         if (sub_sel == 0) { cycle_orient_mode(); if (is_portrait) sub_open = 0; }
         else if (sub_sel == 2) do_reboot();
     } else if (cur_cat == 0 && cur_item == 4) {
-        if (sub_sel == 0) clk_hour = (clk_hour + 1) % 24;
-        else if (sub_sel == 1) clk_min = (clk_min + 5) % 60;
-        else if (sub_sel == 2) clk_day = (clk_day % 31) + 1;
-        else if (sub_sel == 3) clk_mon = (clk_mon % 12) + 1;
+        if (sub_sel == 0) { ntp_toggle(); cfg_save(); }
+        else if (sub_sel == 1) clk_hour = (clk_hour + 1) % 24;
+        else if (sub_sel == 2) clk_min = (clk_min + 5) % 60;
+        else if (sub_sel == 3) clk_day = (clk_day % 31) + 1;
+        else if (sub_sel == 4) clk_mon = (clk_mon % 12) + 1;
     } else if (cur_cat == 0 && cur_item == 0) {
         usb_mass_storage_toggle();
     } else if (cur_cat == 0 && cur_item == 5) {
         if (sub_sel == 0) hw_set_backlight_level(hw_bls_level + 1);
         else if (sub_sel == 2) toggle_battery_percent();
-        else if (sub_sel == 3) recalibrate_indicator();
+        else if (sub_sel == 3) battery_cycle_toggle();
+        else if (sub_sel == 4) { opt_key_unlock = !opt_key_unlock; cfg_save(); }
         else if (sub_sel == 1) { opt_vibrate = !opt_vibrate; if (opt_vibrate) hw_vibrate_pulse(3); }
     } else if (cur_cat == 0 && cur_item == 6) {
         if (sub_sel == 0) opt_tones = !opt_tones;
@@ -1266,12 +1862,78 @@ static void handle_submenu_confirm(void) {
         else if (sub_sel == 2) { audio_vol = (audio_vol + 1) % 8; audio_apply_hw_volume(); audio_play_xmb_confirm(); }
         else if (sub_sel == 3) audio_play_boot_chime();
     } else if (cur_cat == 0 && cur_item == 8) {
-        if (sub_sel == 0) net_mode = !net_mode;
-        else if (sub_sel == 1) net_ip_ver = (net_ip_ver + 1) % 3;
-        else if (sub_sel == 2) net_static_preset = (net_static_preset + 1) % 3;
-        else if (sub_sel == 3) net_apply_settings();
+        if (sub_sel == 0) { wifi_set_enabled(!wifi_enabled); }
+        else if (sub_sel == 1) { if (!wifi_enabled) wifi_set_enabled(1); wifi_scan(); }
+        else if (sub_sel == 2) { remote_ssh_toggle(); }
+        else if (sub_sel == 3) { remote_ftp_toggle(); }
+        else if (sub_sel == 4) { net_mode = !net_mode; }
+        else if (sub_sel == 5) { net_ip_ver = (net_ip_ver + 1) % 3; }
+        else if (sub_sel == 6) { net_apply_settings(); }
+        else if (sub_sel >= 7) {
+            int ai = sub_sel - 7;
+            if (ai >= 0 && ai < wifi_ap_cnt) {
+                if (wifi_aps[ai].saved >= 0) wifi_connect_saved(wifi_aps[ai].saved);
+                else if (wifi_aps[ai].sec == WSEC_OPEN) wifi_add_and_connect(wifi_aps[ai].ssid, WSEC_OPEN, "", 0);
+            }
+        }
+    } else if (cur_cat == 0 && cur_item == 9) {
+        /* Impostazioni Bluetooth — 100% nativo in XMB! */
+        if (sub_sel == 0) bt_power_set(!bt_enabled);
+        else if (sub_sel == 1) bt_toggle_vis();
+        else if (sub_sel == 2) { if (!bt_enabled) bt_power_set(1); bt_scan(); }
+        else if (sub_sel >= 3) {
+            int di = sub_sel - 3;
+            if (di >= 0 && di < bt_dev_cnt) bt_connect_dev(di);
+        }
+    } else if (cur_cat == 6 && cur_item > 0) {
+        xmb_confirm_phone_sub();
     } else if (cur_cat == 0 && cur_item == 11) {
         do_reboot();
+    } else if (cur_cat == 1 && file_count > 0 && sub_sel < file_count) {
+        /* Official PSP Photo Viewer (/bin/psp_media --photo <file>) with L1/R1 gallery */
+        pcm_close();
+        long pid = sc1(2, 0);
+        if (pid == 0) {
+            const char *argv[] = { "/bin/psp_media", "--photo", file_paths[sub_sel], (const char *)0 };
+            const char *envp[] = { (const char *)0 };
+            sc3(11, (long)argv[0], (long)argv, (long)envp);
+            sc1(248, 127);
+        }
+        if (pid > 0) {
+            int st = 0;
+            while (sc4(114, pid, (long)&st, 1, 0) != pid) { wdt_disarm_and_kick(); sleep_ms(30); }
+        }
+        init_gpio_baseline();
+    } else if (cur_cat == 2 && file_count > 0 && sub_sel < file_count) {
+        /* Official PSP Music Player (/bin/psp_media --music <file>) */
+        pcm_close();
+        long pid = sc1(2, 0);
+        if (pid == 0) {
+            const char *argv[] = { "/bin/psp_media", "--music", file_paths[sub_sel], (const char *)0 };
+            const char *envp[] = { (const char *)0 };
+            sc3(11, (long)argv[0], (long)argv, (long)envp);
+            sc1(248, 127);
+        }
+        if (pid > 0) {
+            int st = 0;
+            while (sc4(114, pid, (long)&st, 1, 0) != pid) { wdt_disarm_and_kick(); sleep_ms(30); }
+        }
+        init_gpio_baseline();
+    } else if (cur_cat == 3 && file_count > 0 && sub_sel < file_count) {
+        /* Official PSP Video Player (/bin/psp_media --video <file>) */
+        pcm_close();
+        long pid = sc1(2, 0);
+        if (pid == 0) {
+            const char *argv[] = { "/bin/psp_media", "--video", file_paths[sub_sel], (const char *)0 };
+            const char *envp[] = { (const char *)0 };
+            sc3(11, (long)argv[0], (long)argv, (long)envp);
+            sc1(248, 127);
+        }
+        if (pid > 0) {
+            int st = 0;
+            while (sc4(114, pid, (long)&st, 1, 0) != pid) { wdt_disarm_and_kick(); sleep_ms(30); }
+        }
+        init_gpio_baseline();
     } else if (cur_cat == 4 && file_count > 0 && sub_sel < file_count) {
         launch_game_file(file_paths[sub_sel]);
     }
@@ -1281,10 +1943,12 @@ static int submenu_max_items(void) {
     if (cur_cat == 0 && cur_item == 1) return NUM_THEMES;
     if (cur_cat == 0 && cur_item == 2) return 6;
     if (cur_cat == 0 && cur_item == 3) return 3;
-    if (cur_cat == 0 && cur_item == 4) return 4;
-    if (cur_cat == 0 && cur_item == 5) return 4;
+    if (cur_cat == 0 && cur_item == 4) return 5;
+    if (cur_cat == 0 && cur_item == 5) return 5;
     if (cur_cat == 0 && cur_item == 6) return 4;
-    if (cur_cat == 0 && cur_item == 8) return 4;
+    if (cur_cat == 0 && cur_item == 8) return 7 + (wifi_enabled ? wifi_ap_cnt : 0);
+    if (cur_cat == 0 && cur_item == 9) return 3 + (bt_enabled ? bt_dev_cnt : 0);
+    if (cur_cat == 6 && cur_item > 0) return xmb_max_phone_sub();
     if (cur_cat >= 1 && cur_cat <= 4) return file_count > 0 ? file_count : 1;
     return 1;
 }
@@ -1293,11 +1957,18 @@ static int submenu_max_items(void) {
 typedef struct {
     uint32_t magic;
     int32_t theme, wallpaper, orient, vol, bls, tones, vibr, airplane, profile, call_line, net_mode, net_ver, net_preset, battery_percent;
+    int32_t chg_pc_limit, chg_cur_code;   /* added 2026-12: charging settings */
+    int32_t portrait;                     /* added 2026-12: remember portrait vs XMB landscape */
+    int32_t ntp;                          /* added 2026-12: auto NTP time sync (default 1) */
+    int32_t key_unlock;                   /* added 2026-12: unlock lockscreen with buttons (default 1) */
+    int32_t cpu_xmb, cpu_game, gpu_clk, fps_mode; /* added 2026-12: CPU/GPU clock & FPS counter */
 } psp_cfg_t;
 
 static void cfg_save(void) {
     psp_cfg_t c = { 0x50535031u, cur_theme, p_wallpaper, orient_mode, audio_vol, hw_bls_level,
-                    opt_tones, opt_vibrate, opt_airplane, p_profile, p_call_line, net_mode, net_ip_ver, net_static_preset, p_bat_pct };
+                    opt_tones, opt_vibrate, opt_airplane, p_profile, p_call_line, net_mode, net_ip_ver, net_static_preset, p_bat_pct,
+                    chg_pc_limit, chg_cur_code, is_portrait, opt_ntp, opt_key_unlock,
+                    opt_cpu_xmb, opt_cpu_game, opt_gpu_clk, opt_fps_mode };
     const char *path = persist_mounted ? "/persist/pspphone.cfg" : "/mnt/internal/pspphone.cfg";
     int fd = (int)sc3(5, (long)path, 1 | 64 | 512, 0644);
     if (fd >= 0) { sc3(4, fd, (long)&c, sizeof(c)); sc1(6, fd); }
@@ -1310,8 +1981,27 @@ static void cfg_load(void) {
     if (fd < 0) return;
     long n = sc3(3, fd, (long)&c, sizeof(c));
     sc1(6, fd);
-    if ((n == (long)sizeof(c) || n == (long)(sizeof(c) - sizeof(c.battery_percent))) && c.magic == 0x50535031u) {
-        if (n == (long)sizeof(c)) p_bat_pct = !!c.battery_percent;
+    const long n_bat = (long)__builtin_offsetof(psp_cfg_t, chg_pc_limit);
+    const long n_chg = (long)__builtin_offsetof(psp_cfg_t, portrait);
+    const long n_por = (long)__builtin_offsetof(psp_cfg_t, ntp);
+    const long n_ntp = (long)__builtin_offsetof(psp_cfg_t, key_unlock);
+    const long n_key = (long)__builtin_offsetof(psp_cfg_t, cpu_xmb);
+    if (n >= (long)__builtin_offsetof(psp_cfg_t, battery_percent) && c.magic == 0x50535031u) {
+        if (n >= n_bat) p_bat_pct = !!c.battery_percent;
+        if (n >= n_chg) {
+            if (c.chg_pc_limit >= 0 && c.chg_pc_limit < 3) chg_pc_limit = c.chg_pc_limit;
+            if (c.chg_cur_code >= 0 && c.chg_cur_code < CHG_CUR_STEPS) chg_cur_code = c.chg_cur_code;
+            chg_reapply = 1;
+        }
+        if (n >= n_por) is_portrait = c.portrait ? 1 : 0;
+        if (n >= n_ntp) opt_ntp = c.ntp ? 1 : 0;
+        if (n >= n_key) opt_key_unlock = c.key_unlock ? 1 : 0;
+        if (n == (long)sizeof(c)) {
+            if (c.cpu_xmb >= 0 && c.cpu_xmb < CPU_CLK_STEPS) opt_cpu_xmb = c.cpu_xmb;
+            if (c.cpu_game >= 0 && c.cpu_game < CPU_CLK_STEPS) opt_cpu_game = c.cpu_game;
+            if (c.gpu_clk >= 0 && c.gpu_clk < GPU_CLK_STEPS) opt_gpu_clk = c.gpu_clk;
+            if (c.fps_mode >= 0 && c.fps_mode < 3) opt_fps_mode = c.fps_mode;
+        }
         if (c.theme >= 0 && c.theme < NUM_THEMES) cur_theme = c.theme;
         if (c.wallpaper >= 0 && c.wallpaper < 6) p_wallpaper = c.wallpaper;
         orient_mode = c.orient ? 1 : 0;
@@ -1339,6 +2029,165 @@ static unsigned now_ms(void) {
     return (unsigned)ts[0] * 1000u + ts[1] / 1000000;
 }
 
+/* FAN5405 in host mode: if nobody writes TMR_RST for 32 s the chip reloads its
+ * defaults (OREG 3.54 V, input limit 100 mA) and stops charging at ~3.55 V.
+ * Android's charging_hw_init() rewrites the full setup every battery cycle
+ * (~10 s). Values from the stock register dump taken while charging
+ * (drivers/live-root/dmesg.txt): 00=50 01=78 02=aa 04=8a 05=03 06=77.
+ * 0x06 (safety limits) must be the first write after a reset, and bit 7 of
+ * 0x04 is RESET, so it is written as 0x0a, like fan5405_config_interface(). */
+static unsigned fan5405_last_setup;
+/* Stock charging_hw_init(): GPIO19 (GPIO_SWCHARGER_EN_PIN = 19|0x80000000,
+ * mode 0, output 0) enables the FAN5405; the custom firmware never drove it.
+ * GPIO block 0x10005000: mode 0x630 bits 14:12, DIR set 0x014, DOUT clr 0x418. */
+static void fan5405_enable_pin(void) {
+    if (!gpio_base) return;
+    volatile uint32_t *g = (volatile uint32_t *)gpio_base;
+    g[0x630 / 4] = g[0x630 / 4] & ~(7u << 12);
+    g[0x418 / 4] = 1u << 3;   /* DOUT = 0 */
+    g[0x014 / 4] = 1u << 3;   /* DIR = out */
+}
+
+/* A PC that enumerated the gadget limits us to USB 500 mA, as stock
+ * (USB_CHARGER_CURRENT 500 mA: CON1 0x78, CON4 code 0). Anything else is a
+ * wall charger: stock AC profile, input limit off (CON1 bits 7:6 = 11) and
+ * AC_CHARGER_CURRENT 650 mA (CON4 0x1A). */
+static int usb_host_configured(void) {
+    char udc[64], path[112], state[16];
+    find_first_udc(udc, sizeof(udc));
+    if (!udc[0]) return 0;
+    str_cat_path(path, sizeof(path), "/sys/class/udc", udc);
+    int e = 0; while (path[e]) e++;
+    const char suffix[] = "/state";
+    for (unsigned i = 0; i < sizeof(suffix) && e + i < sizeof(path); i++) path[e + i] = suffix[i];
+    int fd = (int)sc3(5, (long)path, 0, 0);
+    if (fd < 0) return 0;
+    long n = sc3(3, fd, (long)state, sizeof(state) - 1);
+    sc1(6, fd);
+    return n > 0 && state[0] == 'c';
+}
+
+static void fan5405_keep_charging(unsigned now);
+
+/* 78P01 equivalent of SKGleba's PSP2-batteryFixer:
+ * 1) Hard-resets FAN5405 charger IC (CON4 bit 7 RESET) + disables charging
+ *    via GPIO19 & CON1 CE#=1 to clear any stuck charger/fault state.
+ * 2) Waits 600 ms with zero charge current so VBAT relaxes to true OCV.
+ * 3) Takes an 8-sample MT6322 AUXADC VBAT average and snaps the battery gauge.
+ * 4) Re-enables GPIO19 and cleanly re-initializes FAN5405 (CON6 safety first). */
+static void battery_fixer_run(void) {
+    /* Show full-screen progress banner so the user sees every hardware step */
+    fill_rect(frame_buf, 0, 0, PW, PH, 10, 18, 32, 255);
+    draw_text(frame_buf, 50, 260, "BATTERY FIXER (78P01)", 4, 110, 225, 255, 255);
+    draw_text(frame_buf, 50, 340, "1. RESET HARDWARE CHIP FAN5405...", 2, 220, 235, 255, 255);
+    blit_fb(g_fbfd, g_fb);
+
+    /* 1. Pause charging via GPIO19 (HIGH = disable) + FAN5405 hard reset */
+    if (gpio_base) {
+        volatile uint32_t *g = (volatile uint32_t *)gpio_base;
+        g[0x630 / 4] = g[0x630 / 4] & ~(7u << 12);
+        g[0x414 / 4] = 1u << 3;   /* DOUT = 1 (disable charger) */
+        g[0x014 / 4] = 1u << 3;   /* DIR = out */
+    }
+    int rst_ok = 0;
+    if (i2c1_mmio) {
+        const uint8_t rst[2]  = { 0x04, 0x8A }; /* CON4 bit 7 = RESET */
+        const uint8_t ce_hi[2]= { 0x01, 0x3C }; /* CE# = 1 (charge disabled) */
+        if (mtk_i2c_pio_write(i2c1_mmio, 0x6A, rst, 2) >= 0) rst_ok = 1;
+        sleep_ms(80);
+        mtk_i2c_pio_write(i2c1_mmio, 0x6A, ce_hi, 2);
+    }
+
+    draw_text(frame_buf, 50, 385, rst_ok ? "   FAN5405 RESET OK (REG 0X04=8A)" : "   FAN5405 I2C NON RAGGIUNTO",
+              2, rst_ok ? 100 : 255, rst_ok ? 240 : 120, rst_ok ? 140 : 100, 255);
+    draw_text(frame_buf, 50, 440, "2. MISURA TENSIONE OCV A VUOTO...", 2, 220, 235, 255, 255);
+    blit_fb(g_fbfd, g_fb);
+
+    /* 2. Let cell surface voltage relax with zero charging current */
+    sleep_ms(800);
+
+    /* 3. Sample true OCV (8x MT6322 AUXADC VBAT average + small screen load comp) */
+    int sum = 0, n = 0;
+    for (int i = 0; i < 8; i++) {
+        int v = hw_read_battery_adc(7, 0x0714, 7200);
+        if (v >= 2800 && v <= 4600) { sum += v; n++; }
+        sleep_ms(15);
+    }
+    int ocv = n ? (sum / n) + 60 : -1;
+    if (ocv > 0) {
+        battery_sample_mv = sum / n;
+        filtered_mv = ocv;
+        hw_bat_pct = battery_estimate(ocv);
+    }
+
+    /* 4. Re-enable charger pin and cleanly re-init FAN5405 */
+    fan5405_enable_pin();
+    chg_reapply = 1;
+    fan5405_last_setup = 0;
+    fan5405_keep_charging(now_ms());
+    fan5405_poll_charger();
+    charge_measure();
+
+    char *o = bat_fixer_msg, *e = bat_fixer_msg + sizeof(bat_fixer_msg) - 1;
+    if (ocv > 0) {
+        o = chg_put(o, e, "OCV ");
+        o = chg_put_volt(o, e, ocv);
+        o = chg_put(o, e, "  (");
+        o = chg_put_int(o, e, hw_bat_pct);
+        o = chg_put(o, e, "%)");
+    } else {
+        o = chg_put(o, e, "RESET FAN5405 OK");
+    }
+    *o = 0;
+
+    draw_text(frame_buf, 50, 485, bat_fixer_msg, 3, 100, 240, 150, 255);
+    draw_text(frame_buf, 50, 560, "3. RIAVVIO PULITO IN 2 SECONDI...", 2, 255, 220, 110, 255);
+    blit_fb(g_fbfd, g_fb);
+    sleep_ms(2000);
+
+    /* 5. Clean sync + reboot (just like PSP2-batteryFixer on PS Vita) */
+    sc1(36, 0); /* sync() */
+    sc4(88, 0xfee1dead, 672274793, 0x01234567 /* LINUX_REBOOT_CMD_RESTART */, 0);
+}
+
+static void fan5405_keep_charging(unsigned now) {
+    if (!i2c1_mmio) return;
+    static unsigned last_measure;
+    if (!last_measure || now - last_measure >= 3000) { last_measure = now ? now : 1; charge_measure(); }
+    int pc = usb_host_configured();
+    if (pc != chg_last_pc) chg_reapply = 1;      /* plugged into PC <-> wall charger */
+    if (!chg_reapply && fan5405_last_setup && now - fan5405_last_setup < 10000) return;
+    chg_reapply = 0;
+    chg_last_pc = pc;
+    fan5405_last_setup = now ? now : 1;
+    fan5405_enable_pin();
+    int temperature = chg_meas_temp;
+    /* Input limit: from a PC as chosen in IMPOSTAZIONI > BATTERIA > RICARICA
+     * (default 800 mA; the FAN5405 lowers the current by itself if the port
+     * voltage sags, VSP = CON5). Wall charger: no input limit. */
+    uint8_t con1 = 0x38;                         /* VLOWV 3.7 V, TE=1 */
+    int lim = pc ? chg_pc_limit_ma[chg_pc_limit % 3] : 0;
+    con1 |= lim == 500 ? 0x40 : (lim == 800 ? 0x80 : 0xC0);
+    if (temperature != 255 && (temperature < 0 || temperature > 45)) con1 |= 0x04;   /* CE=1: stop */
+    int code = chg_cur_code;
+    if (code < 0 || code >= CHG_CUR_STEPS) code = 0;
+    chg_hot_limited = temperature != 255 && temperature > 40 && code > 0;
+    if (chg_hot_limited) code = 0;               /* warm battery: back to 550 mA */
+    const uint8_t setup[6][2] = {
+        { 0x06, 0x77 },              /* ISAFE 1250 mA, VSAFE 4.34 V (stock binary) */
+        { 0x00, 0xC0 },              /* TMR_RST + EN_STAT */
+        { 0x01, con1 },
+        { 0x02, 0xAA },              /* OREG 4.34 V */
+        { 0x05, 0x03 },
+        { 0x04, (uint8_t)(0x0A | (code << 4)) },  /* IOCHARGE, ITERM code 2, RESET clear */
+    };
+    fan5405_setup_result = 0;
+    for (int i = 0; i < 6; i++) {
+        int r = mtk_i2c_pio_write(i2c1_mmio, 0x6A, setup[i], 2);
+        if (r < 0) fan5405_setup_result = r;
+    }
+}
+
 static int power_pressed(void) {
     static int released;
     uint16_t value;
@@ -1354,7 +2203,12 @@ static void set_display(enum display_mode mode, unsigned now) {
     display_mode = mode;
     last_activity = now;
     if (mode == DISPLAY_ACTIVE) hw_set_backlight_level(hw_bls_level);
-    else if (bls_mmio) bls_mmio[0xa0 / 4] = mode == DISPLAY_OFF ? 0 : 100;
+    else hw_set_backlight_duty(mode == DISPLAY_OFF ? 0 : 100);
+}
+
+static void restore_display_after_game(void) {
+    fb_take_display(g_fbfd);
+    set_display(DISPLAY_ACTIVE, now_ms());
 }
 
 static void draw_locked(int fd, uint16_t *fb, unsigned now) {
@@ -1363,12 +2217,64 @@ static void draw_locked(int fd, uint16_t *fb, unsigned now) {
         int w = is_portrait ? PW : LW, h = is_portrait ? PH : LH;
         int y = h / 3 + (int)((now / 4000) % 4) * 18;
         draw_clock(frame_buf, w / 2 - 140, y, 4);
-        draw_text(frame_buf, w / 2 - 138, y + 72, "TOCCA PER SBLOCCARE", 2, 200, 220, 240, 240);
+        /* Battery & charging status line */
+        char bstr[40];
+        char *o = bstr, *e = bstr + sizeof(bstr) - 1;
+        uint8_t cr = 175, cg = 195, cb = 215;
+        if (chg_state == 1) {
+            o = chg_put(o, e, "IN CARICA");
+            cr = 90; cg = 235; cb = 130;
+        } else if (chg_state == 2) {
+            o = chg_put(o, e, "BATTERIA CARICA");
+            cr = 100; cg = 225; cb = 240;
+        } else if (hw_bat_pct >= 0 && hw_bat_pct <= 15) {
+            o = chg_put(o, e, "BATTERIA SCARICA");
+            cr = 255; cg = 100; cb = 85;
+        } else {
+            o = chg_put(o, e, "BATTERIA");
+        }
+        if (hw_bat_pct >= 0) {
+            o = chg_put(o, e, " ");
+            o = chg_put_int(o, e, hw_bat_pct);
+            o = chg_put(o, e, "%");
+        }
+        *o = 0;
+        int blen = (int)(o - bstr);
+        draw_text(frame_buf, w / 2 - blen * 6, y + 66, bstr, 2, cr, cg, cb, 240);
+        draw_text(frame_buf, w / 2 - (opt_key_unlock ? 198 : 114), y + 102,
+                  opt_key_unlock ? "TOCCA O PREMI TASTO PER SBLOCCARE" : "TOCCA PER SBLOCCARE",
+                  2, 180, 200, 225, 220);
     }
     blit_fb(fd, fb);
 }
 
 #include "kpoc.h"
+
+static void play_psp_coldboot_splash(int fd, uint16_t *fb, int boot_portrait) {
+    if (!fb) return;
+    int saved = is_portrait;
+    is_portrait = boot_portrait ? 1 : 0;
+    int w = is_portrait ? PW : LW;
+    int h = is_portrait ? PH : LH;
+    audio_play_boot_chime();
+    for (int f = 0; f < 42; f++) {
+        int lum = f < 10 ? (150 + (f * 105) / 10) : (f > 32 ? (255 - ((f - 32) * 255) / 10) : 255);
+        if (lum < 0) lum = 0;
+        if (lum > 255) lum = 255;
+        uint16_t bg_c = rgb565(lum, lum, lum);
+        uint32_t bg32 = ((uint32_t)bg_c << 16) | bg_c;
+        uint32_t *d32 = (uint32_t *)frame_buf;
+        for (int i = 0; i < (PW * PH) / 2; i++) d32[i] = bg32;
+        int txt_a = f < 8 ? (f * 255) / 8 : (f > 32 ? ((42 - f) * 255) / 10 : 255);
+        if (txt_a > 0) {
+            draw_text(frame_buf, w / 2 - 150, h / 2 - 44, "PSP PHONE", 5, 24, 32, 48, txt_a);
+            draw_text(frame_buf, w / 2 - 120, h / 2 + 24, "PLAYSTATION OS", 2, 70, 95, 130, txt_a);
+        }
+        blit_fb(fd, fb);
+        for (int s = 0; s < 3; s++) { mt6592_audio_pump(); sleep_ms(10); }
+    }
+    is_portrait = saved;
+}
 
 void _start(void) {
     sc5(21, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs", 0, 0);
@@ -1415,6 +2321,7 @@ void _start(void) {
         mpu6050_init_i2c();
     }
 
+    init_select_gpio();
     init_gpio_baseline();
 
     int fd = (int)sc3(5, (long)"/dev/fb0", 2, 0);
@@ -1431,26 +2338,92 @@ void _start(void) {
     build_port_bg();
     /* LK booted us for power-off charging: no system, only the charging screen. */
     int kpoc = kpoc_is_charging_boot();
-    /* Boot directly into PSP Phone mode by default! */
-    if (!kpoc) render_psp_phone_portrait(fd, fb, 0);
     mt6592_audio_init(mfd);
     mt6592_hw_init(mfd);
+    mt6592_clk_init(mfd);
     hw_poll_battery();
-    if (kpoc) kpoc_run(fd, fb); /* never returns: reboot or power off */
+    if (kpoc) {
+        usb_gadget_start(); /* serial debug shell also while charging with the phone off */
+        kpoc_run(fd, fb);   /* never returns: reboot or power off */
+    }
     mount_storage();
     cfg_load();
+    mt6592_set_cpu_clk(opt_cpu_xmb);
+    mt6592_set_gpu_clk(opt_gpu_clk);
+    int boot_portrait = is_portrait;
+    {
+        int ax = 0, ay = 0;
+        if (mpu6050_read_accel(&ax, &ay) == 0) {
+            int aax = ax < 0 ? -ax : ax, aay = ay < 0 ? -ay : ay;
+            if (aay > aax + 2000) boot_portrait = 1;
+            else if (aax > aay + 2000) boot_portrait = 0;
+            if (orient_mode == 1) is_portrait = boot_portrait;
+        }
+    }
     set_display(DISPLAY_ACTIVE, now_ms());
+    play_psp_coldboot_splash(fd, fb, boot_portrait);
+    /* First frame immediately in the saved/sensed orientation (no portrait flash in XMB!). */
+    if (is_portrait) render_psp_phone_portrait(fd, fb, 0);
+    else render_xmb_landscape(fd, fb, 0);
+    usb_gadget_start(); /* serial debug shell from boot; disks only in USB mode */
+    wifi_autoload(now_ms());
+    wifi_init();
+    remote_init();
+    bt_init();
     p_load_calls_and_sms();
-    audio_play_boot_chime();
 
-    int tick = 0, sec_div = 0, prev_touch = 0, prev_chg_plug = 0;
+    int tick = 0, sec_div = 0, prev_touch = 0, prev_chg_plug = 0, prev_portrait = is_portrait;
     for (;;) {
+        if (is_portrait != prev_portrait) { prev_portrait = is_portrait; cfg_save(); }
         mt6592_audio_pump();
         hw_vibrate_tick();
+        if ((tick & 3) == 0) {
+            wifi_poll(now_ms());
+            if (md_ringing || md_in_call) md_poll(now_ms());
+        }
         if ((tick & 31) == 0) {
             wdt_disarm_and_kick();
+            fan5405_keep_charging(now_ms());
+            sd_hotplug_poll();
+            wifi_autoload_poll(now_ms());
+            ntp_poll(now_ms());
+            remote_poll();
+            md_poll(now_ms());
+            bt_poll();
+            br_poll(now_ms());
+            if (md_missed_event) {
+                md_missed_event = 0;
+                p_log_call_missed(md_last_missed_num);
+            }
+            if (md_ringing && p_screen != PS_INCOMING) {
+                set_display(DISPLAY_ACTIVE, now_ms());
+                p_open_incoming_call();
+            } else if (p_screen == PS_INCOMING && !md_ringing && !md_in_call) {
+                is_portrait = p_inc_prev_portrait;
+                p_screen = p_inc_prev_scr;
+            }
+            if (md_pin_pending_sim >= 0) {
+                int s = md_pin_pending_sim;
+                md_pin_pending_sim = -1;
+                is_portrait = 1;
+                p_open_sim_pin(s);
+            }
             fan5405_poll_charger();
             hw_poll_battery();
+            battery_cycle_poll();
+            /* Stock shuts down at 0 % (SYSTEM_OFF_VOLTAGE 3400 mV) instead of
+             * letting the PMIC cut power: about 10 s below 3.4 V while not
+             * charging -> sync and power off cleanly. */
+            static int low_bat_polls;
+            if (chg_state != 1 && battery_sample_mv > 2800 && battery_sample_mv < 3400) low_bat_polls++;
+            else low_bat_polls = 0;
+            if (low_bat_polls >= 20) {
+                set_display(DISPLAY_ACTIVE, now_ms());
+                kpoc_draw(fd, fb, now_ms(), "BATTERIA SCARICA");
+                sc1(36, 0); /* sync */
+                sleep_ms(3000);
+                kpoc_power_off();
+            }
             /* Auto-mount USB Mass Storage when plugged into PC (PSP style!) */
             int plugged = (chg_state > 0);
             if (opt_usb_auto && plugged != prev_chg_plug) {
@@ -1484,17 +2457,35 @@ void _start(void) {
         if (!consume_input && touching && !prev_touch) {
             if (is_portrait) {
                 p_handle_touch(tx, ty);
+            } else if (p_screen == PS_BROWSER) {
+                int lx = ty, ly = (PW - 1) - tx;
+                p_browser_touch(lx, ly);
             } else if (sub_open) {
                 sub_open = 0;
             } else {
                 int lx = ty, ly = (PW - 1) - tx;
-                if (ly < 270) {
+                if (md_in_call && ly < 76 && lx >= 420 && lx <= 780) {
+                    is_portrait = 1; p_screen = PS_CALLING; sub_open = 0; audio_play_xmb_confirm();
+                } else if (ly < 270) {
                     if (lx < 390) { cur_cat = (cur_cat + NUM_CATS - 1) % NUM_CATS; cur_item = 0; anim_item_y = 0; audio_play_xmb_click(); }
                     else if (lx > 520) { cur_cat = (cur_cat + 1) % NUM_CATS; cur_item = 0; anim_item_y = 0; audio_play_xmb_click(); }
-                    else if (cur_cat == 6) { is_portrait = 1; p_screen = PS_HOME; sub_open = 0; audio_play_xmb_confirm(); }
+                    else if (cur_cat == 6 && cur_item == 0) {
+                        is_portrait = 1; p_screen = PS_HOME; sub_open = 0;
+                        audio_play_xmb_confirm();
+                    } else if (cur_cat == 6) {
+                        sub_open = 1; sub_sel = 0;
+                        audio_play_xmb_confirm();
+                    }
                 } else {
-                    if (cur_cat == 6) { is_portrait = 1; p_screen = PS_HOME; sub_open = 0; audio_play_xmb_confirm(); }
-                    else { sub_open = 1; sub_sel = 0; audio_play_xmb_confirm(); }
+                    if (cur_cat == 6 && cur_item == 0) {
+                        is_portrait = 1; p_screen = PS_HOME; sub_open = 0;
+                        audio_play_xmb_confirm();
+                    }
+                    else if (cur_cat == 5 && cur_item == 0) { sub_open = 0; p_open_browser(); audio_play_xmb_confirm(); }
+                    else {
+                        if (cur_cat >= 1 && cur_cat <= 4) load_psp_files_for_selection(cur_cat, cur_item);
+                        sub_open = 1; sub_sel = 0; audio_play_xmb_confirm();
+                    }
                 }
             }
         }
@@ -1525,6 +2516,10 @@ void _start(void) {
             }
         }
         if (hit_pin < 0) hit_pin = hw_poll_joystick_dir();
+        if (hit_pin >= 0 && consume_input && !power && opt_key_unlock) {
+            if (display_mode == DISPLAY_LOCK) { set_display(DISPLAY_ACTIVE, now); audio_play_xmb_confirm(); }
+            else if (display_mode == DISPLAY_OFF) { set_display(DISPLAY_LOCK, now); }
+        }
         if (hit_pin >= 0 && !consume_input) {
             last_activity = now;
             if (hit_pin == 5) { /* TRIANGLE -> manual switch shortcut */
@@ -1532,25 +2527,42 @@ void _start(void) {
                 sub_open = 0;
             } else if (is_portrait) {
                 p_handle_key(hit_pin);
+            } else if (p_screen == PS_BROWSER) {
+                p_browser_key_input(hit_pin);
             } else if (sub_open) {
                 int n = submenu_max_items();
                 if (hit_pin == 92 || hit_pin == 6) { sub_open = 0; audio_play_xmb_back(); } /* CIRCLE / BACK */
                 else if (hit_pin == 82 && n > 1) { sub_sel = (sub_sel + 1) % n; audio_play_xmb_click(); }
                 else if ((hit_pin == 114 || hit_pin == 168) && n > 1) { sub_sel = (sub_sel + n - 1) % n; audio_play_xmb_click(); }
+                else if (hit_pin == PSP_PIN_SELECT && cur_cat >= 1 && cur_cat <= 4 && file_count > 0 && sub_sel < file_count) {
+                    if (gs_dialog(fd, fb, (const uint16_t *)0, "ELIMINARE QUESTO FILE?",
+                                  file_list[sub_sel], "SI, ELIMINA", "ANNULLA", 1) == 0) {
+                        sc1(10, (long)file_paths[sub_sel]); /* unlink */
+                        sc1(36, 0); /* sync */
+                        load_psp_files_for_selection(cur_cat, cur_item);
+                        if (sub_sel >= file_count) sub_sel = file_count > 0 ? file_count - 1 : 0;
+                        audio_play_xmb_confirm();
+                    }
+                }
                 else if (hit_pin == 167) { audio_play_xmb_confirm(); handle_submenu_confirm(); }
             } else {
                 if (hit_pin == 83 || hit_pin == 117) { cur_cat = (cur_cat + NUM_CATS - 1) % NUM_CATS; cur_item = 0; anim_item_y = 0; audio_play_xmb_click(); } /* LEFT / L1 */
                 else if (hit_pin == 81 || hit_pin == 118) { cur_cat = (cur_cat + 1) % NUM_CATS; cur_item = 0; anim_item_y = 0; audio_play_xmb_click(); } /* RIGHT / R1 */
                 else if (hit_pin == 82) { cur_item = (cur_item + 1) % cats[cur_cat].count; audio_play_xmb_click(); } /* DOWN */
                 else if (hit_pin == 114 || hit_pin == 168) { cur_item = (cur_item + cats[cur_cat].count - 1) % cats[cur_cat].count; audio_play_xmb_click(); } /* UP */
+                else if (hit_pin == PSP_PIN_SELECT) { vsh_menu_run(fd, fb, (const uint16_t *)0, 0); }
                 else if (hit_pin == 3) { is_portrait = 1; p_screen = PS_HOME; sub_open = 0; audio_play_xmb_confirm(); } /* HOME -> Phone */
                 else if (hit_pin == 167) {
                     audio_play_xmb_confirm();
-                    if (cur_cat == 6) {
-                        /* SWITCH PHONE -> return to PSP Phone! */
+                    if (cur_cat == 6 && cur_item == 0) {
+                        /* SWITCH PHONE -> Torna a PSP Phone (verticale) */
                         is_portrait = 1;
                         p_screen = PS_HOME;
                         sub_open = 0;
+                    } else if (cur_cat == 5 && cur_item == 0) {
+                        /* RETE -> BROWSER PER INTERNET (keeps landscape orientation!) */
+                        sub_open = 0;
+                        p_open_browser();
                     } else {
                         if (cur_cat >= 1 && cur_cat <= 4) load_psp_files_for_selection(cur_cat, cur_item);
                         else if (cur_cat == 0 && cur_item == 9) mount_storage();
@@ -1561,16 +2573,19 @@ void _start(void) {
             }
         }
 
+        /* A synchronous game session can refresh activity past this loop's sample. */
+        if ((int)(now - last_activity) < 0) now = last_activity;
         if (display_mode == DISPLAY_ACTIVE && now-last_activity >= 60000)
             set_display(DISPLAY_OFF, now);
         if (display_mode == DISPLAY_LOCK && now-last_activity >= 15000)
             set_display(DISPLAY_OFF, now);
-        if (display_mode == DISPLAY_ACTIVE && now-last_activity >= 50000 && bls_mmio)
-            bls_mmio[0xa0/4] = 100;
+        if (display_mode == DISPLAY_ACTIVE && now-last_activity >= 50000)
+            hw_set_backlight_duty(100);
         else if (display_mode == DISPLAY_ACTIVE && last_activity == now)
             hw_set_backlight_level(hw_bls_level);
         if (display_mode != DISPLAY_ACTIVE) draw_locked(fd, fb, now);
         else if (is_portrait) render_psp_phone_portrait(fd, fb, tick);
+        else if (p_screen == PS_BROWSER) { p_render_browser(tick); blit_fb(fd, fb); }
         else render_xmb_landscape(fd, fb, tick);
 
         tick = (tick + 2) & 255;

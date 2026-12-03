@@ -1,0 +1,215 @@
+/*
+ * remote_srv.h - Optional SSH (Dropbear + SCP, port 22) and FTP (BusyBox ftpd,
+ * port 21) servers with customizable username/password stored in /persist/remote_srv.cfg.
+ * Both servers are OFF by default and only run when enabled in Settings.
+ */
+#ifndef REMOTE_SRV_H
+#define REMOTE_SRV_H
+
+static int  remote_ssh_en = 0;          /* 0=OFF (default), 1=ON */
+static int  remote_ftp_en = 0;          /* 0=OFF (default), 1=ON */
+static long remote_ssh_pid = -1;
+static long remote_ftp_pid = -1;
+static char remote_user[25] = "psp";
+static char remote_pass[33] = "psp78p01";
+
+static void remote_strcpy(char *d, const char *s, int cap) {
+    int i = 0;
+    while (s && s[i] && i < cap - 1) { d[i] = s[i]; i++; }
+    d[i] = 0;
+}
+
+static int remote_streq(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return *a == 0 && *b == 0;
+}
+
+static void remote_save_cfg(void) {
+    char buf[160];
+    char *o = buf, *e = buf + sizeof(buf) - 1;
+    const char *p;
+    p = remote_ssh_en ? "ssh=1\n" : "ssh=0\n"; while (*p && o < e) *o++ = *p++;
+    p = remote_ftp_en ? "ftp=1\n" : "ftp=0\n"; while (*p && o < e) *o++ = *p++;
+    p = "user="; while (*p && o < e) *o++ = *p++;
+    p = remote_user; while (*p && o < e) *o++ = *p++;
+    if (o < e) *o++ = '\n';
+    p = "pass="; while (*p && o < e) *o++ = *p++;
+    p = remote_pass; while (*p && o < e) *o++ = *p++;
+    if (o < e) *o++ = '\n';
+    *o = 0;
+    write_file_str(persist_mounted ? "/persist/remote_srv.cfg" : "/mnt/internal/remote_srv.cfg", buf);
+}
+
+static void remote_load_cfg(void) {
+    int fd = (int)sc3(5, (long)"/persist/remote_srv.cfg", 0, 0);
+    if (fd < 0) fd = (int)sc3(5, (long)"/mnt/internal/remote_srv.cfg", 0, 0);
+    if (fd < 0) return;
+    char buf[160];
+    long n = sc3(3, fd, (long)buf, sizeof(buf) - 1);
+    sc1(6, fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    char *p = buf;
+    while (*p) {
+        char *line = p;
+        while (*p && *p != '\n' && *p != '\r') p++;
+        while (*p == '\n' || *p == '\r') *p++ = 0;
+        if (line[0]=='s'&&line[1]=='s'&&line[2]=='h'&&line[3]=='=') remote_ssh_en = (line[4] == '1');
+        else if (line[0]=='f'&&line[1]=='t'&&line[2]=='p'&&line[3]=='=') remote_ftp_en = (line[4] == '1');
+        else if (line[0]=='u'&&line[1]=='s'&&line[2]=='e'&&line[3]=='r'&&line[4]=='=' && line[5])
+            remote_strcpy(remote_user, line + 5, sizeof(remote_user));
+        else if (line[0]=='p'&&line[1]=='a'&&line[2]=='s'&&line[3]=='s'&&line[4]=='=' && line[5])
+            remote_strcpy(remote_pass, line + 5, sizeof(remote_pass));
+    }
+}
+
+static void remote_run_sh(const char *cmd) {
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        const char *argv[] = { "/bin/busybox", "sh", "-c", cmd, (const char *)0 };
+        const char *envp[] = { "PATH=/system/bin:/bin:/sbin:/usr/bin", "LD_LIBRARY_PATH=/system/lib", (const char *)0 };
+        sc3(11, (long)argv[0], (long)argv, (long)envp);
+        sc1(248, 127);
+    }
+    if (pid > 0) {
+        int st = 0;
+        for (int i = 0; i < 60; i++) {
+            if (sc4(114, pid, (long)&st, 1 /* WNOHANG */, 0) == pid) break;
+            sleep_ms(20);
+        }
+    }
+}
+
+/* Populate /etc/passwd, /etc/shadow, /etc/group, /etc/shells and hash password via busybox chpasswd. */
+static void remote_sync_user(void) {
+    char pw[256], sh[192], chp[96];
+    char *o, *e;
+    const char *p;
+
+    write_file_str("/etc/group", "root:x:0:\n");
+    write_file_str("/etc/shells", "/bin/sh\n/bin/ash\n");
+
+    o = pw; e = pw + sizeof(pw) - 1;
+    p = "root:x:0:0:root:/root:/bin/sh\n"; while (*p && o < e) *o++ = *p++;
+    if (!remote_streq(remote_user, "root")) {
+        p = remote_user; while (*p && o < e) *o++ = *p++;
+        p = ":x:0:0:PSP User:/mnt/internal:/bin/sh\n"; while (*p && o < e) *o++ = *p++;
+    }
+    *o = 0;
+    write_file_str("/etc/passwd", pw);
+
+    o = sh; e = sh + sizeof(sh) - 1;
+    p = "root:*:19000:0:99999:7:::\n"; while (*p && o < e) *o++ = *p++;
+    if (!remote_streq(remote_user, "root")) {
+        p = remote_user; while (*p && o < e) *o++ = *p++;
+        p = ":*:19000:0:99999:7:::\n"; while (*p && o < e) *o++ = *p++;
+    }
+    *o = 0;
+    write_file_str("/etc/shadow", sh);
+
+    o = chp; e = chp + sizeof(chp) - 1;
+    p = remote_user; while (*p && o < e) *o++ = *p++;
+    if (o < e) *o++ = ':';
+    p = remote_pass; while (*p && o < e) *o++ = *p++;
+    if (o < e) *o++ = '\n';
+    *o = 0;
+    write_file_str("/tmp/.chp", chp);
+    remote_run_sh("mkdir -p /root /persist/ssh /etc && ln -sfn /persist/ssh /etc/dropbear && /bin/busybox chpasswd < /tmp/.chp; rm -f /tmp/.chp");
+}
+
+static void remote_stop_pid(long *pid) {
+    if (*pid > 0) {
+        sc3(37, *pid, 15 /* SIGTERM */, 0);
+        int st = 0;
+        for (int i = 0; i < 10; i++) {
+            if (sc4(114, *pid, (long)&st, 1, 0) == *pid) { *pid = -1; return; }
+            sleep_ms(15);
+        }
+        sc3(37, *pid, 9 /* SIGKILL */, 0);
+        sc4(114, *pid, (long)&st, 0, 0);
+        *pid = -1;
+    }
+}
+
+static void remote_ssh_start(void) {
+    if (remote_ssh_pid > 0) return;
+    remote_sync_user();
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        const char *argv[] = { "/system/bin/dropbear", "-R", "-F", "-E", "-p", "22", (const char *)0 };
+        const char *envp[] = {
+            "PATH=/system/bin:/bin:/sbin:/usr/bin",
+            "LD_LIBRARY_PATH=/system/lib",
+            "HOME=/mnt/internal",
+            (const char *)0
+        };
+        sc3(11, (long)argv[0], (long)argv, (long)envp);
+        sc1(248, 127);
+    }
+    if (pid > 0) remote_ssh_pid = pid;
+}
+
+static void remote_ftp_start(void) {
+    if (remote_ftp_pid > 0) return;
+    remote_sync_user();
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        const char *argv[] = {
+            "/system/bin/busybox-extras", "tcpsvd", "-E", "0.0.0.0", "21",
+            "/system/bin/busybox-extras", "ftpd", "-w", "/mnt/internal",
+            (const char *)0
+        };
+        const char *envp[] = {
+            "PATH=/system/bin:/bin:/sbin:/usr/bin",
+            "LD_LIBRARY_PATH=/system/lib",
+            (const char *)0
+        };
+        sc3(11, (long)argv[0], (long)argv, (long)envp);
+        sc1(248, 127);
+    }
+    if (pid > 0) remote_ftp_pid = pid;
+}
+
+static void remote_ssh_toggle(void) {
+    remote_ssh_en = !remote_ssh_en;
+    if (remote_ssh_en) remote_ssh_start();
+    else remote_stop_pid(&remote_ssh_pid);
+    remote_save_cfg();
+}
+
+static void remote_ftp_toggle(void) {
+    remote_ftp_en = !remote_ftp_en;
+    if (remote_ftp_en) remote_ftp_start();
+    else remote_stop_pid(&remote_ftp_pid);
+    remote_save_cfg();
+}
+
+static void remote_apply_creds(const char *user, const char *pass) {
+    if (user && user[0]) remote_strcpy(remote_user, user, sizeof(remote_user));
+    if (pass && pass[0]) remote_strcpy(remote_pass, pass, sizeof(remote_pass));
+    remote_save_cfg();
+    remote_sync_user();
+}
+
+static void remote_init(void) {
+    remote_load_cfg();
+    if (remote_ssh_en) remote_ssh_start();
+    if (remote_ftp_en) remote_ftp_start();
+}
+
+static void remote_poll(void) {
+    int st = 0;
+    if (remote_ssh_pid > 0 && sc4(114, remote_ssh_pid, (long)&st, 1, 0) == remote_ssh_pid)
+        remote_ssh_pid = -1;
+    if (remote_ftp_pid > 0 && sc4(114, remote_ftp_pid, (long)&st, 1, 0) == remote_ftp_pid)
+        remote_ftp_pid = -1;
+}
+
+static const char *remote_summary(void) {
+    if (remote_ssh_pid > 0 && remote_ftp_pid > 0) return "SSH + FTP ATTIVI";
+    if (remote_ssh_pid > 0) return "SSH ATTIVO (:22)";
+    if (remote_ftp_pid > 0) return "FTP ATTIVO (:21)";
+    return "OFF";
+}
+
+#endif

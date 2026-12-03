@@ -783,10 +783,11 @@ kalFirmwareOpen (
     )
 {
     static const char * const fw_paths[] = {
-        "/system/lib/firmware/WIFI_RAM_CODE",
-        "/lib/firmware/WIFI_RAM_CODE",
-        "/etc/firmware/WIFI_RAM_CODE_6592",
-        "/etc/firmware/WIFI_RAM_CODE",
+        /* stock wlan_mt.ko (3.4.39) uses /etc/firmware/WIFI_RAM_CODE_MT6582:
+         * the "MTKW" scatter image. Plain WIFI_RAM_CODE is another chip's. */
+        "/lib/firmware/WIFI_RAM_CODE_MT6582",
+        "/system/lib/firmware/WIFI_RAM_CODE_MT6582",
+        "/etc/firmware/WIFI_RAM_CODE_MT6582",
         NULL
     };
     int i;

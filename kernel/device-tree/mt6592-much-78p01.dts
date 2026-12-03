@@ -8,11 +8,21 @@
 	model = "MUCH Snail 78P01";
 	compatible = "much,78p01", "mediatek,mt6592";
 
+	cpus {
+		enable-method = "mediatek,mt6589-smp";
+		/delete-node/ cpu@100;
+		/delete-node/ cpu@101;
+		/delete-node/ cpu@102;
+		/delete-node/ cpu@103;
+	};
+
 	aliases {
 		serial0 = &uart0;
 		i2c0 = &i2c0;
 		i2c1 = &i2c1;
 		i2c2 = &i2c2;
+		mmc0 = &mmc0;
+		mmc1 = &mmc1;
 	};
 
 	chosen {
@@ -60,6 +70,35 @@
 			size = <0x01800000>;
 			alignment = <0x02000000>;
 			alloc-ranges = <0x88000000 0x20000000>;
+			no-map;
+		};
+
+		/*
+		 * LK's ATAG_MEM replaces the /memory node and reports
+		 * 0x80000000-0xffffefff as RAM, so the holes the stock kernel
+		 * kept out of System RAM must be reserved here. Without this
+		 * the CONNSYS EMI window is "RAM", ioremap() refuses it and
+		 * mt6592_connsys_power_on() never runs (chip id 0).
+		 */
+		stock_carveout@fc000000 {
+			reg = <0xfc000000 0x01800000>;
+			no-map;
+		};
+
+		connsys_emi: connsys@ff200000 {
+			reg = <0xff200000 0x00100000>;
+			no-map;
+		};
+
+		/* pstore/ramoops: the console log of the previous boot survives a
+		 * watchdog reset in /sys/fs/pstore (debugging hangs/crashes). */
+		ramoops@9fe00000 {
+			compatible = "ramoops";
+			reg = <0x9fe00000 0x00100000>;
+			record-size = <0x00020000>;
+			console-size = <0x00080000>;
+			ftrace-size = <0>;
+			pmsg-size = <0>;
 			no-map;
 		};
 

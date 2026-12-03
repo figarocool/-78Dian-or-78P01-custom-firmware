@@ -213,8 +213,8 @@
 
 - partition_index: SYS13
   partition_name: LOGO
-  file_name: logo.bin
-  is_download: false
+  file_name: logo-pspphone.bin
+  is_download: true
   type: NORMAL_ROM
   linear_start_addr: 0x3820000
   physical_start_addr: 0x3820000
@@ -274,7 +274,7 @@
 - partition_index: SYS17
   partition_name: APP
   file_name: persist-pspphone.img
-  is_download: true
+  is_download: false
   type: EXT4_IMG
   linear_start_addr: 0x37000000
   physical_start_addr: 0x37000000
@@ -303,7 +303,7 @@
 
 - partition_index: SYS19
   partition_name: USRDATA
-  file_name: NONE
+  file_name: usrdata-pspphone.img
   is_download: false
   type: EXT4_IMG
   linear_start_addr: 0x4B800000

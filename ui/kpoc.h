@@ -82,6 +82,7 @@ static void kpoc_run(int fd, uint16_t *fb) {
     unsigned press_since = 0, unplug_since = 0, last_poll = 0;
     int screen_on = 1, was_down = kpoc_power_key_down() == 1;
     set_display(DISPLAY_ACTIVE, now);
+    fan5405_keep_charging(now);
     fan5405_poll_charger();
     hw_poll_battery();
     for (;;) {
@@ -89,6 +90,7 @@ static void kpoc_run(int fd, uint16_t *fb) {
         wdt_disarm_and_kick();
         if (now - last_poll >= 1000) {
             last_poll = now;
+            fan5405_keep_charging(now);
             fan5405_poll_charger();
             hw_poll_battery();
         }
@@ -126,10 +128,19 @@ static void kpoc_run(int fd, uint16_t *fb) {
         if (screen_on && !unplug_since && now > shown_until) {
             screen_on = 0;
             set_display(DISPLAY_OFF, now);
+            /* The backlight PWM does not follow DISP_BLS writes yet (the panel
+             * stays lit), so blank the panel instead of leaving the last frame,
+             * which looked like a frozen animation. */
+            for (int i = 0; i < PW * PH; i++) frame_buf[i] = 0;
+            blit_fb(fd, fb);
         }
         if (screen_on) {
             const char *status = unplug_since ? "CARICATORE SCOLLEGATO"
-                               : chg_state == 2 ? "CARICA COMPLETA" : "IN CARICA";
+                               : charger_sample == 2 ? "CARICA COMPLETA"
+                               : charger_sample == 1 ? "IN CARICA"
+                               : charger_sample == 3 ? "GUASTO CARICATORE"
+                               : charger_sample == 0 ? "RICARICA IN ATTESA"
+                               : "STATO CARICATORE NON DISPONIBILE";
             kpoc_draw(fd, fb, now, status);
         }
         sleep_ms(screen_on ? 60 : 120);

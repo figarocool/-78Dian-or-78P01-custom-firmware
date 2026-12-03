@@ -152,10 +152,38 @@ ffmpeg, genisoimage, `mkfs.ext4`.
 ## Flashare
 
 SP Flash Tool **v5** (gestisce lo scatter MT6592), scatter
-`release/MT6592_PSP_Phone_scatter.txt`. Vengono scritte solo **BOOTIMG**,
-**ANDROID** e **APP**; preloader, LK, logo, nvram e modem stock restano
-intatti, quindi si può sempre tornare ad Android riflashando lo stock.
-APP (`/persist`) viene sostituita da un'immagine vuota.
+`release/MT6592_PSP_Phone_scatter.txt`. Vengono scritte **BOOTIMG** e
+**ANDROID** (APP e USRDATA solo alla prima installazione, vedi sotto); preloader, LK, logo, nvram e modem stock
+restano intatti, quindi si può sempre tornare ad Android riflashando lo stock
+(Android va poi resettato ai dati di fabbrica, perché USRDATA non è più ext4).
+**APP (`/persist`) è deselezionata di default**: contiene impostazioni, reti Wi-Fi salvate e
+la NVRAM Wi-Fi (`/persist/data/nvram`, MAC e calibrazione): riflasharla le cancella.
+
+**USRDATA è la "memory stick" interna (13,5 GB, FAT32)**, come la memoria di
+sistema della PSP Go: arriva già formattata con le cartelle `ISO`,
+`PSP/GAME`, `PSP/SAVEDATA`, `MUSIC`, `PICTURE`, `VIDEO`, e Windows la apre via
+USB. `usrdata-pspphone.img` è un'immagine sparse da ~14 MB. Flasharla
+**cancella i dati Android** di quella partizione, **compresa `/data/nvram`
+(IMEI e calibrazione radio usati dal modem)**: nello scatter è deselezionata
+finché `/data/nvram` non è stata salvata (`/mnt/internal/nvram` via shell USB). Si può riformattare dal telefono (Impostazioni → sistema →
+*FORMATTA FAT32*, due pressioni come conferma). Il filesystem è grande come
+USRDATA nello scatter e non tocca l'area riservata `BMTPOOL` alla fine della eMMC.
+
+## USB: debug e memorie
+
+Dall'avvio il telefono espone un unico gadget USB composito **78P01 PSP Phone**
+(`1d6b:0104`, seriale `78P01PSP`):
+
+- **porta seriale** (`/dev/ttyACM*` sul PC) con una shell busybox (`bin/busybox`
+  nell'initramfs, funziona anche se `/system` non si monta):
+  `tools/usb_shell.py 'dmesg | tail -50'`, oppure `tools/usb_shell.py` per la
+  shell interattiva (Ctrl-] per uscire);
+- **memoria interna** e **microSD** come dischi rimovibili, vuoti finché sul
+  telefono non si sceglie *Connetti USB* (come la modalità USB della PSP: il
+  telefono smonta le memorie e le passa al PC; scollegando le rimonta);
+- **CD `PSPDIAG`** con il report di *Diagnostica USB*.
+
+La rete USB (ECM) è disattivata finché il gadget composito occupa il controller.
 
 ## Test
 

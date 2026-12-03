@@ -20,6 +20,8 @@
 #define GS_EV_ABS 0x03
 #define GS_ABS_X 0x00
 #define GS_ABS_Y 0x01
+#define GS_ABS_RX 0x03
+#define GS_ABS_RY 0x04
 #define GS_BTN_SOUTH 0x130
 #define GS_BTN_EAST 0x131
 #define GS_BTN_NORTH 0x133
@@ -28,6 +30,7 @@
 #define GS_BTN_TR 0x137
 #define GS_BTN_SELECT 0x13a
 #define GS_BTN_START 0x13b
+#define GS_BTN_THUMBL 0x13d /* virtual-only: Save State trigger (10-198 in PPSSPP) */
 #define GS_BTN_DPAD_UP 0x220
 #define GS_BTN_DPAD_DOWN 0x221
 #define GS_BTN_DPAD_LEFT 0x222
@@ -54,10 +57,11 @@ static const gs_button_t gs_buttons[] = {
     { 5, GS_BTN_NORTH },      /* Triangolo */
     { 117, GS_BTN_TL },       /* L */
     { 118, GS_BTN_TR },       /* R */
-    { 11, GS_BTN_START },     /* START */
-    { 74, GS_BTN_SELECT },    /* SELECT: only free GPIO left, to confirm on the phone */
+    { PSP_PIN_START, GS_BTN_START },
+    { PSP_PIN_SELECT, GS_BTN_SELECT },
 };
 #define GS_NBUTTONS ((int)(sizeof(gs_buttons) / sizeof(gs_buttons[0])))
+static const int gs_axis_codes[HW_STICK_AXES] = { GS_ABS_X, GS_ABS_Y, GS_ABS_RX, GS_ABS_RY };
 
 static int gs_pressed(int pin) {
     return gpio_base && (uint8_t)gpio_read_raw(pin) != idle_gpio[pin];
@@ -81,8 +85,9 @@ static int gs_pad_create(void) {
     sc3(54, ufd, GS_UI_SET_EVBIT, GS_EV_KEY);
     sc3(54, ufd, GS_UI_SET_EVBIT, GS_EV_ABS);
     for (int i = 0; i < GS_NBUTTONS; i++) sc3(54, ufd, GS_UI_SET_KEYBIT, gs_buttons[i].code);
-    sc3(54, ufd, GS_UI_SET_ABSBIT, GS_ABS_X);
-    sc3(54, ufd, GS_UI_SET_ABSBIT, GS_ABS_Y);
+    sc3(54, ufd, GS_UI_SET_KEYBIT, GS_BTN_THUMBL);
+    for (int i = 0; i < HW_STICK_AXES; ++i)
+        sc3(54, ufd, GS_UI_SET_ABSBIT, gs_axis_codes[i]);
 
     struct {
         char name[80];
@@ -98,13 +103,20 @@ static int gs_pad_create(void) {
     dev.vendor = 0x7801;
     dev.product = 0x0001;
     dev.version = 1;
-    dev.absmax[GS_ABS_X] = dev.absmax[GS_ABS_Y] = 255;
-    dev.absflat[GS_ABS_X] = dev.absflat[GS_ABS_Y] = 16;
+    for (int i = 0; i < HW_STICK_AXES; ++i) {
+        dev.absmax[gs_axis_codes[i]] = 255;
+        /* The ADC already removes its center jitter. A kernel flat zone here
+         * stacks with PPSSPP's deadzone and can swallow a modest stick move. */
+        dev.absflat[gs_axis_codes[i]] = 0;
+    }
     if (sc3(4, ufd, (long)&dev, sizeof(dev)) != (long)sizeof(dev) ||
         sc3(54, ufd, GS_UI_DEV_CREATE, 0) < 0) {
         sc1(6, ufd);
         return -1;
     }
+    for (int i = 0; i < HW_STICK_AXES; ++i)
+        gs_emit(ufd, GS_EV_ABS, gs_axis_codes[i], 128);
+    gs_emit(ufd, GS_EV_SYN, 0, 0);
     return ufd;
 }
 
@@ -115,7 +127,7 @@ static void gs_pad_destroy(int ufd) {
 }
 
 static uint8_t gs_state[GS_NBUTTONS];
-static int gs_ax = 128, gs_ay = 128;
+static int gs_axes[HW_STICK_AXES];
 
 static void gs_pad_sync(int ufd, int release_all) {
     if (ufd < 0) return;
@@ -128,18 +140,14 @@ static void gs_pad_sync(int ufd, int release_all) {
             changed = 1;
         }
     }
-    int ax = 128, ay = 128;
-    if (!release_all && hw_joy_ok) {
-        int rx = auxadc_read_ch(0), ry = auxadc_read_ch(1);
-        if (rx >= 0 && ry >= 0) {
-            ax = 128 + (rx >> 4) - hw_joy_cx;
-            ay = 128 + (ry >> 4) - hw_joy_cy;
-            if (ax < 0) ax = 0; else if (ax > 255) ax = 255;
-            if (ay < 0) ay = 0; else if (ay > 255) ay = 255;
-        }
+    int axes[HW_STICK_AXES] = { 128, 128, 128, 128 };
+    if (!release_all) hw_read_sticks(axes);
+    for (int i = 0; i < HW_STICK_AXES; ++i) {
+        if (axes[i] == gs_axes[i]) continue;
+        gs_axes[i] = axes[i];
+        gs_emit(ufd, GS_EV_ABS, gs_axis_codes[i], axes[i]);
+        changed = 1;
     }
-    if (ax != gs_ax) { gs_ax = ax; gs_emit(ufd, GS_EV_ABS, GS_ABS_X, ax); changed = 1; }
-    if (ay != gs_ay) { gs_ay = ay; gs_emit(ufd, GS_EV_ABS, GS_ABS_Y, ay); changed = 1; }
     if (changed) gs_emit(ufd, GS_EV_SYN, 0, 0);
 }
 
@@ -195,10 +203,18 @@ static int gs_dialog(int fbfd, uint16_t *fb, const uint16_t *bg, const char *tit
     return result;
 }
 
-/* Incoming call. The modem layer writes the caller's number to this file when
- * MD1 reports RING; until the radio boots it is the only (test) source. */
+static const char *p_contact_find_by_num(const char *num);
+static void p_log_call_rx(const char *num);
+static void p_log_call_missed(const char *num);
+
+/* Incoming call: live MD1 modem RING/+CLIP or test file /tmp/chiamata-in-arrivo. */
 #define GS_CALL_FILE "/tmp/chiamata-in-arrivo"
 static int gs_call_pending(char *num, int cap) {
+    if (md_ringing) {
+        const char *u = md_caller_id[0] ? md_caller_id : "SCONOSCIUTO";
+        int i = 0; for (; u[i] && i < cap - 1; i++) num[i] = u[i]; num[i] = 0;
+        return 1;
+    }
     int fd = (int)sc3(5, (long)GS_CALL_FILE, 0, 0);
     if (fd < 0) return 0;
     long n = sc3(3, fd, (long)num, cap - 1);
@@ -254,13 +270,23 @@ static void gs_end(long pid, int *status) {
     sc4(114, pid, (long)status, 0, 0);
 }
 
-/* Returns 1 if the game must be closed. */
+/* Returns 1 if the game must be closed. Game stays frozen in RAM during the call
+ * and resumes at the exact same frame via SIGCONT when the call finishes! */
 static int gs_call_flow(int fbfd, uint16_t *fb, const uint16_t *bg, const char *num) {
+    const char *cname = p_contact_find_by_num(num);
+    const char *label = (cname && cname[0]) ? cname : num;
     hw_vibrate_pulse(40); /* stopped by hw_vibrate_tick() in gs_wait_press */
     audio_play_xmb_confirm();
-    int a = gs_dialog(fbfd, fb, bg, "CHIAMATA IN ARRIVO", num, "RISPONDI", "RIFIUTA", 0);
-    if (a != 0) return 0; /* rejected: straight back to the game */
-    gs_dialog(fbfd, fb, bg, "IN CHIAMATA", num, "RIAGGANCIA", (const char *)0, 0);
+    int a = gs_dialog(fbfd, fb, bg, "CHIAMATA IN ARRIVO", label, "RISPONDI", "RIFIUTA", 0);
+    if (a != 0) {
+        md_hangup();
+        p_log_call_missed(num);
+        return 0; /* rejected: straight back to the exact game frame */
+    }
+    md_answer();
+    p_log_call_rx(num);
+    gs_dialog(fbfd, fb, bg, "IN CHIAMATA", label, "RIAGGANCIA", (const char *)0, 0);
+    md_hangup();
     return gs_dialog(fbfd, fb, bg, "RIPRENDERE IL GIOCO?", (const char *)0, "SI", "NO", 0) == 1;
 }
 
@@ -272,7 +298,7 @@ static void gs_mkdir_p(char *path) {
 }
 
 static int gs_is_dir(const char *path) {
-    int fd = (int)sc3(5, (long)path, 0200000 /* O_DIRECTORY */, 0);
+    int fd = (int)sc3(5, (long)path, ARM_O_DIRECTORY, 0);
     if (fd < 0) return 0;
     sc1(6, fd);
     return 1;
@@ -280,8 +306,10 @@ static int gs_is_dir(const char *path) {
 
 /* Memory stick seen by PPSSPP: the same folders the XMB lists (SAVEDATA...). */
 static const char *gs_memstick(void) {
+    /* A microSD, when present, is the memory stick; otherwise the internal memory. */
+    if (sd_mounted) return "/mnt/sdcard";
+    if (emmc_mounted && gs_is_dir("/mnt/internal/PSP")) return "/mnt/internal";
     if (gs_is_dir("/mnt/internal/media/0")) return "/mnt/internal/media/0";
-    if (gs_is_dir("/mnt/sdcard")) return "/mnt/sdcard";
     return "/persist/apps/ppsspp";
 }
 
@@ -291,36 +319,142 @@ static const char *gs_memstick(void) {
  * start=10(197), back=9(196); pad 0 is device 10; analog axis codes are
  * 4000 + axis*2 + (negative ? 1 : 0). Unlisted actions (Pause, Rewind,
  * save state keys...) stay unmapped, so the PPSSPP menu is unreachable. */
-static void gs_write_ppsspp_config(const char *ms) {
+static void gs_trigger_savestate(int ufd) {
+    if (ufd < 0) return;
+    gs_emit(ufd, GS_EV_KEY, GS_BTN_THUMBL, 1);
+    gs_emit(ufd, GS_EV_SYN, 0, 0);
+    sleep_ms(120);
+    gs_emit(ufd, GS_EV_KEY, GS_BTN_THUMBL, 0);
+    gs_emit(ufd, GS_EV_SYN, 0, 0);
+    /* Give PPSSPP time to compress & flush the .ppst state file to storage */
+    for (int t = 0; t < 160; t++) {
+        if ((t & 31) == 0) wdt_disarm_and_kick();
+        sleep_ms(10);
+    }
+}
+
+static int gs_has_savestate(const char *ms, const char *disc_id) {
+    if (!ms || !disc_id || !disc_id[0]) return 0;
+    char dir[128];
+    str_cat_path(dir, sizeof(dir), ms, "PSP/PPSSPP_STATE");
+    int dfd = (int)sc3(5, (long)dir, ARM_O_DIRECTORY, 0);
+    if (dfd < 0) return 0;
+    uint8_t buf[1024];
+    int found = 0;
+    for (;;) {
+        long n = sc3(217, dfd, (long)buf, sizeof(buf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct linux_dirent64_u *de = (struct linux_dirent64_u *)(buf + pos);
+            const char *nm = de->d_name;
+            int match = 1;
+            for (int i = 0; disc_id[i]; i++) { if (nm[i] != disc_id[i]) { match = 0; break; } }
+            if (match) {
+                int ln = 0; while (nm[ln]) ln++;
+                if (ln > 5 && nm[ln-5]=='.' && nm[ln-4]=='p' && nm[ln-3]=='p' && nm[ln-2]=='s' && nm[ln-1]=='t') {
+                    found = 1; break;
+                }
+            }
+            if (de->d_reclen == 0) break;
+            pos += de->d_reclen;
+        }
+        if (found) break;
+    }
+    sc1(6, dfd);
+    return found;
+}
+
+static void gs_write_ppsspp_config(const char *ms, int auto_load) {
     char dir[96], path[128];
     str_cat_path(dir, sizeof(dir), ms, "PSP/SYSTEM");
     gs_mkdir_p(dir);
     str_cat_path(dir, sizeof(dir), ms, "PSP/SAVEDATA");
     gs_mkdir_p(dir);
+    str_cat_path(dir, sizeof(dir), ms, "PSP/PPSSPP_STATE");
+    gs_mkdir_p(dir);
     str_cat_path(path, sizeof(path), ms, "PSP/SYSTEM/controls.ini");
     write_file_str(path,
         "[ControlMapping]\n"
-        "Up = 10-19\nDown = 10-20\nLeft = 10-21\nRight = 10-22\n"
+        /* PSP games have one analog stick. Right stick mirrors the D-pad. */
+        "Up = 10-19,10-4007\nDown = 10-20,10-4006\nLeft = 10-21,10-4005\nRight = 10-22,10-4004\n"
         "Cross = 10-189\nCircle = 10-190\nSquare = 10-191\nTriangle = 10-188\n"
         "L = 10-193\nR = 10-192\nStart = 10-197\nSelect = 10-196\n"
+        "Save State = 10-198\n"
         "An.Up = 10-4003\nAn.Down = 10-4002\nAn.Left = 10-4001\nAn.Right = 10-4000\n");
-    /* Merged over ppsspp.ini at every start (--appendconfig). Tuned for the
-     * Cortex-A7 + Mali-450: native PSP resolution, GPU transform, no frameskip.
-     * The 720x1280 panel is portrait, so the game image is rotated on the GPU,
-     * clockwise like the XMB landscape mode (4 = ROTATION_LOCKED_VERTICAL180). */
-    write_file_str("/tmp/ppsspp-78p01.ini",
+    static char ini[1152];
+    const char *base =
         "[General]\nFirstRun = False\nCheckForNewVersion = False\n"
-        "[Control]\nShowTouchControls = False\n"
-        "[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nFrameSkip = 0\n"
-        "HardwareTransform = True\nMultiSampleLevel = 0\nAnisotropyLevel = 0\n"
-        "[DisplayLayout.Portrait]\nInternalScreenRotation = 4\nRotateControlsWithScreen = False\n"
+        "CurrentStateSlot = 0\nAutoLoadSaveState = ";
+    char *o = ini, *e = ini + sizeof(ini) - 1;
+    while (*base && o < e) *o++ = *base++;
+    *o++ = auto_load ? '1' : '0';
+    const char *mid =
+        "\n[SystemParam]\nButtonPreference = 1\n"
+        "[CPU]\nFastMemoryAccess = True\nSeparateSASThread = True\nIOTimingMethod = 0\n"
+        "[Control]\nShowTouchControls = False\nAnalogDeadzone = 0.05\n"
+        "[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\n"
+        "FrameSkip = 1\nAutoFrameSkip = True\nSkipBufferEffects = False\n"
+        "HardwareTransform = True\nSoftwareSkinning = True\nHardwareTessellation = False\n"
+        "TextureBackoffCache = True\nSplineBezierQuality = 0\n"
+        "SkipGPUReadbackMode = 1\nBloomHack = 2\n"
+        "InflightFrames = 2\nVSync = False\nRenderDuplicateFrames = False\n"
+        "TexScalingLevel = 1\nMultiSampleLevel = 0\nAnisotropyLevel = 0\n"
+        "ShowFPSCounter = ";
+    while (*mid && o < e) *o++ = *mid++;
+    /* PPSSPP ShowFPSCounter: 0=Off, 1=Speed, 2=FPS, 3=Both */
+    *o++ = (opt_fps_mode == 1) ? '2' : ((opt_fps_mode == 2) ? '3' : '0');
+    const char *layout =
+        "InternalScreenRotation = 4\nRotateControlsWithScreen = False\n"
         "DisplayStretch = False\nDisplayIntegerScale = False\nDisplayScale = 1.000000\n"
-        "DisplayOffsetX = 0.500000\nDisplayOffsetY = 0.500000\n");
+        "DisplayOffsetX = 0.500000\nDisplayOffsetY = 0.500000\n";
+    static const char *const sections[] = { "\n[DisplayLayout.Portrait]\n", "\n[DisplayLayout.Landscape]\n" };
+    for (unsigned i = 0; i < sizeof(sections) / sizeof(sections[0]); ++i) {
+        const char *section = sections[i];
+        while (*section && o < e) *o++ = *section++;
+        const char *value = layout;
+        while (*value && o < e) *o++ = *value++;
+    }
+    *o = 0;
+    write_file_str("/tmp/ppsspp-78p01.ini", ini);
 }
 
-static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game) {
+static void vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game);
+static void pgm_load_game_meta(const char *path);
+static char pgm_disc_id[16];
+static void kpoc_draw(int fd, uint16_t *fb, unsigned now, const char *msg);
+static void kpoc_power_off(void);
+
+static void gs_wpa_pause(int pause) {
+    int fd = (int)sc3(5, (long)"/tmp/wpa_supplicant.pid", 0, 0);
+    if (fd < 0) return;
+    char buf[16];
+    long n = sc3(3, fd, (long)buf, sizeof(buf) - 1);
+    sc1(6, fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    long pid = 0;
+    for (long i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) pid = pid * 10 + (buf[i] - '0');
+    if (pid > 1) sc3(37, pid, pause ? 19 /* SIGSTOP */ : 18 /* SIGCONT */, 0);
+}
+
+static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game, int game_menu_chord) {
+    mt6592_set_cpu_clk(opt_cpu_game);
+    mt6592_set_gpu_clk(opt_gpu_clk);
+    if (game) gs_wpa_pause(1);
     const char *ms = game ? gs_memstick() : (const char *)0;
-    if (ms) gs_write_ppsspp_config(ms);
+    int auto_load = 0;
+    if (game && ms) {
+        pgm_load_game_meta(game);
+        if (gs_has_savestate(ms, pgm_disc_id)) {
+            int ch = gs_dialog(fbfd, fb, (const uint16_t *)0,
+                               "PARTITA SALVATA TROVATA", "SCEGLI COME AVVIARE IL GIOCO",
+                               "RIPRENDI PARTITA", "NUOVA PARTITA", 0);
+            if (ch < 0) { gs_wpa_pause(0); mt6592_set_cpu_clk(opt_cpu_xmb); return; } /* O = cancel launch */
+            auto_load = (ch == 0) ? 1 : 0;
+        }
+        gs_write_ppsspp_config(ms, auto_load);
+    }
     char msenv[128];
     str_cat_path(msenv, sizeof(msenv), "PSPPHONE_MEMSTICK=", ms ? ms : "");
     /* str_cat_path joins with '/': drop it after '='. */
@@ -354,33 +488,78 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game
     int drm = game != (const char *)0; /* PPSSPP draws through DRM, SDK games through fb0 */
     int ufd = game ? gs_pad_create() : -1; /* SDK games read the GPIO themselves */
     for (int i = 0; i < GS_NBUTTONS; i++) gs_state[i] = 0;
-    gs_ax = gs_ay = 128;
+    for (int i = 0; i < HW_STICK_AXES; ++i) gs_axes[i] = 128;
     static uint16_t shot[PW * PH];
-    int home_prev = gs_pressed(GS_PIN_HOME), status = 0, tick = 0;
+    int home_prev = gs_pressed(GS_PIN_HOME), vsh_prev = 0, status = 0, tick = 0, low_bat_hits = 0;
     char num[32];
     for (;;) {
         if (sc4(114, pid, (long)&status, 1 /* WNOHANG */, 0) == pid) break;
         if ((++tick & 63) == 0) wdt_disarm_and_kick();
+        if ((tick & 15) == 0) md_poll(now_ms());
+        /* Emergency low-battery auto-save (~4% / <3.48V while not charging):
+         * save exact PPSSPP RAM state to disk, sync, and power off cleanly! */
+        if ((tick & 255) == 0) {
+            fan5405_poll_charger();
+            hw_poll_battery();
+            if (chg_state != 1 && battery_sample_mv > 2800 && battery_sample_mv < 3480) low_bat_hits++;
+            else low_bat_hits = 0;
+            if (low_bat_hits >= 3) {
+                gs_pad_sync(ufd, 1);
+                if (game) gs_trigger_savestate(ufd);
+                gs_end(pid, &status);
+                sc1(36, 0); /* sync */
+                fb_take_display(fbfd);
+                hw_set_backlight_level(hw_bls_level);
+                kpoc_draw(fbfd, fb, now_ms(), "BATTERIA AL MINIMO - PARTITA SALVATA!");
+                sleep_ms(2500);
+                kpoc_power_off();
+            }
+        }
         int home = gs_pressed(GS_PIN_HOME);
+        int vsh = !game_menu_chord && gs_pressed(PSP_PIN_SELECT) && gs_pressed(PSP_PIN_START);
         int call = (tick & 15) == 0 && gs_call_pending(num, sizeof(num));
-        if ((home && !home_prev) || call) {
+        if (vsh && !vsh_prev) {
+            gs_pad_sync(ufd, 1);
+            if (!gs_freeze(pid, drm, fbfd, &status)) break;
+            const uint16_t *bg = (const uint16_t *)0;
+            if (!drm && fb) { for (int i = 0; i < PW * PH; i++) shot[i] = fb[i]; bg = shot; }
+            vsh_menu_run(fbfd, fb, bg, 1);
+            if (bg) for (int i = 0; i < PW * PH; i++) fb[i] = shot[i];
+            gs_resume(pid);
+            vsh = 1;
+        } else if ((home && !home_prev) || call) {
             gs_pad_sync(ufd, 1);
             if (!gs_freeze(pid, drm, fbfd, &status)) break; /* game exited meanwhile */
             /* SDK games draw in fb0: keep their frame behind the dialog. */
             const uint16_t *bg = (const uint16_t *)0;
             if (!drm && fb) { for (int i = 0; i < PW * PH; i++) shot[i] = fb[i]; bg = shot; }
             int quit = call ? gs_call_flow(fbfd, fb, bg, num)
-                            : gs_dialog(fbfd, fb, bg, "VUOI USCIRE DAL GIOCO?", (const char *)0, "SI", "NO", 1) == 0;
-            if (quit) { gs_end(pid, &status); break; }
+                            : gs_dialog(fbfd, fb, bg, "VUOI USCIRE DAL GIOCO?",
+                                        game ? "SALVA STATO AUTOMATICAMENTE PRIMA DI USCIRE" : (const char *)0,
+                                        game ? "SALVA E ESCI" : "SI", "CONTINUA", 1) == 0;
+            if (quit) {
+                if (game && !call) {
+                    /* Resume briefly to let PPSSPP write slot 0 savestate, then exit cleanly! */
+                    gs_resume(pid);
+                    sleep_ms(80);
+                    gs_trigger_savestate(ufd);
+                }
+                gs_end(pid, &status);
+                sc1(36, 0); /* sync */
+                break;
+            }
             if (bg) for (int i = 0; i < PW * PH; i++) fb[i] = shot[i];
             gs_resume(pid);
             home = 1;
         }
+        vsh_prev = vsh;
         home_prev = home;
         gs_pad_sync(ufd, 0);
         sleep_ms(8);
     }
     gs_pad_destroy(ufd);
+    if (game) gs_wpa_pause(0);
+    mt6592_set_cpu_clk(opt_cpu_xmb);
     launch_msg = "";
 }
 

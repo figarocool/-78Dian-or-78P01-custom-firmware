@@ -6,11 +6,13 @@ Generates clean, ready-to-flash images in release/:
   - boot-pspphone.img    -> flash to BOOTIMG  (10 MiB slot: Linux 6.18.37 + initramfs)
   - system-pspphone.img  -> flash to ANDROID  (800 MiB slot: /system ext4 OS rootfs)
   - persist-pspphone.img -> flash to APP      (200 MiB slot: /persist ext4 settings/apps)
+  - usrdata-pspphone.img -> flash to USRDATA  (13.5 GB memory stick, FAT32, sparse)
 
 User data stays untouched on USRDATA (13.5 GiB, /mnt/internal) & MicroSD (/mnt/sdcard).
 """
 import tempfile
-import os, sys, struct, shutil, subprocess, gzip, hashlib
+import os
+import tarfile, sys, struct, shutil, subprocess, gzip, hashlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RELEASE = os.path.join(ROOT, "release")
@@ -142,6 +144,13 @@ def install_ppsspp():
             "ctl.!default {\n\ttype hw\n\tcard 0\n}\n")
     shutil.copy2(os.path.realpath(os.path.join(SYSROOT, "lib/ld-musl-armhf.so.1")),
                  os.path.join(lib, "ld-musl-armhf.so.1"))
+    # Built-in PSP boot and gameboot WAV sounds
+    snd_dst = os.path.join(STAGE_SYS, "share/pspphone")
+    os.makedirs(snd_dst, exist_ok=True)
+    for fn in ("boot.wav", "gameboot.wav"):
+        src_wav = os.path.join(ROOT, "assets/sounds", fn)
+        if os.path.exists(src_wav):
+            shutil.copy2(src_wav, os.path.join(snd_dst, fn))
     os.symlink("ld-musl-armhf.so.1", os.path.join(lib, "libc.musl-armv7.so.1"))
     link = os.path.join(INITRAMFS, "lib/ld-musl-armhf.so.1")
     os.makedirs(os.path.dirname(link), exist_ok=True)
@@ -150,11 +159,401 @@ def install_ppsspp():
     os.symlink("/system/lib/ld-musl-armhf.so.1", link)
 
 
+def install_busybox():
+    """Static busybox (Alpine busybox-static, armv7) in the initramfs for the
+    USB serial debug shell: it works even when /system does not mount."""
+    apk = os.path.join(ROOT, "qemu/tools/busybox.apk")
+    bindir = os.path.join(INITRAMFS, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    os.makedirs(os.path.join(INITRAMFS, "sbin"), exist_ok=True)
+    with tarfile.open(apk, "r:gz") as t:
+        data = t.extractfile("bin/busybox.static").read()
+    target = os.path.join(bindir, "busybox")
+    with open(target, "wb") as f:
+        f.write(data)
+    os.chmod(target, 0o755)
+    applets = subprocess.check_output(["qemu-arm-static", target, "--list"], text=True).split()
+    for name in applets:
+        if name == "busybox" or "/" in name:
+            continue
+        link = os.path.join(bindir, name)
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink("busybox", link)
+
+
+def install_webkit_browser():
+    """Compile tools/psp_webkit.c and bundle Cage (Wayland kiosk) + WebKit2GTK 4.1
+    (full HTML5, CSS3, JavaScript, WebGL, images) + fonts + GIO TLS."""
+    bindir = os.path.join(STAGE_SYS, "bin")
+    libdir = os.path.join(STAGE_SYS, "lib")
+    libexec = os.path.join(STAGE_SYS, "libexec/webkit2gtk-4.1")
+    os.makedirs(libexec, exist_ok=True)
+
+    # 1. Compile psp_webkit
+    env = os.environ.copy()
+    env["PKG_CONFIG_SYSROOT_DIR"] = SYSROOT
+    env["PKG_CONFIG_LIBDIR"] = f"{SYSROOT}/usr/lib/pkgconfig:{SYSROOT}/usr/share/pkgconfig"
+    cflags = subprocess.check_output(["pkg-config", "--cflags", "webkit2gtk-4.1", "gtk+-3.0"], env=env, text=True).strip()
+    libs = subprocess.check_output(["pkg-config", "--libs", "webkit2gtk-4.1", "gtk+-3.0"], env=env, text=True).strip()
+    wk_bin = os.path.join(bindir, "psp_webkit")
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -fuse-ld=/usr/lib/llvm-15/bin/ld.lld "
+        f"-no-pie {ROOT}/tools/psp_webkit.c {cflags} {libs} -o {wk_bin}"
+    )
+    subprocess.run([STRIP, "--strip-unneeded", wk_bin], check=True)
+
+    # 2. Copy Xorg (fbdev + evdev for /dev/fb0), xkbcomp, WebKit helpers, GIO TLS, GdkPixbuf loaders
+    todo, seen = list(elf_needed(wk_bin)), set()
+    bins = [
+        ("usr/libexec/Xorg", os.path.join(STAGE_SYS, "libexec/Xorg")),
+        ("usr/bin/xkbcomp", os.path.join(bindir, "xkbcomp")),
+    ]
+    for h in ("WebKitWebProcess", "WebKitNetworkProcess", "WebKitGPUProcess"):
+        bins.append((f"usr/libexec/webkit2gtk-4.1/{h}", os.path.join(libexec, h)))
+    bins.append((
+        "usr/lib/webkit2gtk-4.1/injected-bundle/libwebkit2gtkinjectedbundle.so",
+        os.path.join(libdir, "webkit2gtk-4.1/injected-bundle/libwebkit2gtkinjectedbundle.so"),
+    ))
+    for rel, dst in bins:
+        src = os.path.join(SYSROOT, rel)
+        if os.path.exists(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            subprocess.run([STRIP, "--strip-unneeded", "-o", dst, src], check=True)
+            todo += elf_needed(src)
+
+    # Xorg modules (fbdev + evdev + shadowfb)
+    xmod_src = os.path.join(SYSROOT, "usr/lib/xorg/modules")
+    xmod_dst = os.path.join(libdir, "xorg/modules")
+    for rel in (
+        "drivers/fbdev_drv.so",
+        "input/evdev_drv.so",
+        "libfbdevhw.so",
+        "libshadow.so",
+        "libshadowfb.so",
+        "libwfb.so",
+        "libexa.so",
+    ):
+        s = os.path.join(xmod_src, rel)
+        if os.path.exists(s):
+            d = os.path.join(xmod_dst, rel)
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            subprocess.run([STRIP, "--strip-unneeded", "-o", d, s], check=True)
+            todo += elf_needed(s)
+
+    # GIO TLS module (HTTPS for WebKitGTK)
+    gio_dst = os.path.join(libdir, "gio/modules")
+    os.makedirs(gio_dst, exist_ok=True)
+    gio_tls = os.path.join(SYSROOT, "usr/lib/gio/modules/libgiognutls.so")
+    if os.path.exists(gio_tls):
+        dst = os.path.join(gio_dst, "libgiognutls.so")
+        subprocess.run([STRIP, "--strip-unneeded", "-o", dst, gio_tls], check=True)
+        todo += elf_needed(gio_tls)
+
+    # GdkPixbuf image loaders
+    pix_src = os.path.join(SYSROOT, "usr/lib/gdk-pixbuf-2.0/2.10.0")
+    pix_dst = os.path.join(libdir, "gdk-pixbuf-2.0/2.10.0")
+    if os.path.exists(pix_src):
+        os.makedirs(os.path.join(pix_dst, "loaders"), exist_ok=True)
+        for fn in os.listdir(os.path.join(pix_src, "loaders")):
+            if fn.endswith(".so"):
+                s = os.path.join(pix_src, "loaders", fn)
+                d = os.path.join(pix_dst, "loaders", fn)
+                subprocess.run([STRIP, "--strip-unneeded", "-o", d, s], check=True)
+                todo += elf_needed(s)
+        lc = os.path.join(pix_src, "loaders.cache")
+        if os.path.exists(lc):
+            txt = open(lc).read().replace("/usr/lib/gdk-pixbuf-2.0", "/system/lib/gdk-pixbuf-2.0")
+            open(os.path.join(pix_dst, "loaders.cache"), "w").write(txt)
+
+    # Resolve all shared libraries recursively
+    while todo:
+        name = todo.pop()
+        if name in seen or name.startswith("libc.musl") or name.startswith("ld-musl"):
+            continue
+        seen.add(name)
+        dst = os.path.join(libdir, name)
+        if os.path.exists(dst):
+            continue
+        for d in (os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
+            src = os.path.join(d, name)
+            if os.path.exists(src):
+                real = os.path.realpath(src)
+                subprocess.run([STRIP, "--strip-unneeded", "-o", dst, real], check=True)
+                todo += elf_needed(real)
+                break
+
+    # Fonts (DejaVu) + ICU data (icudt76l.dat, required by WebKit TextBreakIterator!) + XKB + schemas
+    for src_rel, dst_rel in (
+        ("usr/share/fonts/dejavu", "share/fonts/dejavu"),
+        ("usr/share/icu", "share/icu"),
+        ("usr/share/X11/xkb", "share/X11/xkb"),
+        ("usr/share/glib-2.0/schemas", "share/glib-2.0/schemas"),
+    ):
+        s = os.path.join(SYSROOT, src_rel)
+        d = os.path.join(STAGE_SYS, dst_rel)
+        if os.path.exists(s):
+            if os.path.exists(d): shutil.rmtree(d)
+            shutil.copytree(s, d)
+
+    os.makedirs(os.path.join(STAGE_SYS, "etc/fonts"), exist_ok=True)
+    with open(os.path.join(STAGE_SYS, "etc/fonts/fonts.conf"), "w") as f:
+        f.write(
+            '<?xml version="1.0"?>\n'
+            '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+            '<fontconfig>\n'
+            '  <dir>/system/share/fonts</dir>\n'
+            '  <cachedir>/tmp/fc-cache</cachedir>\n'
+            '</fontconfig>\n'
+        )
+
+    # Launcher script for Xorg (fbdev /dev/fb0) + WebKitGTK 4.1 (rot=1 -> landscape 90 deg)
+    sh_path = os.path.join(bindir, "psp_webkit_launch.sh")
+    with open(sh_path, "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            "URL=\"$1\"\n"
+            "ROT=\"$2\"\n"
+            "exec >/tmp/browser.log 2>&1\n"
+            "mkdir -p /dev/shm /tmp/xdg /tmp/fc-cache /tmp/.X11-unix /persist/apps/browser/data /persist/apps/browser/cache /usr/bin /usr/lib /usr/share /etc/ssl/certs\n"
+            "chmod 1777 /dev/shm /tmp/.X11-unix\n"
+            "chmod 700 /tmp/xdg\n"
+            "if [ ! -s /etc/resolv.conf ]; then printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; fi\n"
+            "ln -sfn /system/libexec /usr/libexec\n"
+            "ln -sfn /system/lib/webkit2gtk-4.1 /usr/lib/webkit2gtk-4.1\n"
+            "ln -sfn /system/share/icu /usr/share/icu\n"
+            "ln -sfn /system/bin/xkbcomp /usr/bin/xkbcomp\n"
+            "ln -sfn /system/etc/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt\n"
+            "export ICU_DATA=/system/share/icu/76.1\n"
+            "export XDG_RUNTIME_DIR=/tmp/xdg\n"
+            "export LD_LIBRARY_PATH=/system/lib\n"
+            "export GDK_BACKEND=x11\n"
+            "export GDK_GL=disable\n"
+            "export LIBGL_ALWAYS_SOFTWARE=1\n"
+            "export DISPLAY=:0\n"
+            "export GIO_EXTRA_MODULES=/system/lib/gio/modules\n"
+            "export GIO_USE_TLS=gnutls\n"
+            "export GDK_PIXBUF_MODULE_FILE=/system/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache\n"
+            "export FONTCONFIG_FILE=/system/etc/fonts/fonts.conf\n"
+            "export GSETTINGS_SCHEMA_DIR=/system/share/glib-2.0/schemas\n"
+            "export WEBKIT_EXEC_PATH=/system/libexec/webkit2gtk-4.1\n"
+            "export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1\n"
+            "export WEBKIT_DISABLE_DMABUF_RENDERER=1\n"
+            "export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1\n"
+            "export JSC_useJIT=0\n"
+            "EVDEV=\"\"\n"
+            "for d in /sys/class/input/event*; do\n"
+            "  if grep -q 'FT5336' \"$d/device/name\" 2>/dev/null; then\n"
+            "    EVDEV=\"/dev/input/$(basename \"$d\")\"\n"
+            "    break\n"
+            "  fi\n"
+            "done\n"
+            "ROT_OPT=\"\"\n"
+            "TOUCH_ROT=\"\"\n"
+            "if [ \"$ROT\" = \"1\" ]; then\n"
+            "  ROT_OPT='Option \"Rotate\" \"CW\"'\n"
+            "  TOUCH_ROT='Option \"SwapAxes\" \"true\"\n  Option \"InvertY\" \"true\"'\n"
+            "fi\n"
+            "cat > /tmp/xorg.conf <<EOF\n"
+            "Section \"ServerFlags\"\n"
+            "  Option \"AutoAddDevices\" \"false\"\n"
+            "  Option \"DontVTSwitch\" \"true\"\n"
+            "  Option \"BlankTime\" \"0\"\n"
+            "  Option \"StandbyTime\" \"0\"\n"
+            "  Option \"SuspendTime\" \"0\"\n"
+            "  Option \"OffTime\" \"0\"\n"
+            "EndSection\n"
+            "Section \"Device\"\n"
+            "  Identifier \"FBDev\"\n"
+            "  Driver \"fbdev\"\n"
+            "  Option \"fbdev\" \"/dev/fb0\"\n"
+            "  Option \"ShadowFB\" \"true\"\n"
+            "  $ROT_OPT\n"
+            "EndSection\n"
+            "Section \"Screen\"\n"
+            "  Identifier \"Screen0\"\n"
+            "  Device \"FBDev\"\n"
+            "  DefaultDepth 16\n"
+            "EndSection\n"
+            "EOF\n"
+            "if [ -n \"$EVDEV\" ]; then\n"
+            "cat >> /tmp/xorg.conf <<EOF\n"
+            "Section \"InputDevice\"\n"
+            "  Identifier \"Touch0\"\n"
+            "  Driver \"evdev\"\n"
+            "  Option \"Device\" \"$EVDEV\"\n"
+            "  Option \"CorePointer\" \"true\"\n"
+            "  $TOUCH_ROT\n"
+            "EndSection\n"
+            "Section \"ServerLayout\"\n"
+            "  Identifier \"Layout0\"\n"
+            "  Screen \"Screen0\"\n"
+            "  InputDevice \"Touch0\" \"CorePointer\"\n"
+            "EndSection\n"
+            "EOF\n"
+            "fi\n"
+            "rm -f /tmp/.X0-lock /tmp/.X11-unix/X0\n"
+            "/system/libexec/Xorg :0 -config /tmp/xorg.conf -modulepath /system/lib/xorg/modules "
+            "-logfile /tmp/xorg.log -fp built-ins -xkbdir /system/share/X11/xkb "
+            "-noreset -nolisten tcp -novtswitch -sharevts vt1 &\n"
+            "XPID=$!\n"
+            "trap 'kill $XPID 2>/dev/null; exit 0' TERM INT\n"
+            "i=0\n"
+            "while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 50 ]; do\n"
+            "  sleep 0.1\n"
+            "  i=$((i + 1))\n"
+            "done\n"
+            "/system/bin/psp_webkit \"$URL\"\n"
+            "kill $XPID 2>/dev/null\n"
+            "wait $XPID 2>/dev/null\n"
+        )
+    os.chmod(sh_path, 0o755)
+
+
+def install_wifi_tools():
+    """iw + wpa_supplicant (Alpine armv7, in the sysroot via
+    tools/make_sysroot.py iw wpa_supplicant) and their shared libraries."""
+    bindir = os.path.join(STAGE_SYS, "bin")
+    lib = os.path.join(STAGE_SYS, "lib")
+    todo, seen = [], set()
+    for rel in ("usr/sbin/iw", "sbin/wpa_supplicant", "sbin/wpa_cli",
+                "usr/sbin/dropbear", "usr/bin/scp", "bin/busybox-extras",
+                "usr/bin/curl",
+                "usr/bin/bluetoothctl", "usr/bin/hciconfig", "usr/bin/hcitool",
+                "usr/lib/bluetooth/bluetoothd", "usr/lib/bluetooth/obexd",
+                "usr/bin/dbus-daemon", "usr/bin/bluealsa", "usr/bin/bluealsa-cli"):
+        src = os.path.join(SYSROOT, rel)
+        if not os.path.exists(src):
+            raise ValueError("Manca " + rel + ": python3 tools/make_sysroot.py iw wpa_supplicant dropbear dropbear-scp busybox-extras curl bluez bluez-deprecated dbus bluez-alsa bluez-alsa-utils bluez-obexd")
+        dst = os.path.join(bindir, os.path.basename(rel))
+        subprocess.run([STRIP, "--strip-unneeded", "-o", dst, src], check=True)
+        todo += elf_needed(src)
+    # ALSA BlueALSA PCM/CTL plugins (for Bluetooth A2DP headphones)
+    alsa_plug_dst = os.path.join(lib, "alsa-lib")
+    os.makedirs(alsa_plug_dst, exist_ok=True)
+    for fn in ("libasound_module_pcm_bluealsa.so", "libasound_module_ctl_bluealsa.so"):
+        src = os.path.join(SYSROOT, "usr/lib/alsa-lib", fn)
+        if os.path.exists(src):
+            dst = os.path.join(alsa_plug_dst, fn)
+            subprocess.run([STRIP, "--strip-unneeded", "-o", dst, src], check=True)
+            todo += elf_needed(src)
+    # Minimal root-friendly D-Bus system.conf for bluetoothd + bluealsa + obexd
+    dbus_dir = os.path.join(STAGE_SYS, "etc/dbus-1")
+    os.makedirs(dbus_dir, exist_ok=True)
+    with open(os.path.join(dbus_dir, "system.conf"), "w") as f:
+        f.write(
+            '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"\n'
+            ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
+            '<busconfig>\n'
+            '  <type>system</type>\n'
+            '  <listen>unix:path=/var/run/dbus/system_bus_socket</listen>\n'
+            '  <policy context="default">\n'
+            '    <allow send_destination="*" eavesdrop="true"/>\n'
+            '    <allow eavesdrop="true"/>\n'
+            '    <allow own="*"/>\n'
+            '  </policy>\n'
+            '</busconfig>\n'
+        )
+    while todo:
+        name = todo.pop()
+        if name in seen or name.startswith("libc.musl") or name.startswith("ld-musl"):
+            continue
+        seen.add(name)
+        dst = os.path.join(lib, name)
+        if os.path.exists(dst):
+            continue
+        for d in (os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
+            src = os.path.join(d, name)
+            if os.path.exists(src):
+                real = os.path.realpath(src)
+                subprocess.run([STRIP, "--strip-unneeded", "-o", dst, real], check=True)
+                todo += elf_needed(real)
+                break
+        else:
+            raise ValueError("Libreria armv7 mancante nel sysroot: " + name)
+
+
+def write_android_sparse(raw_path, image_path):
+    block_size = 4096
+    size = os.path.getsize(raw_path)
+    if not size or size % block_size:
+        raise ValueError("Dimensione ext4 non allineata per Android sparse")
+    blocks = size // block_size
+    with open(raw_path, "rb") as raw, open(image_path, "wb") as image:
+        image.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12,
+                                block_size, blocks, 1, 0))
+        image.write(struct.pack("<2H2I", 0xCAC1, 0, blocks, size + 12))
+        shutil.copyfileobj(raw, image)
+
+
+# USRDATA (mmcblk0p8) as the PSP "memory stick": FAT32 like a Memory Stick or
+# the PSP Go system storage, so it is ready at first boot and Windows reads it
+# over USB. Size from the scatter, NOT from Linux: the 6.18 kernel extends p8
+# to the end of the eMMC, over the reserved BMTPOOL (last 0x1500000 bytes).
+USRDATA_BYTES = 0x35EB00000
+USRDATA_DIRS = ["ISO", "PSP", "PSP/GAME", "PSP/SAVEDATA", "MUSIC", "PICTURE", "VIDEO"]
+
+
+def write_sparse_fat(raw_path, image_path):
+    """Android sparse image: every 4 KiB block up to the last non-zero one is
+    RAW (so FAT tables and all directory clusters, zeros included, are really
+    written), the free data area after it is DONT_CARE. ~15 MB instead of
+    13.5 GB; old Android data left in DONT_CARE blocks is unreferenced free
+    space for FAT."""
+    bs = 4096
+    size = os.path.getsize(raw_path)
+    blocks = size // bs
+    last = 0
+    with open(raw_path, "rb") as raw:
+        for i in range(blocks):
+            if raw.read(bs).strip(b"\0"):
+                last = i
+    used = last + 1
+    with open(raw_path, "rb") as raw, open(image_path, "wb") as img:
+        chunks = 1 + (1 if used < blocks else 0)
+        img.write(struct.pack("<I4H4I", 0xED26FF3A, 1, 0, 28, 12, bs, blocks, chunks, 0))
+        img.write(struct.pack("<2H2I", 0xCAC1, 0, used, 12 + used * bs))
+        left = used * bs
+        while left:
+            buf = raw.read(min(left, 1 << 20))
+            img.write(buf)
+            left -= len(buf)
+        if used < blocks:
+            img.write(struct.pack("<2H2I", 0xCAC3, 0, blocks - used, 12))
+    return used
+
+
+def build_usrdata():
+    raw = os.path.join(ROOT, "work/usrdata-fat32.raw")
+    img = os.path.join(RELEASE, "usrdata-pspphone.img")
+    if os.path.exists(raw):
+        os.remove(raw)
+    with open(raw, "wb") as f:
+        f.truncate(USRDATA_BYTES)
+    # Same parameters as the phone's "FORMATTA FAT32" (busybox mkfs.vfat).
+    subprocess.run(["/usr/sbin/mkfs.fat", "-F", "32", "-n", "PSP", "-S", "512", "-s", "16", raw],
+                   check=True, stdout=subprocess.DEVNULL)
+    for d in USRDATA_DIRS:
+        subprocess.run(["mmd", "-i", raw, "::/" + d], check=True)
+    subprocess.run(["/usr/sbin/fsck.fat", "-n", raw], check=True, stdout=subprocess.DEVNULL)
+    used = write_sparse_fat(raw, img)
+    os.remove(raw)
+    print(f"  USRDATA  (FAT32 {USRDATA_BYTES >> 20} MiB) -> {img} ({os.path.getsize(img)} bytes, {used} blocchi scritti)")
+
+
 def main():
     os.makedirs(RELEASE, exist_ok=True)
     # Fresh checkout: the initramfs tree is generated here.
     for d in ("dev", "proc", "sys", "lib/firmware", "PSP/GAME"):
         os.makedirs(os.path.join(INITRAMFS, d), exist_ok=True)
+    # The MediaTek Wi-Fi driver reads its NVRAM (MAC, TX power) from the Android
+    # path /data/nvram/APCFG/APRDEB/WIFI: keep it on /persist (device data, never in the image).
+    data_link = os.path.join(INITRAMFS, "data")
+    if os.path.lexists(data_link) and not os.path.islink(data_link):
+        raise ValueError("initramfs/data esiste e non e' un link")
+    if not os.path.lexists(data_link):
+        os.symlink("/persist/data", data_link)
     pong_src = os.path.join(ROOT, "sdk/examples/pong78/EBOOT.PBPX")
     if os.path.exists(pong_src):
         shutil.copy2(pong_src, os.path.join(INITRAMFS, "PSP/GAME/PONG78.PBPX"))
@@ -166,6 +565,12 @@ def main():
             f.write(marker.ljust(65536, b" "))
         subprocess.run(["genisoimage", "-quiet", "-V", "PSPDIAG", "-o",
                         os.path.join(INITRAMFS, "diag.iso"), tmp], check=True)
+
+    # Linux USB mass storage requires an emulated CD track of at least 300 sectors.
+    diag_iso = os.path.join(INITRAMFS, "diag.iso")
+    minimum_cd_size = 300 * 2048
+    if os.path.getsize(diag_iso) < minimum_cd_size:
+        os.truncate(diag_iso, minimum_cd_size)
 
     sounds = os.path.join(INITRAMFS, "suoni")
     os.makedirs(sounds, exist_ok=True)
@@ -189,14 +594,44 @@ def main():
         f"-Wl,--build-id=none -e _start -I{ROOT}/ui {ROOT}/ui/xmb_fb.c -o {ui_bin}"
     )
 
+    install_busybox()
+
     # 2. Build /system staging directory (for ANDROID partition, /dev/mmcblk0p5, 800 MiB max)
     if os.path.exists(STAGE_SYS): shutil.rmtree(STAGE_SYS)
     for d in ["bin", "etc", "lib/firmware", "lib/modules", "share/games", "share/themes", "share/sounds"]:
         os.makedirs(os.path.join(STAGE_SYS, d), exist_ok=True)
 
     shutil.copy2(ui_bin, os.path.join(STAGE_SYS, "bin/psp_ui"))
+    # Compile MD1 CCCI FS NVRAM daemon (/system/bin/md1_fsd)
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -fuse-ld=/usr/lib/llvm-15/bin/ld.lld "
+        f"-no-pie {ROOT}/tools/md1_fsd.c -o {os.path.join(STAGE_SYS, 'bin/md1_fsd')}"
+    )
+    # Compile Official PSP Music & Video Player (/bin/psp_media in initramfs + /system/bin/psp_media)
+    os.makedirs(os.path.join(INITRAMFS, "bin"), exist_ok=True)
+    psp_media_out = os.path.join(INITRAMFS, "bin/psp_media")
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -static -fuse-ld=/usr/lib/llvm-15/bin/ld.lld "
+        f"{ROOT}/tools/psp_media.c -lm -o {psp_media_out}"
+    )
+    shutil.copy2(psp_media_out, os.path.join(STAGE_SYS, "bin/psp_media"))
+    # Compile PSP Camera app (/bin/psp_camera in initramfs + /system/bin/psp_camera)
+    psp_cam_out = os.path.join(INITRAMFS, "bin/psp_camera")
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -static -fuse-ld=/usr/lib/llvm-15/bin/ld.lld "
+        f"{ROOT}/tools/psp_camera.c -o {psp_cam_out}"
+    )
+    shutil.copy2(psp_cam_out, os.path.join(STAGE_SYS, "bin/psp_camera"))
     install_md1_firmware()
     install_ppsspp()
+    install_wifi_tools()
+    install_webkit_browser()
+    ca_src = os.path.join(SYSROOT, "etc/ssl/certs/ca-certificates.crt")
+    if os.path.exists(ca_src):
+        shutil.copy2(ca_src, os.path.join(STAGE_SYS, "etc/ca-certificates.crt"))
     # Linux firmware_class searches /lib/firmware after /system is mounted.
     md1_link = os.path.join(INITRAMFS, "lib/firmware/modem_1_wg_n.img")
     md1_target = "/system/lib/firmware/modem_1_wg_n.img"
@@ -207,7 +642,8 @@ def main():
     wlan_ko = os.path.join(ROOT, "drivers/mt6592-wlan-618/wlan_mt.ko")
     if os.path.exists(wlan_ko):
         shutil.copy2(wlan_ko, os.path.join(STAGE_SYS, "lib/modules/wlan_mt.ko"))
-    for fw in ["WIFI_RAM_CODE", "WMT_SOC.cfg"]:
+    for fw in ["WIFI_RAM_CODE_MT6582", "WMT_SOC.cfg",
+               "mt6572_82_patch_e1_0_hdr.bin", "mt6572_82_patch_e1_1_hdr.bin"]:  # CONNSYS ROM patches (WMT)
         src = os.path.join(ROOT, "work/much-system/etc/firmware", fw)
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(STAGE_SYS, "lib/firmware", fw))
@@ -223,7 +659,10 @@ def main():
     size_mb = max(32, used * 5 // 4 + 16)  # ext4 overhead + room
     if size_mb > 800:
         raise ValueError(f"/system troppo grande: {size_mb} MiB > 800 MiB")
-    run(f"truncate -s {size_mb}M {sys_img} && /usr/sbin/mkfs.ext4 -q -F -L PSP_SYSTEM -d {STAGE_SYS} {sys_img}")
+    with tempfile.TemporaryDirectory() as tmp:
+        raw_system = os.path.join(tmp, "system.ext4")
+        run(f"truncate -s {size_mb}M {raw_system} && /usr/sbin/mkfs.ext4 -q -F -L PSP_SYSTEM -d {STAGE_SYS} {raw_system}")
+        write_android_sparse(raw_system, sys_img)
 
     # 3. Build /persist staging directory (for APP partition, /dev/mmcblk0p6, 200 MiB max)
     if os.path.exists(STAGE_PER): shutil.rmtree(STAGE_PER)
@@ -236,6 +675,8 @@ def main():
     per_img = os.path.join(RELEASE, "persist-pspphone.img")
     if os.path.exists(per_img): os.remove(per_img)
     run(f"truncate -s 16M {per_img} && /usr/sbin/mkfs.ext4 -q -F -L PSP_PERSIST -d {STAGE_PER} {per_img}")
+
+    build_usrdata()
 
     # 4. Build boot-pspphone.img (for BOOTIMG, 10 MiB max)
     cpio = subprocess.check_output(f"cd {INITRAMFS} && find . | sort | cpio -o -H newc --quiet", shell=True)

@@ -337,6 +337,9 @@ static remove_card pfWlanRemove = NULL;
 
 /* DMA operator */
 static GL_HIF_DMA_OPS_T *pfWlanDmaOps = NULL;
+static int wlan_pdma = 0;	/* PIO: the mode verified on the phone; PDMA = 1 still to be tested */
+module_param(wlan_pdma, int, 0444);
+MODULE_PARM_DESC(wlan_pdma, "use AP PDMA for the HIF data ports (0 = PIO)");
 
 static BOOLEAN WlanDmaFatalErr = 0;
 
@@ -358,9 +361,16 @@ static struct miscdevice MtkAhbDriver = {
 };
 #else
 
+static const struct of_device_id mt6592_wifi_of_match[] = {
+	{ .compatible = "mediatek,mt6592-wifi" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, mt6592_wifi_of_match);
+
 struct platform_driver MtkPltmAhbDriver = {
 	.driver = {
 		.name = "mt-wifi",
+		.of_match_table = mt6592_wifi_of_match,
 		.owner = THIS_MODULE,
 	},
 	.probe = HifAhbPltmProbe,
@@ -690,7 +700,9 @@ glSetHifInfo (
 //    if (HifInfo->ChipID == MTK_CHIP_ID_6572)
 //        HifPdmaInit(HifInfo);
 //    else if (HifInfo->ChipID == MTK_CHIP_ID_6582)
+    if (wlan_pdma)
         HifPdmaInit(HifInfo);
+    printk(KERN_INFO "mt6592-wlan: HIF %s mode, chip id %#x\n", wlan_pdma ? "PDMA" : "PIO", HifInfo->ChipID);
 
     pfWlanDmaOps = HifInfo->DmaOps;
 #endif /* CONF_MTK_AHB_DMA */
@@ -1051,6 +1063,28 @@ kalDevRegWrite (
 } /* end of kalDevRegWrite() */
 
 
+/* Linux 6.18 refuses dma_map_single() on vmalloc memory (the 3.4 kernel
+ * silently mapped garbage): the firmware download buffers come from
+ * kalMemAlloc(VIR_MEM_TYPE) = vmalloc and caused "rejecting DMA map of
+ * vmalloc memory" + Oops in arch_sync_dma_for_cpu on the phone. Such
+ * transfers go through one kmalloc bounce buffer per direction. */
+static PUINT_8 HifBounceRx, HifBounceTx;
+extern void __iomem *Mt6592IoTop, *Mt6592IoPeri;
+
+static PUINT_8 HifDmaBuf(PUINT_8 Buf, UINT_32 Size, PUINT_8 *Bounce)
+{
+	if (!is_vmalloc_addr(Buf) && virt_addr_valid(Buf))
+		return Buf;
+	if (!*Bounce)
+		*Bounce = kmalloc(65536, GFP_ATOMIC);
+	if (!*Bounce || Size > 65536) {
+		printk(KERN_ERR "mt6592-wlan: no DMA bounce buffer (%u bytes)\n", Size);
+		return NULL;
+	}
+	return *Bounce;
+}
+
+
 /*----------------------------------------------------------------------------*/
 /*!
 * \brief Read device I/O port
@@ -1136,6 +1170,7 @@ kalDevPortRead (
 #ifdef MTK_DMA_BUF_MEMCPY_SUP
         VOID *DmaVBuf = NULL, *DmaPBuf = NULL;
 #endif /* MTK_DMA_BUF_MEMCPY_SUP */
+        PUINT_8 DmaBuf = Buf;
 
         /* config DMA, Port = MCR_WRDR0 or MCR_WRDR1 */
         DmaConf.Count = Size;
@@ -1174,7 +1209,10 @@ kalDevPortRead (
         */
         /* DMA_FROM_DEVICE invalidated (without writeback) the cache */
         /* TODO: if dst_off was not cacheline aligned? */
-        DmaConf.Dst = dma_map_single(HifInfo->Dev, Buf, Size, DMA_FROM_DEVICE);
+        DmaBuf = HifDmaBuf(Buf, Size, &HifBounceRx);
+        if (DmaBuf == NULL)
+            return FALSE;
+        DmaConf.Dst = dma_map_single(HifInfo->Dev, DmaBuf, Size, DMA_FROM_DEVICE);
 #endif /* MTK_DMA_BUF_MEMCPY_SUP */
 
         /* start to read data */
@@ -1250,18 +1288,18 @@ LabelErr:
                     /* HIF clock & CONNSYS is powered on but own fails */
                     /* for the case we just printk kernel error message */
                     printk("<WLANRXERR><vend_samp.lin> 0x%x 0x%x 0x%x\n",
-                        *(volatile unsigned int *)0xF0000024,
+                        (Mt6592IoTop ? readl(Mt6592IoTop + 0x24) : 0),
                         (UINT32)RegValChip, (UINT32)RegValLP);
                     return TRUE;
                 }
                 printk("<WLANRXERR><vend_samp.lin> 0x%x 0x%x 0x%x\n",
-                    *(volatile unsigned int *)0xF0000024,
+                    (Mt6592IoTop ? readl(Mt6592IoTop + 0x24) : 0),
                     (UINT32)RegValChip, (UINT32)RegValLP);
 
 #if 0
                 mtk_wcn_wmt_assert();
                 sprintf(AeeBuffer, "<WLANRXERR><vend_samp.lin> 0x%x 0x%x 0x%x",
-                        *(volatile unsigned int *)0xF0000024,
+                        (Mt6592IoTop ? readl(Mt6592IoTop + 0x24) : 0),
                         (UINT32)RegValChip, (UINT32)RegValLP);
                 kalSendAeeWarning(AeeBuffer, "", "");
 
@@ -1314,6 +1352,8 @@ LabelErr:
             kalMemCopy(Buf, DmaVBuf, Size);
 #else
         dma_unmap_single(HifInfo->Dev, DmaConf.Dst, Size, DMA_FROM_DEVICE);
+        if (DmaBuf != Buf)
+            memcpy(Buf, DmaBuf, Size);
 #endif /* MTK_DMA_BUF_MEMCPY_SUP */
 
         HIF_DBG(("[WiFi/HIF] DMA RX OK!\n"));
@@ -1432,6 +1472,7 @@ kalDevPortWrite (
 #ifdef MTK_DMA_BUF_MEMCPY_SUP
         VOID *DmaVBuf = NULL, *DmaPBuf = NULL;
 #endif /* MTK_DMA_BUF_MEMCPY_SUP */
+        PUINT_8 DmaBuf = Buf;
 
         /* config GDMA */
         HIF_DBG_TX(("[WiFi/HIF/DMA] Prepare to send data...\n"));
@@ -1470,7 +1511,12 @@ kalDevPortWrite (
             it, do it after dma_unmap_single(). 
         */
         /* DMA_TO_DEVICE writeback the cache */
-        DmaConf.Src = dma_map_single(HifInfo->Dev, Buf, Size, DMA_TO_DEVICE);
+        DmaBuf = HifDmaBuf(Buf, Size, &HifBounceTx);
+        if (DmaBuf == NULL)
+            return FALSE;
+        if (DmaBuf != Buf)
+            memcpy(DmaBuf, Buf, Size);
+        DmaConf.Src = dma_map_single(HifInfo->Dev, DmaBuf, Size, DMA_TO_DEVICE);
 #endif /* MTK_DMA_BUF_MEMCPY_SUP */
 
         /* start to write */
@@ -1557,17 +1603,17 @@ LabelErr:
                     /* HIF clock & CONNSYS is powered on but own fails */
                     /* for the case we just printk kernel error message */
                     printk("<WLANTXERR><vend_samp.lin> 0x%x 0x%x 0x%x\n",
-                        *(volatile unsigned int *)0xF0000024,
+                        (Mt6592IoTop ? readl(Mt6592IoTop + 0x24) : 0),
                         (UINT32)RegValChip, (UINT32)RegValLP);
                     return TRUE;
                 }
                 printk("<WLANTXERR><vend_samp.lin> 0x%x 0x%x 0x%x\n",
-                    *(volatile unsigned int *)0xF0000024,
+                    (Mt6592IoTop ? readl(Mt6592IoTop + 0x24) : 0),
                     (UINT32)RegValChip, (UINT32)RegValLP);
 #if 0
                 mtk_wcn_wmt_assert();
                 sprintf(AeeBuffer, "<WLANTXERR><vend_samp.lin> 0x%x 0x%x 0x%x",
-                        *(volatile unsigned int *)0xF0000024,
+                        (Mt6592IoTop ? readl(Mt6592IoTop + 0x24) : 0),
                         (UINT32)RegValChip, (UINT32)RegValLP);
                 kalSendAeeWarning(AeeBuffer, "", "");
 #endif
@@ -2120,7 +2166,7 @@ HifAhbPltmProbe(
     WmtCb.wlan_remove_cb = HifAhbRemove;
     WmtCb.wlan_bus_cnt_get_cb = HifAhbBusCntGet;
     WmtCb.wlan_bus_cnt_clr_cb = HifAhbBusCntClr;
-    mtk_wcn_wmt_wlan_reg(&WmtCb);
+    return mtk_wcn_wmt_wlan_reg(&WmtCb);
 }
 #endif /* MTK_WCN_SINGLE_MODULE */
     return 0;

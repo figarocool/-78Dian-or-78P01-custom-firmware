@@ -105,7 +105,9 @@ static void net_write_file(const char *path, const char *s) {
 
 /* Bring up USB Ethernet Gadget (usb0 CDC-ECM) via configfs so PC/Linux/Mac sees a real NIC */
 static void net_enable_usb_eth(void) {
-    if (net_usb_eth_on || diag_active) return;
+    /* The composite gadget (serial shell + disks) owns the UDC from boot;
+     * configfs refuses new functions on a bound gadget, so no USB Ethernet. */
+    if (net_usb_eth_on || diag_active || usb_gadget_bound) return;
     sc5(21, (long)"configfs", (long)"/sys/kernel/config", (long)"configfs", 0, 0);
     sc3(39, (long)"/sys/kernel/config/usb_gadget/g1", 0755, 0);
     net_write_file("/sys/kernel/config/usb_gadget/g1/idVendor",  "0x054c");
@@ -114,7 +116,7 @@ static void net_enable_usb_eth(void) {
     sc3(39, (long)"/sys/kernel/config/usb_gadget/g1/configs/c.1", 0755, 0);
     sc3(83, (long)"/sys/kernel/config/usb_gadget/g1/functions/ecm.usb0",
             (long)"/sys/kernel/config/usb_gadget/g1/configs/c.1/ecm.usb0", 0);
-    net_write_file("/sys/kernel/config/usb_gadget/g1/UDC", "musb-hdrc.0.auto");
+    { char udc[64]; find_first_udc(udc, sizeof(udc)); if (udc[0]) net_write_file("/sys/kernel/config/usb_gadget/g1/UDC", udc); }
     sleep_ms(120);
     net_usb_eth_on = 1;
 }

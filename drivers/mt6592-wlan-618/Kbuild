@@ -44,7 +44,8 @@ OS_OBJS := \
 	$(OS_DIR)gl_rst.o \
 	$(OS_DIR)gl_cfg80211.o \
 	$(OS_DIR)platform.o \
-	$(OS_DIR)mt6592_wmt_bridge.o
+	$(OS_DIR)mt6592_wmt_bridge.o \
+	$(OS_DIR)mt6592_wmt_min.o
 
 MGMT_OBJS := \
 	$(MGMT_DIR)ais_fsm.o \

@@ -1,130 +1,3 @@
---- a/drivers/misc/Makefile
-+++ b/drivers/misc/Makefile
-@@ -75,3 +75,4 @@
- obj-y				+= keba/
- obj-y				+= amd-sbi/
- obj-$(CONFIG_MISC_RP1)		+= rp1/
-+obj-y += mt6592_platform_subsys.o
---- a/drivers/gpu/drm/drm_fbdev_shmem.c
-+++ b/drivers/gpu/drm/drm_fbdev_shmem.c
-@@ -188,7 +188,7 @@
- 	info->fix.smem_len = info->screen_size;
- 
- 	/* deferred I/O */
--	fb_helper->fbdefio.delay = HZ / 20;
-+	fb_helper->fbdefio.delay = DIV_ROUND_UP(HZ, 60); /* 78P01: UI draws through fbdev */
- 	fb_helper->fbdefio.get_page = drm_fbdev_shmem_get_page;
- 	fb_helper->fbdefio.deferred_io = drm_fb_helper_deferred_io;
- 
---- a/drivers/mmc/host/mtk-sd.c
-+++ b/drivers/mmc/host/mtk-sd.c
-@@ -1659,9 +1659,9 @@
- 
- 		/* Apply different pinctrl settings for different signal voltage */
- 		if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180)
--			pinctrl_select_state(host->pinctrl, host->pins_uhs);
-+			if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
- 		else
--			pinctrl_select_state(host->pinctrl, host->pins_default);
-+			if (host->pinctrl && host->pins_default) pinctrl_select_state(host->pinctrl, host->pins_default);
- 	}
- 	return 0;
- }
-@@ -1731,7 +1731,7 @@
- 			 * Since the current pinstate is pins_uhs, to ensure pinctrl select take
- 			 * affect successfully, we change the pinstate to pins_eint firstly.
- 			 */
--			pinctrl_select_state(host->pinctrl, host->pins_eint);
-+			if (host->pinctrl && host->pins_eint) pinctrl_select_state(host->pinctrl, host->pins_eint);
- 			ret = dev_pm_set_dedicated_wake_irq_reverse(host->dev, host->eint_irq);
- 
- 			if (ret) {
-@@ -1742,7 +1742,7 @@
- 				dev_dbg(host->dev, "SDIO eint irq: %d!\n", host->eint_irq);
- 			}
- 
--			pinctrl_select_state(host->pinctrl, host->pins_uhs);
-+			if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
- 		} else {
- 			dev_pm_clear_wake_irq(host->dev);
- 		}
-@@ -3017,20 +3017,18 @@
- 		return host->irq;
- 
- 	host->pinctrl = devm_pinctrl_get(&pdev->dev);
--	if (IS_ERR(host->pinctrl))
--		return dev_err_probe(&pdev->dev, PTR_ERR(host->pinctrl),
--				     "Cannot find pinctrl");
--
--	host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
--	if (IS_ERR(host->pins_default)) {
--		dev_err(&pdev->dev, "Cannot find pinctrl default!\n");
--		return PTR_ERR(host->pins_default);
--	}
--
--	host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
--	if (IS_ERR(host->pins_uhs)) {
--		dev_err(&pdev->dev, "Cannot find pinctrl uhs!\n");
--		return PTR_ERR(host->pins_uhs);
-+	if (IS_ERR(host->pinctrl)) {
-+		dev_warn(&pdev->dev, "No pinctrl node, using bootloader pinmux\n");
-+		host->pinctrl = NULL;
-+		host->pins_default = NULL;
-+		host->pins_uhs = NULL;
-+	} else {
-+		host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
-+		if (IS_ERR(host->pins_default))
-+			host->pins_default = NULL;
-+		host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
-+		if (IS_ERR(host->pins_uhs))
-+			host->pins_uhs = NULL;
- 	}
- 
- 	/* Support for SDIO eint irq ? */
-@@ -3291,7 +3289,7 @@
- 	if (sdio_irq_claimed(mmc)) {
- 		if (host->pins_eint) {
- 			disable_irq(host->irq);
--			pinctrl_select_state(host->pinctrl, host->pins_eint);
-+			if (host->pinctrl && host->pins_eint) pinctrl_select_state(host->pinctrl, host->pins_eint);
- 		}
- 
- 		__msdc_enable_sdio_irq(host, 0);
-@@ -3313,7 +3311,7 @@
- 	msdc_restore_reg(host);
- 
- 	if (sdio_irq_claimed(mmc) && host->pins_eint) {
--		pinctrl_select_state(host->pinctrl, host->pins_uhs);
-+		if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
- 		enable_irq(host->irq);
- 	}
- 
---- a/sound/arm/Kconfig
-+++ b/sound/arm/Kconfig
-@@ -12,6 +12,15 @@
- 
- if SND_ARM
- 
-+config SND_MT6592_AFE
-+	tristate "MUCH 78P01 MT6592 AFE + MT6322 codec"
-+	depends on ARM && OF
-+	select SND_PCM
-+	help
-+	  Playback for the MUCH Snail 78P01: MT6592 AFE (DL1 in SRAM, DL2 in
-+	  DRAM, mixed in hardware), MT6322 codec over PMIC_WRAP and the
-+	  external speaker amplifier on GPIO 119.
-+
- config SND_ARMAACI
- 	tristate "ARM PrimeCell PL041 AC Link support"
- 	depends on ARM_AMBA
---- a/sound/arm/Makefile
-+++ b/sound/arm/Makefile
-@@ -12,3 +12,5 @@
- 
- obj-$(CONFIG_SND_PXA2XX_AC97)	+= snd-pxa2xx-ac97.o
- snd-pxa2xx-ac97-y		:= pxa2xx-ac97.o
-+
-+obj-$(CONFIG_SND_MT6592_AFE)	+= mt6592-afe.o
 --- a/arch/arm/boot/compressed/atags_to_fdt.c
 +++ b/arch/arm/boot/compressed/atags_to_fdt.c
 @@ -201,6 +201,14 @@
@@ -142,9 +15,2150 @@
  		} else if (atag->hdr.tag == ATAG_SERIAL) {
  			char serno[16+2];
  			hex_str(serno, atag->u.serialnr.high);
+--- a/arch/arm/boot/dts/mediatek/mt6592.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6592.dtsi
+@@ -38,25 +38,25 @@
+ 			compatible = "arm,cortex-a7";
+ 			reg = <0x3>;
+ 		};
+-		cpu@4 {
++		cpu@100 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a7";
+-			reg = <0x4>;
++			reg = <0x100>;
+ 		};
+-		cpu@5 {
++		cpu@101 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a7";
+-			reg = <0x5>;
++			reg = <0x101>;
+ 		};
+-		cpu@6 {
++		cpu@102 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a7";
+-			reg = <0x6>;
++			reg = <0x102>;
+ 		};
+-		cpu@7 {
++		cpu@103 {
+ 			device_type = "cpu";
+ 			compatible = "arm,cortex-a7";
+-			reg = <0x7>;
++			reg = <0x103>;
+ 		};
+ 	};
+ 
+--- a/arch/arm/mach-mediatek/platsmp.c
++++ b/arch/arm/mach-mediatek/platsmp.c
+@@ -6,6 +6,7 @@
+  * Author: Shunli Wang <shunli.wang@mediatek.com>
+  *         Yingjoe Chen <yingjoe.chen@mediatek.com>
+  */
++#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/memblock.h>
+ #include <linux/of.h>
+@@ -41,6 +42,12 @@
+ 	{ 0x38, 0x3c, 0x40 },
+ };
+ 
++static const struct mtk_smp_boot_info mtk_mt6592_boot = {
++	0x10202000, 0x34,
++	{ 0x534c4131, 0x4c415332, 0x41534c33, 0x534c4134, 0x4c415335, 0x41534c36, 0x534c4137 },
++	{ 0x38, 0x38, 0x38, 0x3c, 0x3c, 0x3c, 0x3c },
++};
++
+ static const struct mtk_smp_boot_info mtk_mt7623_boot = {
+ 	0x10202000, 0x34,
+ 	{ 0x534c4131, 0x4c415332, 0x41534c33 },
+@@ -57,6 +64,7 @@
+ static const struct of_device_id mtk_smp_boot_infos[] __initconst = {
+ 	{ .compatible   = "mediatek,mt6572", .data = &mtk_mt6572_boot },
+ 	{ .compatible   = "mediatek,mt6589", .data = &mtk_mt6589_boot },
++	{ .compatible   = "mediatek,mt6592", .data = &mtk_mt6592_boot },
+ 	{ .compatible   = "mediatek,mt7623", .data = &mtk_mt7623_boot },
+ 	{ .compatible   = "mediatek,mt7629", .data = &mtk_mt7623_boot },
+ 	{},
+@@ -65,6 +73,74 @@
+ static void __iomem *mtk_smp_base;
+ static const struct mtk_smp_boot_info *mtk_smp_info;
+ 
++static void __iomem *mtk_spm_base;
++static void __iomem *mtk_infra_base;
++
++static void mt6592_power_on_mp1_cpu(unsigned int cpu)
++{
++	u32 pwr_con = 0x2A0u + (cpu - 4u) * 4u;
++	u32 l1_pdn  = 0x2C0u + (cpu - 4u) * 4u;
++	u32 fc_bit  = BIT(19u - (cpu - 4u));
++	int t;
++
++	if (!mtk_spm_base)
++		return;
++	writel_relaxed(0x0B160001u, mtk_spm_base + 0x0000);
++	if (mtk_infra_base)
++		writel_relaxed(__pa_symbol(secondary_startup_arm), mtk_infra_base + 0x0800);
++
++	/* Power on Cluster 1 (MP1_CPU) if currently off */
++	if (!(readl_relaxed(mtk_spm_base + 0x060C) & BIT(15))) {
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) | BIT(2), mtk_spm_base + 0x02B0);
++		udelay(1);
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) | BIT(3), mtk_spm_base + 0x02B0);
++		for (t = 0; t < 1000; t++) {
++			if ((readl_relaxed(mtk_spm_base + 0x060C) & BIT(15)) &&
++			    (readl_relaxed(mtk_spm_base + 0x0610) & BIT(15)))
++				break;
++			udelay(5);
++		}
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) & ~BIT(4), mtk_spm_base + 0x02B0);
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02D0) & ~BIT(0), mtk_spm_base + 0x02D0);
++		for (t = 0; t < 1000; t++) {
++			if (!(readl_relaxed(mtk_spm_base + 0x02D0) & BIT(8)))
++				break;
++			udelay(5);
++		}
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02D4) | BIT(0), mtk_spm_base + 0x02D4);
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) | BIT(6), mtk_spm_base + 0x02B0);
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) & ~BIT(5), mtk_spm_base + 0x02B0);
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) & ~BIT(1), mtk_spm_base + 0x02B0);
++		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) | BIT(0), mtk_spm_base + 0x02B0);
++		wmb();
++	}
++
++	/* Power on MP1 core (CPU4..CPU7) if currently off */
++	if (!(readl_relaxed(mtk_spm_base + 0x060C) & fc_bit)) {
++		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) | BIT(2), mtk_spm_base + pwr_con);
++		udelay(1);
++		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) | BIT(3), mtk_spm_base + pwr_con);
++		for (t = 0; t < 1000; t++) {
++			if ((readl_relaxed(mtk_spm_base + 0x060C) & fc_bit) &&
++			    (readl_relaxed(mtk_spm_base + 0x0610) & fc_bit))
++				break;
++			udelay(5);
++		}
++		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) & ~BIT(4), mtk_spm_base + pwr_con);
++		writel_relaxed(readl_relaxed(mtk_spm_base + l1_pdn) & ~BIT(0), mtk_spm_base + l1_pdn);
++		for (t = 0; t < 1000; t++) {
++			if (!(readl_relaxed(mtk_spm_base + l1_pdn) & BIT(8)))
++				break;
++			udelay(5);
++		}
++		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) | BIT(6), mtk_spm_base + pwr_con);
++		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) & ~BIT(5), mtk_spm_base + pwr_con);
++		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) & ~BIT(1), mtk_spm_base + pwr_con);
++		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) | BIT(0), mtk_spm_base + pwr_con);
++		wmb();
++	}
++}
++
+ static int mtk_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ {
+ 	if (!mtk_smp_base)
+@@ -72,6 +148,9 @@
+ 
+ 	if (!mtk_smp_info->core_keys[cpu-1])
+ 		return -EINVAL;
++
++	if (mtk_smp_info == &mtk_mt6592_boot && cpu >= 4)
++		mt6592_power_on_mp1_cpu(cpu);
+ 
+ 	writel_relaxed(mtk_smp_info->core_keys[cpu-1],
+ 		mtk_smp_base + mtk_smp_info->core_regs[cpu-1]);
+@@ -125,6 +204,10 @@
+ 	 */
+ 	writel_relaxed(__pa_symbol(secondary_startup_arm),
+ 			mtk_smp_base + mtk_smp_info->jump_reg);
++	if (mtk_smp_info == &mtk_mt6592_boot) {
++		mtk_spm_base = ioremap(0x10006000, 0x1000);
++		mtk_infra_base = ioremap(0x10001000, 0x1000);
++	}
+ }
+ 
+ static void __init mtk_tz_smp_prepare_cpus(unsigned int max_cpus)
+--- a/drivers/gpu/drm/drm_fbdev_shmem.c
++++ b/drivers/gpu/drm/drm_fbdev_shmem.c
+@@ -188,7 +188,7 @@
+ 	info->fix.smem_len = info->screen_size;
+ 
+ 	/* deferred I/O */
+-	fb_helper->fbdefio.delay = HZ / 20;
++	fb_helper->fbdefio.delay = DIV_ROUND_UP(HZ, 60); /* 78P01: UI draws through fbdev */
+ 	fb_helper->fbdefio.get_page = drm_fbdev_shmem_get_page;
+ 	fb_helper->fbdefio.deferred_io = drm_fb_helper_deferred_io;
+ 
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -75,3 +75,6 @@
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-y += mt6592_platform_subsys.o
++obj-y += mt6592_md1.o
++obj-y += mt6592_cam.o
+--- /dev/null
++++ b/drivers/misc/mt6592_cam.c
+@@ -0,0 +1,458 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * mt6592_cam.c - Open-source Linux 6.18 MT6592 Camera Driver for MUCH Snail 78P01
++ *
++ * Hardware verified from live stock Android dump:
++ *   - Main Back Sensor : OmniVision OV8858 (8MP MIPI RAW, I2C-1 @ 0x21, ID 0x8858)
++ *                        CMRST=GPIO 9 (1), CMPDN=GPIO 10 (1), CMMCLK=GPIO 120 (MODE 1)
++ *   - Sub Front Sensor : GalaxyCore GC2235 (2MP, I2C-1 @ 0x3C, ID 0x2235)
++ *                        CMRST=GPIO 16 (1), CMPDN=GPIO 18 (0)
++ *   - PMIC MT6322 LDOs : VCAM_IO(0x055E b14), VCAMA(0x0408 b15, 0x0412=2.8V),
++ *                        VCAMD(0x055A b14, 0x055C=1.2V), VCAM_AF(0x0536 b15, 0x0538=2.8V)
++ *   - ISP / SENINF / MIPI_RX_ANA: 0x15000000 / 0x15008000 / 0x10206000
++ */
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/io.h>
++#include <linux/delay.h>
++#include <linux/miscdevice.h>
++#include <linux/fs.h>
++#include <linux/uaccess.h>
++#include <linux/mutex.h>
++#include <linux/i2c.h>
++#include <linux/dma-mapping.h>
++#include <linux/slab.h>
++
++#include "ov8858_stock_regs.h"
++
++extern int mt6592_pmic_rmw(u16 reg, u16 mask, u16 val);
++
++#define GPIO_PHYS_BASE          0x10005000u
++#define SPM_PHYS_BASE           0x10006000u
++#define SPM_POWERON_CFG         0x0000u
++#define SPM_ISP_PWR_CON         0x0238u
++#define SPM_PWR_STATUS          0x060Cu
++#define SPM_PWR_STATUS_S        0x0610u
++#define TOPCKGEN_PHYS_BASE      0x10000000u
++#define I2C1_PHYS_BASE          0x11008000u
++#define MIPI_RX_PHYS_BASE       0x10206000u
++#define CAMINF_PHYS_BASE        0x15000000u /* 0x0000: CG, 0x1000: LARB2, 0x4000: ISP, 0x8000: SENINF */
++
++#define OV8858_I2C_ADDR         0x21u /* 8-bit 0x42 >> 1 (verified from stock OV8858_read_cmos_sensor) */
++#define CAM_RAW_W               1632u
++#define CAM_RAW_H               1224u
++#define CAM_RAW_STRIDE          (CAM_RAW_W * 2u) /* 16-bit unpacked RAW10 */
++#define CAM_RAW_SIZE            (CAM_RAW_STRIDE * CAM_RAW_H)
++#define CAM_PREV_W              408u
++#define CAM_PREV_H              306u
++#define CAM_PREV_SIZE           (CAM_PREV_W * CAM_PREV_H * 2u) /* RGB565 */
++
++static DEFINE_MUTEX(cam_lock);
++static void __iomem *cam_gpio;
++static void __iomem *cam_spm;
++static void __iomem *cam_topck;
++static void __iomem *cam_i2c1;
++static void __iomem *cam_mipi;
++static void __iomem *cam_inf;
++
++static void *cam_dma_virt;
++static dma_addr_t cam_dma_phys;
++static u16 *cam_rgb_buf;
++static bool cam_streaming;
++static u16 cam_sensor_id;
++static u32 cam_frame_cnt;
++
++static void cam_gpio_mode(int pin, int mode)
++{
++	u32 off = 0x0C00u + (pin / 5) * 0x10u;
++	u32 shift = (pin % 5) * 3;
++	u16 m;
++
++	if (!cam_gpio)
++		return;
++	m = readw(cam_gpio + off);
++	m = (m & ~(7u << shift)) | ((u32)(mode & 7) << shift);
++	writew(m, cam_gpio + off);
++}
++
++static void cam_gpio_out(int pin, int val)
++{
++	u32 bank = pin >> 4;
++	u16 bit = 1u << (pin & 15);
++
++	if (!cam_gpio)
++		return;
++	cam_gpio_mode(pin, 0);
++	writew(bit, cam_gpio + 0x0000u + bank * 0x10u + 0x4u); /* DIR_SET = OUT */
++	writew(bit, cam_gpio + 0x0400u + bank * 0x10u + (val ? 0x4u : 0x8u));
++}
++
++/* Direct MT6592 I2C-1 PIO (FIFO mode @ 0x11008000, zero AP_DMA dependency) */
++static int cam_i2c1_pio_write(u8 addr, const u8 *buf, int len)
++{
++	int i, t;
++
++	if (!cam_i2c1)
++		return -ENODEV;
++	writel(1u, cam_i2c1 + 0x50);
++	writel(1u, cam_i2c1 + 0x38);
++	writel(0u, cam_i2c1 + 0x08);
++	writel(0xFFu, cam_i2c1 + 0x0C);
++	writel(0x00u, cam_i2c1 + 0x40);
++	writel(0x1020u, cam_i2c1 + 0x20);
++	writel(0x0028u, cam_i2c1 + 0x10);
++	writel((u32)(addr << 1), cam_i2c1 + 0x04);
++	writel((u32)len, cam_i2c1 + 0x14);
++	writel(1u, cam_i2c1 + 0x18);
++	writel(2u, cam_i2c1 + 0x1C);
++	for (i = 0; i < len; i++)
++		writel(buf[i], cam_i2c1 + 0x00);
++	writel(1u, cam_i2c1 + 0x24);
++	for (t = 0; t < 25000; t++) {
++		u32 st = readl(cam_i2c1 + 0x0C);
++		if (st & 0x03u) {
++			writel(0xFFu, cam_i2c1 + 0x0C);
++			return (st & 0x02u) ? -ENXIO : 0;
++		}
++	}
++	return -ETIMEDOUT;
++}
++
++static int cam_i2c1_pio_read(u8 addr, u8 *buf, int len)
++{
++	int i, t;
++
++	if (!cam_i2c1)
++		return -ENODEV;
++	writel(1u, cam_i2c1 + 0x50);
++	writel(1u, cam_i2c1 + 0x38);
++	writel(0u, cam_i2c1 + 0x08);
++	writel(0xFFu, cam_i2c1 + 0x0C);
++	writel(0x00u, cam_i2c1 + 0x40);
++	writel(0x1020u, cam_i2c1 + 0x20);
++	writel(0x0028u, cam_i2c1 + 0x10);
++	writel((u32)((addr << 1) | 1u), cam_i2c1 + 0x04);
++	writel((u32)len, cam_i2c1 + 0x14);
++	writel(1u, cam_i2c1 + 0x18);
++	writel(2u, cam_i2c1 + 0x1C);
++	writel(1u, cam_i2c1 + 0x24);
++	for (t = 0; t < 25000; t++) {
++		u32 st = readl(cam_i2c1 + 0x0C);
++		if (st & 0x03u) {
++			writel(0xFFu, cam_i2c1 + 0x0C);
++			if (st & 0x02u)
++				return -ENXIO;
++			for (i = 0; i < len; i++)
++				buf[i] = (u8)(readl(cam_i2c1 + 0x00) & 0xFFu);
++			return 0;
++		}
++	}
++	return -ETIMEDOUT;
++}
++
++static int ov8858_read_reg(u8 addr, u16 reg, u8 *val)
++{
++	u8 wbuf[2] = { reg >> 8, reg & 0xFF };
++	int ret = cam_i2c1_pio_write(addr, wbuf, 2);
++	if (ret)
++		return ret;
++	return cam_i2c1_pio_read(addr, val, 1);
++}
++
++static int ov8858_write_reg(u8 addr, u16 reg, u8 val)
++{
++	u8 buf[3] = { reg >> 8, reg & 0xFF, val };
++	return cam_i2c1_pio_write(addr, buf, 3);
++}
++
++static void cam_isp_power_on(void)
++{
++	u32 v;
++	int t;
++
++	if (cam_spm) {
++		writel(0x0B160001u, cam_spm + SPM_POWERON_CFG);
++		v = readl(cam_spm + SPM_ISP_PWR_CON);
++		v |= BIT(2);
++		writel(v, cam_spm + SPM_ISP_PWR_CON);
++		v |= BIT(3);
++		writel(v, cam_spm + SPM_ISP_PWR_CON);
++		for (t = 0; t < 1000; t++) {
++			if ((readl(cam_spm + SPM_PWR_STATUS) & BIT(5)) &&
++			    (readl(cam_spm + SPM_PWR_STATUS_S) & BIT(5)))
++				break;
++			udelay(5);
++		}
++		v &= ~BIT(4); /* PWR_CLK_DIS=0 */
++		writel(v, cam_spm + SPM_ISP_PWR_CON);
++		v &= ~BIT(1); /* PWR_ISO=0 */
++		writel(v, cam_spm + SPM_ISP_PWR_CON);
++		v |= BIT(0);  /* PWR_RST_B=1 */
++		writel(v, cam_spm + SPM_ISP_PWR_CON);
++		v &= ~(0xFu << 8); /* SRAM_PDN=0 */
++		writel(v, cam_spm + SPM_ISP_PWR_CON);
++		udelay(50);
++	}
++	/* Ungate MUX_CAMTG (TOPCKGEN+0x0040 bits [23:16] = 0 -> 26MHz/24MHz) */
++	if (cam_topck) {
++		v = readl(cam_topck + 0x0040u);
++		v &= ~(0x87u << 16); /* clear PDN bit 23 and select 26MHz/UNIVPLL_D52 */
++		writel(v, cam_topck + 0x0040u);
++	}
++	/* Ungate CG_IMAGE clocks (0x15000008 CLR = SMI_LARB2 + CAM_SMI + CAM_CAM + SEN_TG + SEN_CAM) */
++	if (cam_inf) {
++		writel(0x000001E1u, cam_inf + 0x0008u);
++		/* SMI_LARB2 MMU bypass so IMGO writes directly to physical DDR */
++		writel(0u, cam_inf + 0x1000u + 0x0F80u);
++		writel(0u, cam_inf + 0x1000u + 0x0F84u);
++	}
++}
++
++static void cam_sensor_power_on(void)
++{
++	int p;
++
++	cam_gpio_out(9, 0);  /* OV8858 CMRST OFF */
++	cam_gpio_out(10, 0); /* OV8858 CMPDN OFF */
++	cam_gpio_out(16, 0); /* GC2235 CMRST OFF */
++	cam_gpio_out(18, 1); /* GC2235 CMPDN OFF */
++
++	mt6592_pmic_rmw(0x055E, BIT(14), BIT(14));          /* VCAM_IO 1.8V */
++	msleep(5);
++	mt6592_pmic_rmw(0x0412, 3u << 5, 3u << 5);          /* VCAMA 2.8V */
++	mt6592_pmic_rmw(0x0408, BIT(15), BIT(15));
++	msleep(5);
++	mt6592_pmic_rmw(0x055C, 7u << 5, 0u << 5);          /* VCAMD 1.2V */
++	mt6592_pmic_rmw(0x055A, BIT(14), BIT(14));
++	msleep(5);
++	mt6592_pmic_rmw(0x0538, 7u << 5, 4u << 5);          /* VCAM_AF 2.8V */
++	mt6592_pmic_rmw(0x0536, BIT(15), BIT(15));
++	msleep(5);
++
++	cam_gpio_mode(120, 1); /* CMMCLK */
++	/* Configure MIPI CSI-2 pins (verified from stock GPIO_CAM_ON diff) */
++	for (p = 141; p <= 146; p++) cam_gpio_mode(p, 2);
++	for (p = 153; p <= 156; p++) cam_gpio_mode(p, 2);
++	msleep(2);
++
++	cam_gpio_out(10, 1); /* OV8858 CMPDN ON */
++	cam_gpio_out(9, 1);  /* OV8858 CMRST ON */
++	msleep(10);
++}
++
++static void cam_sensor_power_off(void)
++{
++	cam_gpio_out(9, 0);
++	cam_gpio_out(10, 0);
++	cam_gpio_mode(120, 0);
++	mt6592_pmic_rmw(0x0536, BIT(15), 0);
++	mt6592_pmic_rmw(0x055A, BIT(14), 0);
++	mt6592_pmic_rmw(0x0408, BIT(15), 0);
++	mt6592_pmic_rmw(0x055E, BIT(14), 0);
++}
++
++static void cam_hw_start_csi_isp(void)
++{
++	void __iomem *isp = cam_inf + 0x4000u;
++	void __iomem *sen = cam_inf + 0x8000u;
++	u32 v;
++
++	if (!cam_inf || !cam_mipi || !cam_dma_phys)
++		return;
++
++	/* 1. MIPI_RX_ANA CSI-2 PHY enable (from stock SeninfDrvImp::initTg1CSI2) */
++	v = readl(cam_mipi + 0x0048u) | 0x03C0u;
++	writel(v, cam_mipi + 0x0048u);
++	v = readl(cam_mipi + 0x0050u) | 0x0001u;
++	writel(v, cam_mipi + 0x0050u);
++	writel(readl(cam_mipi + 0x0000u) & ~0x18u, cam_mipi + 0x0000u);
++	writel(readl(cam_mipi + 0x0004u) & ~0x08u, cam_mipi + 0x0004u);
++	writel(readl(cam_mipi + 0x0008u) & ~0x08u, cam_mipi + 0x0008u);
++	writel(readl(cam_mipi + 0x000Cu) & ~0x18u, cam_mipi + 0x000Cu);
++
++	/* 2. SENINF CSI-2 4-lane config (from stock SeninfDrvImp::setTg1CSI2/setTg1InputCfg) */
++	writel(0x80008000u, sen + 0x0010u); /* SENINF_CTRL: EN + CSI2 source=8 */
++	writel(0x00000001u, sen + 0x0014u); /* SENINF_TOP_MUX */
++	writel(0x00000000u, sen + 0x0104u); /* SENINF_CSI2_DLY */
++	writel(0x00000007u, sen + 0x0108u); /* SENINF_CSI2_INTEN */
++	writel(0x00000020u, sen + 0x010Cu); /* SENINF_CSI2_LNRD */
++	writel(0x0000003Fu, sen + 0x0100u); /* SENINF_CSI2_CTRL: EN + 4 lanes */
++
++	/* 3. CAM_ISP SW Reset + TG1 -> IMGO DMA (from stock camera_isp.c) */
++	writel(0x00000004u, isp + 0x005Cu); /* HW_RST */
++	udelay(20);
++	writel(0x00000000u, isp + 0x005Cu);
++	writel(0x00000001u, isp + 0x0004u); /* CTL_EN1: TG1_EN */
++	writel(0x00000001u, isp + 0x000Cu); /* CTL_DMA_EN: IMGO_EN */
++	writel((u32)cam_dma_phys, isp + 0x0300u);        /* IMGO_BASE_ADDR */
++	writel(0u, isp + 0x0304u);                       /* IMGO_OFST_ADDR */
++	writel(CAM_RAW_STRIDE - 1u, isp + 0x0308u);      /* IMGO_XSIZE */
++	writel(CAM_RAW_H - 1u, isp + 0x030Cu);           /* IMGO_YSIZE */
++	writel(CAM_RAW_STRIDE, isp + 0x0310u);           /* IMGO_STRIDE */
++
++	writel((CAM_RAW_W << 16) | 0u, isp + 0x0418u);   /* TG_SEN_GRAB_PXL */
++	writel((CAM_RAW_H << 16) | 0u, isp + 0x041Cu);   /* TG_SEN_GRAB_LIN */
++	writel(0x00000001u, isp + 0x0410u);              /* TG_SEN_MODE: CMOS_EN */
++	writel(0x00000001u, isp + 0x0414u);              /* TG_VF_CON: VFDATA_EN */
++	wmb();
++}
++
++static void cam_hw_stop_csi_isp(void)
++{
++	if (!cam_inf)
++		return;
++	writel(0u, cam_inf + 0x4000u + 0x0414u); /* TG_VF_CON=0 */
++	writel(0u, cam_inf + 0x4000u + 0x000Cu); /* CTL_DMA_EN=0 */
++	writel(0u, cam_inf + 0x8000u + 0x0100u); /* CSI2_CTRL=0 */
++}
++
++static int cam_start_stream(void)
++{
++	static const u8 addrs[] = { OV8858_I2C_ADDR, 0x36u, 0x10u };
++	u8 id_h = 0, id_l = 0, found_addr = 0;
++	size_t i, a;
++
++	cam_isp_power_on();
++	cam_sensor_power_on();
++
++	cam_sensor_id = 0;
++	for (a = 0; a < ARRAY_SIZE(addrs); a++) {
++		if (ov8858_read_reg(addrs[a], 0x300Bu, &id_h) == 0 &&
++		    ov8858_read_reg(addrs[a], 0x300Cu, &id_l) == 0) {
++			cam_sensor_id = ((u16)id_h << 8) | id_l;
++			found_addr = addrs[a];
++			pr_info("mt6592-cam: OV8858 probed on I2C-1 @ 0x%02x -> ID=0x%04x\n",
++				found_addr, cam_sensor_id);
++			break;
++		}
++	}
++	if (found_addr && cam_sensor_id == 0x8858u) {
++		for (i = 0; i < ARRAY_SIZE(ov8858_init_regs); i++)
++			ov8858_write_reg(found_addr, ov8858_init_regs[i].reg, ov8858_init_regs[i].val);
++		msleep(10);
++		for (i = 0; i < ARRAY_SIZE(ov8858_preview_regs); i++)
++			ov8858_write_reg(found_addr, ov8858_preview_regs[i].reg, ov8858_preview_regs[i].val);
++	} else {
++		pr_warn("mt6592-cam: OV8858 I2C-1 probe failed (id=0x%04x)\n", cam_sensor_id);
++	}
++
++	cam_hw_start_csi_isp();
++	cam_streaming = true;
++	return 0;
++}
++
++static void cam_stop_stream(void)
++{
++	cam_hw_stop_csi_isp();
++	cam_sensor_power_off();
++	cam_streaming = false;
++}
++
++/* Fast 4x4 binned Bayer -> RGB565 demosaic from DMA buffer */
++static void cam_demosaic_preview(void)
++{
++	const u16 *raw = (const u16 *)cam_dma_virt;
++	u32 y, x;
++
++	if (!raw || !cam_rgb_buf)
++		return;
++	rmb();
++	for (y = 0; y < CAM_PREV_H; y++) {
++		u32 sy = y * 4u;
++		const u16 *row0 = raw + sy * CAM_RAW_W;
++		const u16 *row1 = row0 + CAM_RAW_W;
++		u16 *dst = cam_rgb_buf + y * CAM_PREV_W;
++		for (x = 0; x < CAM_PREV_W; x++) {
++			u32 sx = x * 4u;
++			/* BGGR 10-bit -> 8-bit */
++			u32 b = (row0[sx] >> 2) & 0xFFu;
++			u32 g = (((row0[sx + 1] + row1[sx]) >> 3)) & 0xFFu;
++			u32 r = (row1[sx + 1] >> 2) & 0xFFu;
++			dst[x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
++		}
++	}
++	cam_frame_cnt++;
++}
++
++static int cam_open(struct inode *inode, struct file *file)
++{
++	mutex_lock(&cam_lock);
++	if (!cam_streaming)
++		cam_start_stream();
++	mutex_unlock(&cam_lock);
++	return 0;
++}
++
++static int cam_release(struct inode *inode, struct file *file)
++{
++	mutex_lock(&cam_lock);
++	if (cam_streaming)
++		cam_stop_stream();
++	mutex_unlock(&cam_lock);
++	return 0;
++}
++
++static ssize_t cam_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	size_t n = min_t(size_t, count, CAM_PREV_SIZE);
++
++	if (!cam_rgb_buf)
++		return -ENOMEM;
++	mutex_lock(&cam_lock);
++	cam_demosaic_preview();
++	mutex_unlock(&cam_lock);
++	if (copy_to_user(buf, cam_rgb_buf, n))
++		return -EFAULT;
++	return n;
++}
++
++static const struct file_operations cam_fops = {
++	.owner   = THIS_MODULE,
++	.open    = cam_open,
++	.release = cam_release,
++	.read    = cam_read,
++};
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	u32 isp_int = (cam_inf && cam_streaming) ? readl(cam_inf + 0x4024u) : 0;
++	u32 csi_sta = (cam_inf && cam_streaming) ? readl(cam_inf + 0x810Cu) : 0;
++
++	return sysfs_emit(buf, "streaming=%d sensor_id=0x%04x frames=%u dma=0x%08x isp_int=0x%08x csi_sta=0x%08x\n",
++			  cam_streaming ? 1 : 0, cam_sensor_id, cam_frame_cnt,
++			  (u32)cam_dma_phys, isp_int, csi_sta);
++}
++static DEVICE_ATTR_RO(status);
++static struct attribute *mt6592_cam_attrs[] = { &dev_attr_status.attr, NULL };
++ATTRIBUTE_GROUPS(mt6592_cam);
++
++static struct miscdevice mt6592_cam_misc = {
++	.minor  = MISC_DYNAMIC_MINOR,
++	.name   = "mt6592_cam",
++	.fops   = &cam_fops,
++	.groups = mt6592_cam_groups,
++};
++
++static int __init mt6592_cam_init(void)
++{
++	cam_gpio  = ioremap(GPIO_PHYS_BASE, 0x1000);
++	cam_spm   = ioremap(SPM_PHYS_BASE, 0x1000);
++	cam_topck = ioremap(TOPCKGEN_PHYS_BASE, 0x1000);
++	cam_i2c1  = ioremap(I2C1_PHYS_BASE, 0x1000);
++	cam_mipi  = ioremap(MIPI_RX_PHYS_BASE, 0x1000);
++	cam_inf   = ioremap(CAMINF_PHYS_BASE, 0x10000);
++	cam_rgb_buf = kmalloc(CAM_PREV_SIZE, GFP_KERNEL);
++
++	if (misc_register(&mt6592_cam_misc) == 0) {
++		dma_coerce_mask_and_coherent(mt6592_cam_misc.this_device, DMA_BIT_MASK(32));
++		cam_dma_virt = dma_alloc_coherent(mt6592_cam_misc.this_device, CAM_RAW_SIZE,
++						  &cam_dma_phys, GFP_KERNEL);
++		pr_info("mt6592-cam: registered /dev/mt6592_cam (OV8858 1632x1224 -> 408x306 RGB565, dma=0x%08x)\n",
++			(u32)cam_dma_phys);
++	}
++	return 0;
++}
++late_initcall(mt6592_cam_init);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MT6592 open-source OV8858 + SENINF + CAM_ISP camera driver");
+--- /dev/null
++++ b/drivers/misc/mt6592_md1.c
+@@ -0,0 +1,1494 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * mt6592_md1.c - Open-source Linux 6.18 MT6592 Modem (MD1) CCCI driver
++ *
++ * Implements:
++ *   Phase A: MD1 firmware load -> INFRA BANK0/BANK4 remap -> SPM MTCMOS power-on
++ *            -> MD1 ungate -> AP_CCIF0 mailbox boot handshake (modem_runtime_t)
++ *   Phase B: /dev/ccci_fs (mmap + GET_INDEX/SEND ioctls) for NVRAM/FS daemon
++ *   Phase C: /dev/ttyC0 (CCCI_UART2 ring buffer) for AT commands & Dual SIM
++ *
++ * Based on MT6592 hardware definitions from dual_ccci / mt_spm_mtcmos.
++ */
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/io.h>
++#include <linux/delay.h>
++#include <linux/miscdevice.h>
++#include <linux/fs.h>
++#include <linux/uaccess.h>
++#include <linux/kthread.h>
++#include <linux/wait.h>
++#include <linux/poll.h>
++#include <linux/mutex.h>
++#include <linux/kfifo.h>
++#include <linux/spinlock.h>
++#include <linux/firmware.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/mm.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <linux/netdevice.h>
++#include <linux/etherdevice.h>
++#include <linux/skbuff.h>
++#include <linux/ip.h>
++#include <linux/if_arp.h>
++
++/* ---- Hardware addresses (MT6592) ---- */
++#define INFRA_PHYS_BASE         0x10001000u
++#define TOPAXI_PROT_EN          0x0220u
++#define TOPAXI_PROT_STA1        0x0228u
++#define MD1_BANK0_MAP0          0x0300u
++#define MD1_BANK0_MAP1          0x0304u
++#define MD1_BANK4_MAP0          0x0308u
++#define MD1_BANK4_MAP1          0x030Cu
++#define MD1_PROT_MASK           0x00B8u
++
++#define SPM_PHYS_BASE           0x10006000u
++#define SPM_POWERON_CFG         0x0000u
++#define SPM_MD_PWR_CON          0x0284u
++#define SPM_PWR_STATUS          0x060Cu
++#define SPM_PWR_STATUS_S        0x0610u
++#define MD1_PWR_STA_MASK        BIT(0)
++#define MD_SRAM_PDN             BIT(8)
++
++#define AP_CCIF0_PHYS_BASE      0x1020A000u
++#define MD_CCIF0_PHYS_BASE      0x1020B000u
++#define CCIF_CON                0x0000u
++#define CCIF_BUSY               0x0004u
++#define CCIF_START              0x0008u
++#define CCIF_TCHNUM             0x000Cu
++#define CCIF_RCHNUM             0x0010u
++#define CCIF_ACK                0x0014u
++#define CCIF_TXCHDATA           0x0100u
++#define CCIF_RUNTIME_OFF        0x0140u
++#define CCIF_RXCHDATA           0x0180u
++
++#define MD1_RGU_PHYS            0x20050000u
++#define WDT_MD_MODE_KEY         0x00002200u
++#define MD1_BOOT_VECTOR_PHYS    0x20190000u
++#define MD1_BOOT_KEY_PHYS       0x2019379Cu
++#define MD1_BOOT_EN_PHYS        0x20195488u
++
++#define KERN_EMI_BASE           0x80000000u
++#define INVALID_ADDR_2G         0x80000000u
++#define INVALID_OFFSET          0x02000000u
++
++#define MD1_PRIVATE_SIZE        0x01600000u /* 22 MiB */
++#define MD1_SMEM_SIZE           0x00200000u /*  2 MiB */
++#define MD1_TOTAL_SIZE          (MD1_PRIVATE_SIZE + MD1_SMEM_SIZE)
++#define MD1_HEADER_SIZE         188u
++
++/* ---- CCCI logical channels ---- */
++#define CCCI_CONTROL_RX         0u
++#define CCCI_CONTROL_TX         1u
++#define CCCI_SYSTEM_RX          2u
++#define CCCI_SYSTEM_TX          3u
++#define CCCI_UART1_RX           6u
++#define CCCI_UART1_TX           8u
++#define CCCI_UART2_RX           10u
++#define CCCI_UART2_RX_ACK       11u
++#define CCCI_UART2_TX           12u
++#define CCCI_UART2_TX_ACK       13u
++#define CCCI_FS_RX              14u
++#define CCCI_FS_TX              15u
++#define CCCI_CCMNI1_RX          20u
++#define CCCI_CCMNI1_RX_ACK      21u
++#define CCCI_CCMNI1_TX          22u
++#define CCCI_CCMNI1_TX_ACK      23u
++#define CCCI_RPC_RX             32u
++#define CCCI_RPC_TX             33u
++#define CCCI_MD_LOG_RX          42u
++#define CCCI_MD_LOG_TX          43u
++#define MD1_LOG_SIZE            0xb5000u
++#define MD1_LOG_ALLOC           _IO('C', 5)
++#define MD1_LOG_MODE_SD         (2u << 8)
++#define MD_RPC_GET_EINT_ATTR    0x4005u
++
++#define MD_INIT_START_BOOT      0x00000000u
++#define MD_INIT_CHK_ID          0x5555FFFFu
++#define NORMAL_BOOT_ID          0x00000000u
++#define MD_EX                   0x00000004u
++#define MD_EX_CHK_ID            0x45584350u
++#define MD_EX_REC_OK            0x00000006u
++
++/* ---- CCCI structures ---- */
++struct ccci_msg {
++	u32 data0;
++	u32 data1;
++	u32 channel;
++	u32 reserved;
++};
++
++#define CCCI_UART_PORT_NUM      8
++#define NET_PORT_NUM            4
++
++struct modem_runtime {
++	u32 Prefix;
++	u32 Platform_L;
++	u32 Platform_H;
++	u32 DriverVersion;
++	u32 BootChannel;
++	u32 BootingStartID;
++	u32 BootAttributes;
++	u32 BootReadyID;
++	u32 MdlogShareMemBase;
++	u32 MdlogShareMemSize;
++	u32 PcmShareMemBase;
++	u32 PcmShareMemSize;
++	u32 UartPortNum;
++	u32 UartShareMemBase[CCCI_UART_PORT_NUM];
++	u32 UartShareMemSize[CCCI_UART_PORT_NUM];
++	u32 FileShareMemBase;
++	u32 FileShareMemSize;
++	u32 RpcShareMemBase;
++	u32 RpcShareMemSize;
++	u32 PmicShareMemBase;
++	u32 PmicShareMemSize;
++	u32 ExceShareMemBase;
++	u32 ExceShareMemSize;
++	u32 SysShareMemBase;
++	u32 SysShareMemSize;
++	u32 IPCShareMemBase;
++	u32 IPCShareMemSize;
++	u32 MDULNetShareMemBase;
++	u32 MDULNetShareMemSize;
++	u32 MDDLNetShareMemBase;
++	u32 MDDLNetShareMemSize;
++	u32 NetPortNum;
++	u32 NetULCtrlShareMemBase[NET_PORT_NUM];
++	u32 NetULCtrlShareMemSize[NET_PORT_NUM];
++	u32 NetDLCtrlShareMemBase[NET_PORT_NUM];
++	u32 NetDLCtrlShareMemSize[NET_PORT_NUM];
++	u32 MDExExpInfoBase;
++	u32 MDExExpInfoSize;
++	u32 IPCMDIlmShareMemBase;
++	u32 IPCMDIlmShareMemSize;
++	u32 MiscInfoBase;
++	u32 MiscInfoSize;
++	u32 CheckSum;
++	u32 Postfix;
++};
++
++struct modem_runtime_tag {
++	u32 prefix;
++	u32 platform_L;
++	u32 platform_H;
++	u32 driver_version;
++	u32 runtime_data_base;
++	u32 runtime_data_size;
++	u32 postfix;
++};
++
++/* Stock MT6592 misc_info_t (288 bytes) from ccci_plat.ko config_misc_info() */
++struct modem_misc_info {
++	u32 prefix;            /* 0x000: "MISC" */
++	u32 support_mask;      /* 0x004 */
++	u32 index;             /* 0x008 */
++	u32 next;              /* 0x00C */
++	u32 feature_0_val[4];  /* 0x010: md_mem_start_addr */
++	u32 feature_1_val[4];  /* 0x020 */
++	u32 feature_2_val[4];  /* 0x030: random_seed */
++	u32 feature_3_val[4];  /* 0x040: coclock_setting */
++	u32 reserved[43];      /* 0x050..0x0FB -> 43*4=172 -> 0x0FC */
++	u32 reserved2[8];      /* 0x0FC..0x11B -> 8*4=32 -> 0x11C */
++	u32 postfix;           /* 0x11C: "MISC" */
++};
++
++/* CCCI TTY shared ring buffer */
++#define CCCI_TTY_BUF_SIZE       (16 * 1024)
++struct ccci_tty_ctrl {
++	u32 read;
++	u32 write;
++	u32 length;
++};
++struct ccci_tty_smem {
++	struct ccci_tty_ctrl rx_ctrl;
++	struct ccci_tty_ctrl tx_ctrl;
++	u8 rx_buf[CCCI_TTY_BUF_SIZE];
++	u8 tx_buf[CCCI_TTY_BUF_SIZE];
++};
++
++/* CCCI FS shared buffer */
++#define CCCI_FS_MAX_BUF_SIZE    16384
++#define CCCI_FS_MAX_BUFFERS     5
++#define CCCI_FS_IOC_MAGIC       'K'
++#define CCCI_FS_IOCTL_GET_INDEX _IO(CCCI_FS_IOC_MAGIC, 1)
++#define CCCI_FS_IOCTL_SEND      _IOR(CCCI_FS_IOC_MAGIC, 2, unsigned int)
++
++struct ccci_fs_slot {
++	u32 fs_ops;
++	u8  buffer[CCCI_FS_MAX_BUF_SIZE];
++};
++
++/* MD-relative offsets from the stock 78P01 runtime descriptor. */
++#define SMEM_OFF_RUNTIME        0x000000u
++#define SMEM_OFF_EXCE           0x000118u
++#define SMEM_OFF_MDEX           0x000918u
++#define SMEM_OFF_MISC           0x000924u
++#define SMEM_OFF_PCM            0x001000u
++#define SMEM_OFF_MDLOG          0x009000u
++#define SMEM_OFF_RPC            0x0be000u
++#define SMEM_OFF_FS             0x0c0000u
++#define SMEM_OFF_TTY_BASE       0x0d5000u
++#define SMEM_TTY_STRIDE         sizeof(struct ccci_tty_smem)
++#define SMEM_OFF_TTY0           (SMEM_OFF_TTY_BASE + SMEM_TTY_STRIDE)
++#define SMEM_OFF_IPC_ILM        0x105090u
++#define SMEM_OFF_IPC            0x105270u
++#define SMEM_OFF_NET_UL         0x107288u
++#define SMEM_OFF_NET_DL         0x152288u
++#define SMEM_OFF_NET_CTRL       0x1c2128u
++
++/* ---- Driver state ---- */
++enum md1_state {
++	MD1_OFF = 0,
++	MD1_STAGED,
++	MD1_BOOTING,
++	MD1_HANDSHAKE,
++	MD1_READY,
++	MD1_EXCEPTION,
++};
++
++static const char *const md1_state_names[] = {
++	"OFF", "STAGED", "BOOTING", "HANDSHAKE", "READY", "EXCEPTION"
++};
++
++static DEFINE_MUTEX(md1_lock);
++static DEFINE_SPINLOCK(ccif_tx_lock);
++
++static DEFINE_KFIFO(mdlog_queue, struct ccci_msg, 256);
++static DEFINE_SPINLOCK(mdlog_lock);
++static DEFINE_MUTEX(mdlog_read_lock);
++static DECLARE_WAIT_QUEUE_HEAD(mdlog_wait);
++
++static bool md1_log_probe = true;
++module_param_named(log_probe, md1_log_probe, bool, 0600);
++MODULE_PARM_DESC(log_probe, "Request stock SD logging at the next modem boot");
++
++static enum md1_state md1_st = MD1_OFF;
++static phys_addr_t md1_phys_base;
++static phys_addr_t md1_smem_phys;
++static u32 md1_md_offset; /* ap_phys - md_phys for BANK4 */
++static void __iomem *md1_smem_virt;
++static void __iomem *md1_ccif_ap;
++static void __iomem *md1_ccif_md;
++static void __iomem *md1_infra;
++static void __iomem *md1_spm;
++
++static u32 ccif_tx_idx, ccif_rx_idx;
++static u32 md1_rx_cnt, md1_tx_cnt, md1_fs_cnt, md1_tty_rx_cnt;
++static u32 md1_last_ch, md1_last_id, md1_last_res;
++static struct task_struct *md1_poll_task;
++
++/* FS queue */
++static DECLARE_WAIT_QUEUE_HEAD(fs_wq);
++static DEFINE_SPINLOCK(fs_q_lock);
++static u32 fs_ring[16];
++static unsigned int fs_head, fs_tail;
++
++/* TTY0 wait queue */
++static DECLARE_WAIT_QUEUE_HEAD(tty0_rx_wq);
++static DEFINE_MUTEX(tty0_tx_lock);
++
++/* Trace the control plane without dumping AT, NVRAM or packet payloads. */
++static void md1_trace_ccci(const char *direction, const struct ccci_msg *msg)
++{
++	if (msg->channel != CCCI_CONTROL_RX && msg->channel != CCCI_CONTROL_TX &&
++	    msg->channel != CCCI_SYSTEM_RX && msg->channel != CCCI_SYSTEM_TX)
++		return;
++
++	pr_info_ratelimited("mt6592-md1: CCCI %s ch=%u id=%#010x arg=%#010x\n",
++			    direction, msg->channel, msg->data1, msg->reserved);
++}
++
++/* ---- CCIF low-level ---- */
++static void ccif_reset_hw(void)
++{
++	int i;
++
++	if (!md1_ccif_ap)
++		return;
++	writel(1u, md1_ccif_ap + CCIF_CON); /* ARB mode */
++	writel(0xFFu, md1_ccif_ap + CCIF_ACK);
++	for (i = 0; i < 64; i++)
++		writel(0, md1_ccif_ap + CCIF_TXCHDATA + i * 4);
++	ccif_tx_idx = 0;
++	ccif_rx_idx = 0;
++	wmb();
++}
++
++static int ccif_send_msg(const struct ccci_msg *m)
++{
++	unsigned long flags;
++	u32 ch, busy;
++	int tries;
++
++	if (!md1_ccif_ap)
++		return -ENODEV;
++
++	for (tries = 0; tries < 200; tries++) {
++		spin_lock_irqsave(&ccif_tx_lock, flags);
++		ch = ccif_tx_idx;
++		busy = readl(md1_ccif_ap + CCIF_BUSY);
++		if (!(busy & BIT(ch))) {
++			writel(BIT(ch), md1_ccif_ap + CCIF_BUSY);
++			ccif_tx_idx = (ch + 1) & 7u;
++			writel(m->data0,    md1_ccif_ap + CCIF_TXCHDATA + ch * 16 + 0);
++			writel(m->data1,    md1_ccif_ap + CCIF_TXCHDATA + ch * 16 + 4);
++			writel(m->channel,  md1_ccif_ap + CCIF_TXCHDATA + ch * 16 + 8);
++			writel(m->reserved, md1_ccif_ap + CCIF_TXCHDATA + ch * 16 + 12);
++			wmb();
++			writel(ch, md1_ccif_ap + CCIF_TCHNUM);
++			md1_tx_cnt++;
++			spin_unlock_irqrestore(&ccif_tx_lock, flags);
++			md1_trace_ccci("TX", m);
++			return 0;
++		}
++		spin_unlock_irqrestore(&ccif_tx_lock, flags);
++		udelay(100);
++	}
++	return -EBUSY;
++}
++
++/* ---- CCMNI v2 GPRS/EDGE/3G IP-over-CCCI net_device (ccmni0) ---- */
++#define CCMNI_DL_SLOTS   100u
++#define CCMNI_DL_STRIDE  0x5F8u
++#define CCMNI_DL_Q_LEN   256u
++#define CCMNI_CTRL_UL_OFF 0x810u
++#define CCMNI_CTRL_SIZE (CCMNI_CTRL_UL_OFF + 0x210u)
++#define CCMNI_PORTS 3u
++
++static_assert(SMEM_OFF_NET_CTRL + CCMNI_PORTS * CCMNI_CTRL_SIZE <= MD1_SMEM_SIZE);
++static_assert(SMEM_OFF_NET_DL + CCMNI_PORTS * CCMNI_DL_SLOTS * CCMNI_DL_STRIDE == SMEM_OFF_NET_CTRL);
++
++static struct net_device *ccmni0_dev;
++static DEFINE_SPINLOCK(ccmni0_tx_lock);
++
++static void __iomem *ccmni0_md_to_virt(u32 md_addr)
++{
++	u32 base_md;
++	u32 off;
++
++	if (!md1_smem_virt)
++		return NULL;
++	base_md = (u32)md1_smem_phys - md1_md_offset;
++	if (md_addr < base_md)
++		return NULL;
++	off = md_addr - base_md;
++	if (off >= MD1_SMEM_SIZE - 0x600u)
++		return NULL;
++	return md1_smem_virt + off;
++}
++
++static void ccmni_reset_buffers(unsigned int port)
++{
++	void __iomem *ctrl;
++	u32 base_md;
++	u32 i;
++
++	if (!md1_smem_virt)
++		return;
++	ctrl = md1_smem_virt + SMEM_OFF_NET_CTRL + port * CCMNI_CTRL_SIZE;
++	base_md = (u32)md1_smem_phys - md1_md_offset;
++	memset_io(ctrl, 0, CCMNI_CTRL_SIZE);
++
++	/* DL (RX) ring header at ctrl + 0x000 */
++	writel(CCMNI_DL_SLOTS - 1u, ctrl + 0x00); /* avai_in = 99 */
++	writel(0u, ctrl + 0x04);                  /* avai_out = 0 */
++	writel(0u, ctrl + 0x08);                  /* read_out = 0 */
++	writel(CCMNI_DL_Q_LEN, ctrl + 0x0C);      /* q_len = 256 */
++
++	/* Pre-populate 100 DL RX slots in SMEM_OFF_NET_DL (exact ccmni_v2_reset_buffers) */
++	for (i = 0; i < CCMNI_DL_SLOTS; i++) {
++		u32 slot_off = SMEM_OFF_NET_DL + (port * CCMNI_DL_SLOTS + i) * CCMNI_DL_STRIDE;
++		void __iomem *slot = md1_smem_virt + slot_off;
++		u32 payload_md = base_md + slot_off + 0x14u;
++
++		writel(port, slot + 0x00);
++		writel(i, slot + 0x04);           /* slot_idx */
++		writel(0xE1E1E1E1u, slot + 0x10); /* head magic */
++		writel(0xE2E2E2E2u, slot + 0x5F4);/* tail magic */
++		writel(payload_md, ctrl + 0x10u + i * 8u);
++		writel(0u, ctrl + 0x10u + i * 8u + 4u);
++	}
++	wmb();
++}
++
++static void ccmni0_rx_poll(void)
++{
++	void __iomem *ctrl;
++	u32 avai_in, avai_out, read_out, q_len;
++	int budget = 64;
++
++	if (!md1_smem_virt || !ccmni0_dev)
++		return;
++	ctrl = md1_smem_virt + SMEM_OFF_NET_CTRL;
++	rmb();
++	avai_in  = readl(ctrl + 0x00);
++	avai_out = readl(ctrl + 0x04);
++	read_out = readl(ctrl + 0x08);
++	q_len    = readl(ctrl + 0x0C);
++	if (q_len != CCMNI_DL_Q_LEN || read_out >= q_len || avai_out >= q_len || avai_in >= q_len)
++		return;
++
++	while (read_out != avai_out && budget-- > 0) {
++		u32 ptr = readl(ctrl + 0x10u + read_out * 8u);
++		u32 len = readl(ctrl + 0x10u + read_out * 8u + 4u);
++		void __iomem *buf = ccmni0_md_to_virt(ptr);
++
++		if (buf && len > 0 && len <= 1500u && netif_running(ccmni0_dev)) {
++			struct sk_buff *skb = netdev_alloc_skb_ip_align(ccmni0_dev, len);
++			if (skb) {
++				u8 ver;
++				memcpy_fromio(skb_put(skb, len), buf, len);
++				ver = skb->data[0] >> 4;
++				skb->dev = ccmni0_dev;
++				skb->protocol = (ver == 6) ? htons(ETH_P_IPV6) : htons(ETH_P_IP);
++				skb->ip_summed = CHECKSUM_NONE;
++				ccmni0_dev->stats.rx_packets++;
++				ccmni0_dev->stats.rx_bytes += len;
++				netif_rx(skb);
++			} else {
++				ccmni0_dev->stats.rx_dropped++;
++			}
++		}
++
++		/* Recycle slot back to avai_in */
++		avai_in = (avai_in + 1u) & (q_len - 1u);
++		writel(ptr, ctrl + 0x10u + avai_in * 8u);
++		writel(0u,  ctrl + 0x10u + avai_in * 8u + 4u);
++		read_out = (read_out + 1u) & (q_len - 1u);
++	}
++	writel(avai_in,  ctrl + 0x00);
++	writel(read_out, ctrl + 0x08);
++	wmb();
++
++	{
++		struct ccci_msg ack = { 0, 0, CCCI_CCMNI1_RX_ACK, 0 };
++		ccif_send_msg(&ack);
++	}
++}
++
++static netdev_tx_t ccmni0_start_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	void __iomem *ctrl;
++	u32 read_out, avai_out, avai_in, q_len;
++	u32 ptr;
++	void __iomem *buf;
++	unsigned long flags;
++
++	if (!md1_smem_virt || md1_st != MD1_READY || skb->len == 0 || skb->len > 1500u) {
++		dev->stats.tx_dropped++;
++		dev_kfree_skb(skb);
++		return NETDEV_TX_OK;
++	}
++
++	spin_lock_irqsave(&ccmni0_tx_lock, flags);
++	ctrl = md1_smem_virt + SMEM_OFF_NET_CTRL + CCMNI_CTRL_UL_OFF;
++	rmb();
++	avai_in  = readl(ctrl + 0x00);
++	avai_out = readl(ctrl + 0x04);
++	read_out = readl(ctrl + 0x08);
++	q_len    = readl(ctrl + 0x0C);
++
++	if (q_len == 0 || q_len > 64u || (q_len & (q_len - 1u)) ||
++	    avai_out >= q_len || read_out >= q_len || avai_in >= q_len ||
++	    avai_out == avai_in) {
++		spin_unlock_irqrestore(&ccmni0_tx_lock, flags);
++		dev->stats.tx_dropped++;
++		dev_kfree_skb(skb);
++		return NETDEV_TX_OK;
++	}
++
++	ptr = readl(ctrl + 0x10u + avai_out * 8u);
++	buf = ccmni0_md_to_virt(ptr);
++	if (!buf) {
++		spin_unlock_irqrestore(&ccmni0_tx_lock, flags);
++		dev->stats.tx_dropped++;
++		dev_kfree_skb(skb);
++		return NETDEV_TX_OK;
++	}
++
++	writel(avai_out, buf - 0x0Cu);
++	memcpy_toio(buf, skb->data, skb->len);
++	writeb(0xE3u, buf + skb->len); /* CCMNI_V2_END_TAG */
++	writel(skb->len, ctrl + 0x10u + avai_out * 8u + 4u);
++	wmb();
++	avai_out = (avai_out + 1u) & (q_len - 1u);
++	writel(avai_out, ctrl + 0x04);
++	wmb();
++	spin_unlock_irqrestore(&ccmni0_tx_lock, flags);
++
++	{
++		struct ccci_msg tx = { 0, skb->len, CCCI_CCMNI1_TX, 0 };
++		ccif_send_msg(&tx);
++	}
++	dev->stats.tx_packets++;
++	dev->stats.tx_bytes += skb->len;
++	dev_kfree_skb(skb);
++	return NETDEV_TX_OK;
++}
++
++static int ccmni0_open(struct net_device *dev)
++{
++	netif_start_queue(dev);
++	return 0;
++}
++
++static int ccmni0_stop(struct net_device *dev)
++{
++	netif_stop_queue(dev);
++	return 0;
++}
++
++static const struct net_device_ops ccmni0_netdev_ops = {
++	.ndo_open       = ccmni0_open,
++	.ndo_stop       = ccmni0_stop,
++	.ndo_start_xmit = ccmni0_start_xmit,
++};
++
++static void ccmni0_setup(struct net_device *dev)
++{
++	dev->type            = ARPHRD_NONE;
++	dev->hard_header_len = 0;
++	dev->addr_len        = 0;
++	dev->mtu             = 1500;
++	dev->min_mtu         = 68;
++	dev->max_mtu         = 1500;
++	dev->flags           = IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST;
++	dev->netdev_ops      = &ccmni0_netdev_ops;
++}
++
++static void md1_send_runtime_data(void)
++{
++	struct modem_runtime rt;
++	struct modem_runtime_tag tag;
++	struct modem_misc_info misc;
++	struct ccci_msg msg;
++	u32 *p;
++	int i;
++	u32 base_md = (u32)md1_smem_phys - md1_md_offset;
++
++	memset(&rt, 0, sizeof(rt));
++	rt.Prefix = 0x46494343u; /* "CCIF" */
++	rt.Postfix = 0x46494343u;
++	memcpy(&rt.Platform_L, "MT65", 4);
++	memcpy(&rt.Platform_H, "92E1", 4);
++	rt.DriverVersion = 0x20121001u;
++	rt.BootChannel = CCCI_CONTROL_RX;
++	rt.BootingStartID = NORMAL_BOOT_ID;
++	if (READ_ONCE(md1_log_probe))
++		rt.BootingStartID |= MD1_LOG_MODE_SD;
++	pr_info("mt6592-md1: boot mode=%#x\n", rt.BootingStartID);
++	rt.BootAttributes = 0;
++	rt.BootReadyID = 0;
++
++	rt.ExceShareMemBase  = base_md + SMEM_OFF_EXCE;
++	rt.ExceShareMemSize  = 2 * 1024;
++	rt.MiscInfoBase      = base_md + SMEM_OFF_MISC;
++	rt.MiscInfoSize      = 0x400;
++	rt.MDExExpInfoBase   = base_md + SMEM_OFF_MDEX;
++	rt.MDExExpInfoSize   = 0xc;
++	rt.PcmShareMemBase   = base_md + SMEM_OFF_PCM;
++	rt.PcmShareMemSize   = 32 * 1024;
++	rt.RpcShareMemBase   = base_md + SMEM_OFF_RPC;
++	rt.RpcShareMemSize   = 0x1008u; /* stock ccci_plat.ko: 4104 B */
++	rt.IPCShareMemBase      = base_md + SMEM_OFF_IPC;
++	rt.IPCShareMemSize      = 0x2018u;
++	rt.IPCMDIlmShareMemBase = base_md + SMEM_OFF_IPC_ILM;
++	rt.IPCMDIlmShareMemSize = 10 * 24; /* 10 modem ILM descriptors */
++	rt.FileShareMemBase  = base_md + SMEM_OFF_FS;
++	rt.FileShareMemSize  = sizeof(struct ccci_fs_slot) * CCCI_FS_MAX_BUFFERS;
++	rt.MdlogShareMemBase = base_md + SMEM_OFF_MDLOG;
++	rt.MdlogShareMemSize = MD1_LOG_SIZE;
++
++	/* Stock ccci.ko: UartPortNum = 8, ports 0..5 populated (0x8018 each) */
++	rt.UartPortNum = CCCI_UART_PORT_NUM;
++	for (i = 0; i < 6; i++) {
++		u32 off = SMEM_OFF_TTY_BASE + i * SMEM_TTY_STRIDE;
++		struct ccci_tty_smem __iomem *t = md1_smem_virt + off;
++
++		rt.UartShareMemBase[i] = base_md + off;
++		rt.UartShareMemSize[i] = sizeof(struct ccci_tty_smem);
++		writel(0, &t->rx_ctrl.read);
++		writel(0, &t->rx_ctrl.write);
++		writel(CCCI_TTY_BUF_SIZE, &t->rx_ctrl.length);
++		writel(0, &t->tx_ctrl.read);
++		writel(0, &t->tx_ctrl.write);
++		writel(CCCI_TTY_BUF_SIZE, &t->tx_ctrl.length);
++	}
++
++	/* Stock ccci_plat.ko CCMNI v2 net buffers (separate UL/DL ctrl blocks as MD1 expects!) */
++	rt.MDULNetShareMemBase = base_md + SMEM_OFF_NET_UL;
++	rt.MDULNetShareMemSize = 0x4B000u;
++	rt.MDDLNetShareMemBase = base_md + SMEM_OFF_NET_DL;
++	rt.MDDLNetShareMemSize = 0x6FEA0u;
++	rt.NetPortNum = CCMNI_PORTS;
++	for (i = 0; i < CCMNI_PORTS; i++) {
++		u32 ctrl = base_md + SMEM_OFF_NET_CTRL + i * CCMNI_CTRL_SIZE;
++
++		rt.NetDLCtrlShareMemBase[i] = ctrl;
++		rt.NetDLCtrlShareMemSize[i] = CCMNI_CTRL_UL_OFF;
++		rt.NetULCtrlShareMemBase[i] = ctrl + CCMNI_CTRL_UL_OFF;
++		rt.NetULCtrlShareMemSize[i] = CCMNI_CTRL_SIZE - CCMNI_CTRL_UL_OFF;
++		ccmni_reset_buffers(i);
++	}
++
++	/* Populate stock 288-byte misc_info_t at SMEM_OFF_MISC (prefix/postfix = "CCIF"!) */
++	memset(&misc, 0, sizeof(misc));
++	misc.prefix = 0x46494343u; /* "CCIF" — verified in MD1 ccci_query_misc_info @ 0x60d0 */
++	misc.postfix = 0x46494343u;
++	misc.support_mask = BIT(1) | BIT(2) | BIT(5) | BIT(7);
++	misc.feature_0_val[0] = (u32)md1_phys_base;
++	misc.feature_2_val[0] = 0x5A3C91E7u;
++	misc.feature_3_val[0] = 0u;
++	memcpy_toio(md1_smem_virt + SMEM_OFF_MISC, &misc, sizeof(misc));
++
++	memcpy_toio(md1_smem_virt + SMEM_OFF_RUNTIME, &rt, sizeof(rt));
++	wmb();
++
++	/* Stock ccci.ko writes the 28-byte modem_runtime_tag (7 words) to CCIF+0x140 */
++	tag.prefix            = rt.Prefix;
++	tag.platform_L        = rt.Platform_L;
++	tag.platform_H        = rt.Platform_H;
++	tag.driver_version    = rt.DriverVersion;
++	tag.runtime_data_base = base_md + SMEM_OFF_RUNTIME;
++	tag.runtime_data_size = sizeof(rt);
++	tag.postfix           = rt.Postfix;
++
++	p = (u32 *)&tag;
++	for (i = 0; i < (int)(sizeof(tag) / 4); i++) {
++		writel(p[i], md1_ccif_ap + CCIF_RUNTIME_OFF + i * 4);
++		wmb();
++	}
++
++	msg.data0    = 0xFFFFFFFFu;
++	msg.data1    = MD_INIT_START_BOOT;
++	msg.channel  = CCCI_CONTROL_TX;
++	msg.reserved = MD_INIT_CHK_ID;
++	ccif_send_msg(&msg);
++	md1_st = MD1_HANDSHAKE;
++	pr_info("mt6592-md1: sent 28B tag to CCIF+0x140 (rt_base=0x%08x, rt_size=%zu, misc_size=%zu)\n",
++		tag.runtime_data_base, sizeof(rt), sizeof(misc));
++}
++
++static void md1_handle_rx(const struct ccci_msg *m)
++{
++	unsigned long flags;
++
++	md1_rx_cnt++;
++	md1_last_ch  = m->channel;
++	md1_last_id  = m->data1;
++	md1_last_res = m->reserved;
++	md1_trace_ccci("RX", m);
++
++	if (m->channel == CCCI_CONTROL_RX) {
++		pr_info("mt6592-md1: CTRL RX data0=0x%08x id=0x%08x res=0x%08x (st=%s)\n",
++			m->data0, m->data1, m->reserved, md1_state_names[md1_st]);
++		if (m->data1 == MD_INIT_START_BOOT && m->reserved == MD_INIT_CHK_ID &&
++		    md1_st == MD1_BOOTING) {
++			md1_send_runtime_data();
++		} else if (m->data1 == NORMAL_BOOT_ID && md1_st == MD1_HANDSHAKE) {
++			md1_st = MD1_READY;
++			pr_info("mt6592-md1: MODEM BOOT READY!\n");
++		} else if (m->data1 == MD_EX || m->data1 == MD_EX_REC_OK) {
++			md1_st = MD1_EXCEPTION;
++			pr_err("mt6592-md1: MODEM EXCEPTION id=0x%08x res=0x%08x\n",
++			       m->data1, m->reserved);
++		}
++	} else if (m->channel == CCCI_MD_LOG_RX) {
++		if (kfifo_in_spinlocked(&mdlog_queue, m, 1, &mdlog_lock))
++			wake_up_interruptible(&mdlog_wait);
++		pr_info_ratelimited("mt6592-md1: MDLOG RX %08x %08x %08x\n",
++				    m->data0, m->data1, m->reserved);
++	} else if (m->channel == CCCI_FS_RX) {
++		md1_fs_cnt++;
++		spin_lock_irqsave(&fs_q_lock, flags);
++		if (((fs_head + 1) & 15u) != fs_tail) {
++			fs_ring[fs_head] = m->reserved;
++			fs_head = (fs_head + 1) & 15u;
++		}
++		spin_unlock_irqrestore(&fs_q_lock, flags);
++		wake_up_interruptible(&fs_wq);
++	} else if (m->channel == CCCI_UART2_RX) {
++		md1_tty_rx_cnt++;
++		wake_up_interruptible(&tty0_rx_wq);
++	} else if (m->channel == CCCI_CCMNI1_RX) {
++		ccmni0_rx_poll();
++	} else if (m->channel == CCCI_CCMNI1_TX_ACK) {
++		/* MD1 consumed UL packet(s) */
++	} else if (m->channel == CCCI_RPC_RX) {
++		u32 idx = m->reserved;
++		if (md1_smem_virt && idx < 2u) {
++			void __iomem *slot = md1_smem_virt + SMEM_OFF_RPC + idx * 2052u;
++			u32 op = readl(slot + 0);
++			u32 base_md = (u32)md1_smem_phys - md1_md_offset;
++			u32 count = op == MD_RPC_GET_EINT_ATTR ? 2 : 1;
++			struct ccci_msg rep;
++
++			pr_info("mt6592-md1: RPC RX idx=%u op=0x%08x -> reply packets=%u ret=-1\n",
++				idx, op, count);
++			writel(0xFFFF0000u | (op & 0xFFFFu), slot + 0);
++			writel(count, slot + 4);
++			writel(4u, slot + 8);           /* pkt[0].len = 4 */
++			writel(0xFFFFFFFFu, slot + 12); /* ret = -1 */
++			/* The 78P01 stock EINT helper returns -1 in both packets. */
++			if (count == 2) {
++				writel(4u, slot + 16);
++				writel(0xFFFFFFFFu, slot + 20);
++			}
++			wmb();
++
++			rep.data0    = base_md + SMEM_OFF_RPC + idx * 2052u;
++			rep.data1    = 8u + count * 8u;
++			rep.channel  = CCCI_RPC_TX;
++			rep.reserved = idx;
++			ccif_send_msg(&rep);
++		}
++	} else if (md1_rx_cnt <= 20) {
++		pr_info("mt6592-md1: RX ch=%u data0=0x%08x data1=0x%08x res=0x%08x\n",
++			m->channel, m->data0, m->data1, m->reserved);
++	}
++}
++
++static int md1_ccif_poll_thread(void *arg)
++{
++	while (!kthread_should_stop()) {
++		u32 rch;
++
++		if (md1_ccif_ap && md1_st >= MD1_BOOTING) {
++			if (readl(md1_ccif_ap + CCIF_CON) != 1u)
++				writel(1u, md1_ccif_ap + CCIF_CON);
++			rch = readl(md1_ccif_ap + CCIF_RCHNUM);
++			while (rch & BIT(ccif_rx_idx)) {
++				struct ccci_msg m;
++				u32 off = CCIF_RXCHDATA + ccif_rx_idx * 16;
++
++				rmb();
++				m.data0    = readl(md1_ccif_ap + off + 0);
++				m.data1    = readl(md1_ccif_ap + off + 4);
++				m.channel  = readl(md1_ccif_ap + off + 8);
++				m.reserved = readl(md1_ccif_ap + off + 12);
++				writel(BIT(ccif_rx_idx), md1_ccif_ap + CCIF_ACK);
++				ccif_rx_idx = (ccif_rx_idx + 1) & 7u;
++				md1_handle_rx(&m);
++				rch = readl(md1_ccif_ap + CCIF_RCHNUM);
++			}
++		}
++		if (md1_st == MD1_BOOTING || md1_st == MD1_HANDSHAKE)
++			usleep_range(200, 400);
++		else
++			usleep_range(1500, 3000);
++	}
++	return 0;
++}
++
++/* ---- Hardware remap + SPM power-on + ungate ---- */
++static void md1_program_remaps(phys_addr_t rom_phys, phys_addr_t smem_phys)
++{
++	u32 des, r1;
++
++	/* Match stock ccci_plat.ko set_md_smem_remap() / set_md_rom_rw_mem_remap() */
++	des = (u32)smem_phys - KERN_EMI_BASE;
++	r1 = 0x4F4F4F00u | (((des >> 24) | 0x1u) & 0xFFu);
++	writel(r1, md1_infra + MD1_BANK4_MAP0);
++	writel(0x4F4F4F4Fu, md1_infra + MD1_BANK4_MAP1);
++	wmb();
++
++	des = (u32)rom_phys - KERN_EMI_BASE;
++	r1 = 0x4F4F4F00u | (((des >> 24) | 0x1u) & 0xFFu);
++	writel(r1, md1_infra + MD1_BANK0_MAP0);
++	writel(0x4F4F4F4Fu, md1_infra + MD1_BANK0_MAP1);
++	wmb();
++	pr_info("mt6592-md1: remaps BANK0=0x%08x BANK4=0x%08x (rom=%pa smem=%pa)\n",
++		readl(md1_infra + MD1_BANK0_MAP0), readl(md1_infra + MD1_BANK4_MAP0),
++		&rom_phys, &smem_phys);
++}
++
++static void md1_spm_power_off(void)
++{
++	u32 v;
++	int t;
++
++	writel(0x0B160001u, md1_spm + SPM_POWERON_CFG);
++	writel(readl(md1_infra + TOPAXI_PROT_EN) | MD1_PROT_MASK,
++	       md1_infra + TOPAXI_PROT_EN);
++	for (t = 0; t < 1000; t++) {
++		if ((readl(md1_infra + TOPAXI_PROT_STA1) & MD1_PROT_MASK) == MD1_PROT_MASK)
++			break;
++		udelay(5);
++	}
++	v = readl(md1_spm + SPM_MD_PWR_CON);
++	v |= MD_SRAM_PDN;
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	v |= BIT(1); /* PWR_ISO */
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	v = (v & ~BIT(0)) | BIT(4); /* PWR_RST_B=0, PWR_CLK_DIS=1 */
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	v &= ~(BIT(2) | BIT(3)); /* PWR_ON=0, PWR_ON_2ND=0 */
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	for (t = 0; t < 1000; t++) {
++		if (!(readl(md1_spm + SPM_PWR_STATUS) & MD1_PWR_STA_MASK) &&
++		    !(readl(md1_spm + SPM_PWR_STATUS_S) & MD1_PWR_STA_MASK))
++			break;
++		udelay(5);
++	}
++	mdelay(10);
++}
++
++static void md1_spm_power_on(void)
++{
++	u32 v;
++	int t;
++	static bool pcm_initialized;
++
++	/* Stock spm_module_init() clock/SRCLKENA setup BEFORE MD1 RF boot */
++	writel(0x0B160001u, md1_spm + SPM_POWERON_CFG);
++	writel(0x00000000u, md1_spm + 0x0010u); /* SPM_POWER_ON_VAL0 */
++	writel(0x00015820u, md1_spm + 0x0014u); /* SPM_POWER_ON_VAL1 (SRCLKENA asserted) */
++	writel(0x00000000u, md1_spm + 0x0358u); /* SPM_PCM_PWR_IO_EN */
++	/* Match the stock SPM PCM initialization before the first MD1 start. */
++	if (!pcm_initialized) {
++		const u32 key = 0x0B160000u;
++
++		writel(key | BIT(15), md1_spm + 0x0310u); /* PCM_SW_RESET */
++		writel(key, md1_spm + 0x0310u);
++		writel(key | BIT(3), md1_spm + 0x0310u); /* IM_SLEEP_DVS */
++		/* SRAM isolation/sleep release, IM_NONRP_EN and MIF_APBEN. */
++		writel(key | BIT(11) | BIT(10) | BIT(6) | BIT(3),
++		       md1_spm + 0x0314u);
++		writel(0, md1_spm + 0x0318u); /* PCM_IM_PTR */
++		writel(0, md1_spm + 0x031cu); /* PCM_IM_LEN */
++		pr_info("mt6592-md1: SPM PCM CON0=%08x CON1=%08x IM_LEN=%08x\n",
++			readl(md1_spm + 0x0310u), readl(md1_spm + 0x0314u),
++			readl(md1_spm + 0x031cu));
++		pcm_initialized = true;
++	}
++	writel(0x00000200u, md1_spm + 0x0400u); /* SPM_CLK_CON: CC_CXO32K_RM_EN_MD */
++	writel(0x00000002u, md1_spm + 0x0B04u); /* SPM_PCM_SRC_REQ: BIT(1) */
++	wmb();
++
++	v = readl(md1_spm + SPM_MD_PWR_CON);
++	v |= BIT(2); /* PWR_ON */
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	v |= BIT(3); /* PWR_ON_2ND */
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	for (t = 0; t < 1000; t++) {
++		if ((readl(md1_spm + SPM_PWR_STATUS) & MD1_PWR_STA_MASK) &&
++		    (readl(md1_spm + SPM_PWR_STATUS_S) & MD1_PWR_STA_MASK))
++			break;
++		udelay(5);
++	}
++	v &= ~BIT(4); /* PWR_CLK_DIS = 0 */
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	v &= ~BIT(1); /* PWR_ISO = 0 */
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	v |= BIT(0);  /* PWR_RST_B = 1 */
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	v &= ~MD_SRAM_PDN;
++	writel(v, md1_spm + SPM_MD_PWR_CON);
++	udelay(50);
++
++	/* Release TOPAXI bus protection for MD1 */
++	writel(readl(md1_infra + TOPAXI_PROT_EN) & ~MD1_PROT_MASK,
++	       md1_infra + TOPAXI_PROT_EN);
++	for (t = 0; t < 1000; t++) {
++		if (!(readl(md1_infra + TOPAXI_PROT_STA1) & MD1_PROT_MASK))
++			break;
++		udelay(5);
++	}
++	pr_info("mt6592-md1: SPM powered on (PWR_CON=0x%08x STA=0x%08x)\n",
++		readl(md1_spm + SPM_MD_PWR_CON), readl(md1_spm + SPM_PWR_STATUS));
++}
++
++static void md1_pwrap_rmw(void __iomem *pw, u16 reg, u16 val, u16 mask)
++{
++	int t;
++	u32 cur;
++
++	for (t = 0; t < 10000; t++)
++		if (((readl(pw + 0xA0) >> 16) & 7u) == 0u)
++			break;
++	writel(((u32)(reg >> 1)) << 16, pw + 0x9C);
++	for (t = 0; t < 10000; t++)
++		if (((readl(pw + 0xA0) >> 16) & 7u) == 6u)
++			break;
++	cur = readl(pw + 0xA0) & 0xFFFFu;
++	writel(1u, pw + 0xA4);
++
++	for (t = 0; t < 10000; t++)
++		if (((readl(pw + 0xA0) >> 16) & 7u) == 0u)
++			break;
++	cur = (cur & ~mask) | (val & mask);
++	writel(BIT(31) | (((u32)(reg >> 1)) << 16) | cur, pw + 0x9C);
++	for (t = 0; t < 10000; t++)
++		if (((readl(pw + 0xA0) >> 16) & 7u) == 0u)
++			break;
++}
++
++static u16 md1_pwrap_read(void __iomem *pw, u16 reg)
++{
++	int t;
++	u16 val;
++
++	for (t = 0; t < 10000; t++)
++		if (((readl(pw + 0xA0) >> 16) & 7u) == 0u)
++			break;
++	writel(((u32)(reg >> 1)) << 16, pw + 0x9C);
++	for (t = 0; t < 10000; t++)
++		if (((readl(pw + 0xA0) >> 16) & 7u) == 6u)
++			break;
++	val = readl(pw + 0xA0) & 0xFFFFu;
++	writel(1u, pw + 0xA4);
++	return val;
++}
++
++static void md1_init_pmic_rf(void)
++{
++	void __iomem *pw = ioremap(0x1000D000u, 0x100);
++	if (!pw)
++		return;
++	/* Exact stock MT6322 PMIC_INIT_SETTING_V1() + live stock Android dump (vodafone IT EDGE) */
++	md1_pwrap_rmw(pw, 0x0102, 0x8040, 0x8840); /* RG_BUCK32K_PDN=1, RG_DRV_32K_CK_PDN=0, RG_RTC_75K_CK_PDN=1 */
++	md1_pwrap_rmw(pw, 0x0120, 0x00B1, 0x00B1); /* RG_SRCLKEN_EN=1, RG_SRCLKEN_HW_MODE=1, RG_OSC_HW_MODE=1, RG_AUXADC_SDM_CK_HW_MODE=1 */
++	md1_pwrap_rmw(pw, 0x0148, 0x000A, 0x000A); /* RG_SMT_INT=1, RG_SMT_RTC_32K1V8=1 */
++	md1_pwrap_rmw(pw, 0x0402, 0x0401, 0x0C01); /* VTCXO: LP_SEL=1, RG_VTCXO_EN=1, VTCXO_ON_CTRL=0 (SW ON -> 0x8401) */
++	md1_pwrap_rmw(pw, 0x0404, 0x0201, 0x0301); /* VA: LP_SEL=1, RG_VA_SENSE_SEL=2 */
++	md1_pwrap_rmw(pw, 0x054E, 0x0000, 0x8000); /* VRF18: RG_VRF18_EN=0 (must be 0 for SRCLKEN HW ctrl) */
++	md1_pwrap_rmw(pw, 0x0550, 0x0002, 0x0002); /* VRF18: VRF18_ON_CTRL=1 (SRCLKEN HW control for MT6166 1.8V RF!) */
++	md1_pwrap_rmw(pw, 0x0552, 0x0001, 0x0001); /* VM_LP_SEL=1 */
++	md1_pwrap_rmw(pw, 0x0556, 0x0001, 0x0001); /* VIO18_LP_SEL=1 */
++	md1_pwrap_rmw(pw, 0x0302, 0x4200, 0xC300); /* RG_VPA_CSL=2, RG_VPA_ZX_OS=1 */
++	md1_pwrap_rmw(pw, 0x0310, 0x8080, 0x8080); /* VPA_SFCHG_FEN/REN=1 */
++	md1_pwrap_rmw(pw, 0x0326, 0x0001, 0x0001); /* VPA_DLC_MAP_EN=1 */
++	md1_pwrap_rmw(pw, 0x0514, 0x0001, 0x0001); /* RG_STB_SIM1_SIO=1 */
++	md1_pwrap_rmw(pw, 0x0516, 0x0001, 0x0001); /* VSIM1_LP_SEL=1 */
++	md1_pwrap_rmw(pw, 0x0518, 0x0001, 0x0001); /* VSIM2_LP_SEL=1 */
++	md1_pwrap_rmw(pw, 0x0524, 0x0001, 0x0001); /* RG_STB_SIM2_SIO=1 */
++	md1_pwrap_rmw(pw, 0x0754, 0x0C00, 0x1C00); /* RG_OSR=3 */
++	md1_pwrap_rmw(pw, 0x0756, 0x0514, 0x0F3C); /* RG_ADC_TRIM_CH2/3/5/6_SEL=1 */
++	md1_pwrap_rmw(pw, 0x0776, 0x0003, 0x0003); /* RG_DECI_GDLY_SEL_MODE/VREF18_SELB=1 */
++	md1_pwrap_rmw(pw, 0x0778, 0x8003, 0x8003); /* RG_VREF18_ENB_MD=1, RG_ADC_MD/GPS_STATUS=1 */
++	pr_info("mt6592-md1: PMIC RF init: 0102=%04x 0120=%04x 0402=%04x 054E=%04x 0550=%04x\n",
++		md1_pwrap_read(pw, 0x0102), md1_pwrap_read(pw, 0x0120),
++		md1_pwrap_read(pw, 0x0402), md1_pwrap_read(pw, 0x054E),
++		md1_pwrap_read(pw, 0x0550));
++	iounmap(pw);
++}
++
++static int md1_boot_sequence(struct device *dev)
++{
++	struct device_node *node;
++	struct reserved_mem *rmem;
++	const struct firmware *fw;
++	const u8 *hdr;
++	u32 len;
++	void __iomem *rom_dst, *rgu, *bvec, *bkey, *ben;
++	int ret;
++
++	node = of_find_node_by_name(NULL, "md1-staging");
++	if (!node)
++		return -ENODEV;
++	rmem = of_reserved_mem_lookup(node);
++	of_node_put(node);
++	if (!rmem || rmem->size != MD1_TOTAL_SIZE || !IS_ALIGNED(rmem->base, SZ_32M))
++		return -ENXIO;
++
++	ret = request_firmware_direct(&fw, "modem_1_wg_n.img", dev);
++	if (ret)
++		return ret;
++	if (fw->size < MD1_HEADER_SIZE || fw->size > MD1_PRIVATE_SIZE) {
++		release_firmware(fw);
++		return -EINVAL;
++	}
++	hdr = fw->data + fw->size - MD1_HEADER_SIZE;
++	len = get_unaligned_le32(hdr + 176);
++	if (memcmp(hdr, "CHECK_HEADER", 12) || !len || len > fw->size - MD1_HEADER_SIZE) {
++		release_firmware(fw);
++		return -EINVAL;
++	}
++
++	rom_dst = ioremap_wc(rmem->base, len);
++	if (!rom_dst) {
++		release_firmware(fw);
++		return -ENOMEM;
++	}
++	memcpy_toio(rom_dst, fw->data, len);
++	wmb();
++	iounmap(rom_dst);
++	release_firmware(fw);
++
++	md1_phys_base = rmem->base;
++	md1_smem_phys = rmem->base + MD1_PRIVATE_SIZE;
++	md1_md_offset = ((u32)md1_smem_phys & 0xFE000000u) - 0x40000000u;
++
++	if (!md1_smem_virt) {
++		md1_smem_virt = ioremap_wc(md1_smem_phys, MD1_SMEM_SIZE);
++		if (!md1_smem_virt)
++			return -ENOMEM;
++	}
++	spin_lock_irq(&mdlog_lock);
++	kfifo_reset(&mdlog_queue);
++	spin_unlock_irq(&mdlog_lock);
++	memset_io(md1_smem_virt, 0, MD1_SMEM_SIZE);
++	wmb();
++	md1_st = MD1_STAGED;
++
++	ccif_reset_hw();
++	md1_program_remaps(md1_phys_base, md1_smem_phys);
++	md1_spm_power_on();
++	md1_init_pmic_rf(); /* After SPM asserts SRCLKENA (0x00015820), safe to enable 0x0120 HW mode */
++
++	/* Disable MD1 WDT */
++	rgu = ioremap(MD1_RGU_PHYS, 0x40);
++	if (rgu) {
++		writel(WDT_MD_MODE_KEY, rgu);
++		iounmap(rgu);
++	}
++
++	/* Ungate MD1 CPU */
++	bvec = ioremap(MD1_BOOT_VECTOR_PHYS, 4);
++	bkey = ioremap(MD1_BOOT_KEY_PHYS, 4);
++	ben  = ioremap(MD1_BOOT_EN_PHYS, 4);
++	if (!bvec || !bkey || !ben) {
++		if (bvec) iounmap(bvec);
++		if (bkey) iounmap(bkey);
++		if (ben)  iounmap(ben);
++		return -ENOMEM;
++	}
++	md1_st = MD1_BOOTING;
++	writel(0x3567C766u, bkey);
++	writel(0x00000000u, bvec);
++	writel(0xA3B66175u, ben);
++	wmb();
++	iounmap(bvec);
++	iounmap(bkey);
++	iounmap(ben);
++
++	pr_info("mt6592-md1: MD1 ungated, waiting for CCIF handshake\n");
++	return 0;
++}
++
++/* ---- /dev/ccci_fs (Phase B: NVRAM FS proxy) ---- */
++static int ccci_fs_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	unsigned long size = vma->vm_end - vma->vm_start;
++	unsigned long pfn;
++
++	if (!md1_smem_phys || size > PAGE_ALIGN(sizeof(struct ccci_fs_slot) * CCCI_FS_MAX_BUFFERS) || vma->vm_pgoff)
++		return -EINVAL;
++	pfn = (md1_smem_phys + SMEM_OFF_FS) >> PAGE_SHIFT;
++	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++	return remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
++}
++
++static long ccci_fs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	unsigned long flags;
++	u32 idx = 0;
++	struct ccci_msg msg;
++
++	if (cmd == CCCI_FS_IOCTL_GET_INDEX) {
++		if (wait_event_interruptible(fs_wq, fs_head != fs_tail))
++			return -ERESTARTSYS;
++		spin_lock_irqsave(&fs_q_lock, flags);
++		idx = fs_ring[fs_tail];
++		fs_tail = (fs_tail + 1) & 15u;
++		spin_unlock_irqrestore(&fs_q_lock, flags);
++		return (long)idx;
++	}
++	if (cmd == CCCI_FS_IOCTL_SEND) {
++		struct {
++			u32 length;
++			u32 index;
++		} sm;
++		u32 base_md = (u32)md1_smem_phys - md1_md_offset;
++
++		if (copy_from_user(&sm, (void __user *)arg, sizeof(sm)))
++			return -EFAULT;
++		if (sm.index >= CCCI_FS_MAX_BUFFERS)
++			return -EINVAL;
++		msg.data0    = base_md + SMEM_OFF_FS + sm.index * sizeof(struct ccci_fs_slot);
++		msg.data1    = sm.length + 4u;
++		msg.channel  = CCCI_FS_TX;
++		msg.reserved = sm.index;
++		return ccif_send_msg(&msg);
++	}
++	return -ENOTTY;
++}
++
++static const struct file_operations ccci_fs_fops = {
++	.owner          = THIS_MODULE,
++	.mmap           = ccci_fs_mmap,
++	.unlocked_ioctl = ccci_fs_ioctl,
++};
++
++static struct miscdevice ccci_fs_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name  = "ccci_fs",
++	.fops  = &ccci_fs_fops,
++};
++
++/* ---- /dev/ttyC0 (Phase C: AT command channel over CCCI_UART2) ---- */
++static u32 tty0_rx_avail(struct ccci_tty_smem __iomem *t)
++{
++	u32 r = readl(&t->rx_ctrl.read);
++	u32 w = readl(&t->rx_ctrl.write);
++	u32 l = readl(&t->rx_ctrl.length);
++
++	if (!l || l > CCCI_TTY_BUF_SIZE)
++		return 0;
++	return w >= r ? (w - r) : (l - r + w);
++}
++
++static ssize_t ttyc0_read(struct file *f, char __user *buf, size_t len, loff_t *off)
++{
++	struct ccci_tty_smem __iomem *t;
++	const struct ccci_msg ack = {
++		.data0 = 0xFFFFFFFFu,
++		.data1 = 1u, /* UART2 shared-memory port index */
++		.channel = CCCI_UART2_RX_ACK,
++		.reserved = 0,
++	};
++	u32 r, l, avail, n, part1;
++	u8 *kbuf;
++	int ret;
++
++	if (!len)
++		return 0;
++	if (!md1_smem_virt || md1_st < MD1_READY)
++		return -EAGAIN;
++	t = md1_smem_virt + SMEM_OFF_TTY0;
++	avail = tty0_rx_avail(t);
++	if (!avail) {
++		if (f->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		if (wait_event_interruptible(tty0_rx_wq, tty0_rx_avail(t) > 0))
++			return -ERESTARTSYS;
++		avail = tty0_rx_avail(t);
++	}
++	n = min_t(u32, avail, min_t(size_t, len, 4096));
++	kbuf = kmalloc(n, GFP_KERNEL);
++	if (!kbuf)
++		return -ENOMEM;
++
++	r = readl(&t->rx_ctrl.read);
++	l = readl(&t->rx_ctrl.length);
++	part1 = min(n, l - r);
++	memcpy_fromio(kbuf, t->rx_buf + r, part1);
++	if (n > part1)
++		memcpy_fromio(kbuf + part1, t->rx_buf, n - part1);
++	if (copy_to_user(buf, kbuf, n)) {
++		kfree(kbuf);
++		return -EFAULT;
++	}
++	kfree(kbuf);
++
++	writel((r + n) % l, &t->rx_ctrl.read);
++	wmb();
++	ret = ccif_send_msg(&ack);
++	if (ret)
++		pr_warn_ratelimited("mt6592-md1: UART2 RX ACK failed: %d\n", ret);
++
++	return n;
++}
++
++static ssize_t ttyc0_write(struct file *f, const char __user *buf, size_t len, loff_t *off)
++{
++	struct ccci_tty_smem __iomem *t;
++	u32 r, w, l, free_sp, n, part1;
++	u8 *kbuf;
++	struct ccci_msg msg;
++
++	if (!md1_smem_virt || md1_st < MD1_READY)
++		return -ENODEV;
++	t = md1_smem_virt + SMEM_OFF_TTY0;
++	n = min_t(size_t, len, 2048);
++	kbuf = memdup_user(buf, n);
++	if (IS_ERR(kbuf))
++		return PTR_ERR(kbuf);
++
++	mutex_lock(&tty0_tx_lock);
++	r = readl(&t->tx_ctrl.read);
++	w = readl(&t->tx_ctrl.write);
++	l = readl(&t->tx_ctrl.length);
++	if (!l || l > CCCI_TTY_BUF_SIZE) {
++		mutex_unlock(&tty0_tx_lock);
++		kfree(kbuf);
++		return -EIO;
++	}
++	free_sp = (r > w) ? (r - w - 1) : (l - w + r - 1);
++	if (n > free_sp)
++		n = free_sp;
++	if (n > 0) {
++		part1 = min(n, l - w);
++		memcpy_toio(t->tx_buf + w, kbuf, part1);
++		if (n > part1)
++			memcpy_toio(t->tx_buf, kbuf + part1, n - part1);
++		w = (w + n) % l;
++		writel(w, &t->tx_ctrl.write);
++		wmb();
++		msg.data0    = 0; /* UART data notification, not a mailbox message */
++		msg.data1    = n;
++		msg.channel  = CCCI_UART2_TX;
++		msg.reserved = 0;
++		ccif_send_msg(&msg);
++	}
++	mutex_unlock(&tty0_tx_lock);
++	kfree(kbuf);
++	return n ? (ssize_t)n : -EAGAIN;
++}
++
++static __poll_t ttyc0_poll(struct file *f, poll_table *wait)
++{
++	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
++
++	poll_wait(f, &tty0_rx_wq, wait);
++	if (md1_smem_virt && md1_st >= MD1_READY &&
++	    tty0_rx_avail(md1_smem_virt + SMEM_OFF_TTY0) > 0)
++		mask |= EPOLLIN | EPOLLRDNORM;
++	return mask;
++}
++
++static const struct file_operations ttyc0_fops = {
++	.owner = THIS_MODULE,
++	.read  = ttyc0_read,
++	.write = ttyc0_write,
++	.poll  = ttyc0_poll,
++};
++
++static struct miscdevice ttyc0_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name  = "ttyC0",
++	.fops  = &ttyc0_fops,
++};
++
++/* ---- /dev/mt6592_md1 control sysfs ---- */
++static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "state=%s rx=%u tx=%u fs=%u tty_rx=%u last_ch=%u last_id=0x%08x last_res=0x%08x\n",
++			  md1_state_names[md1_st], md1_rx_cnt, md1_tx_cnt,
++			  md1_fs_cnt, md1_tty_rx_cnt, md1_last_ch, md1_last_id, md1_last_res);
++}
++static DEVICE_ATTR_RO(status);
++
++static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	int ret;
++
++	if (sysfs_streq(buf, "2")) {
++		/* Hot-reset MD1 for live RF diagnostics without rebooting */
++		mutex_lock(&md1_lock);
++		md1_st = MD1_OFF;
++		md1_spm_power_off();
++		md1_rx_cnt = md1_tx_cnt = md1_fs_cnt = md1_tty_rx_cnt = 0;
++		ret = md1_boot_sequence(dev);
++		mutex_unlock(&md1_lock);
++		return ret ? ret : (ssize_t)count;
++	}
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	mutex_lock(&md1_lock);
++	if (md1_st < MD1_BOOTING)
++		ret = md1_boot_sequence(dev);
++	else
++		ret = 0;
++	mutex_unlock(&md1_lock);
++	return ret ? ret : (ssize_t)count;
++}
++static DEVICE_ATTR_WO(boot);
++
++static ssize_t ccif_regs_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	int n = 0;
++
++	if (md1_ccif_ap) {
++		n += sysfs_emit_at(buf, n,
++			"AP: CON=%08x BUSY=%08x START=%08x TCH=%08x RCH=%08x ACK=%08x\n",
++			readl(md1_ccif_ap + 0x00), readl(md1_ccif_ap + 0x04),
++			readl(md1_ccif_ap + 0x08), readl(md1_ccif_ap + 0x0C),
++			readl(md1_ccif_ap + 0x10), readl(md1_ccif_ap + 0x14));
++		n += sysfs_emit_at(buf, n,
++			"AP_TX0: %08x %08x %08x %08x | AP_RX0: %08x %08x %08x %08x\n",
++			readl(md1_ccif_ap + 0x100), readl(md1_ccif_ap + 0x104),
++			readl(md1_ccif_ap + 0x108), readl(md1_ccif_ap + 0x10C),
++			readl(md1_ccif_ap + 0x180), readl(md1_ccif_ap + 0x184),
++			readl(md1_ccif_ap + 0x188), readl(md1_ccif_ap + 0x18C));
++		n += sysfs_emit_at(buf, n,
++			"AP_TAG: %08x %08x %08x %08x %08x %08x %08x\n",
++			readl(md1_ccif_ap + 0x140), readl(md1_ccif_ap + 0x144),
++			readl(md1_ccif_ap + 0x148), readl(md1_ccif_ap + 0x14C),
++			readl(md1_ccif_ap + 0x150), readl(md1_ccif_ap + 0x154),
++			readl(md1_ccif_ap + 0x158));
++	}
++	if (md1_ccif_md) {
++		n += sysfs_emit_at(buf, n,
++			"MD: CON=%08x BUSY=%08x START=%08x TCH=%08x RCH=%08x ACK=%08x\n",
++			readl(md1_ccif_md + 0x00), readl(md1_ccif_md + 0x04),
++			readl(md1_ccif_md + 0x08), readl(md1_ccif_md + 0x0C),
++			readl(md1_ccif_md + 0x10), readl(md1_ccif_md + 0x14));
++	}
++	if (md1_smem_virt) {
++		n += sysfs_emit_at(buf, n,
++			"EXCE: %08x %08x %08x %08x\n",
++			readl(md1_smem_virt + SMEM_OFF_EXCE + 0),
++			readl(md1_smem_virt + SMEM_OFF_EXCE + 4),
++			readl(md1_smem_virt + SMEM_OFF_EXCE + 8),
++			readl(md1_smem_virt + SMEM_OFF_EXCE + 12));
++	}
++	return n;
++}
++static DEVICE_ATTR_RO(ccif_regs);
++
++static struct attribute *md1_attrs[] = {
++	&dev_attr_status.attr,
++	&dev_attr_boot.attr,
++	&dev_attr_ccif_regs.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(md1);
++
++static struct miscdevice md1_misc = {
++	.minor  = MISC_DYNAMIC_MINOR,
++	.name   = "mt6592_md1",
++	.groups = md1_groups,
++};
++
++/* Android mdlogger exchanges whole CCCI messages on the log channels. */
++static ssize_t mdlog_read(struct file *file, char __user *buf, size_t count,
++			  loff_t *offset)
++{
++	struct ccci_msg msg;
++	int ret;
++
++	if (count < sizeof(msg))
++		return -EINVAL;
++	for (;;) {
++		ret = mutex_lock_interruptible(&mdlog_read_lock);
++		if (ret)
++			return ret;
++		if (kfifo_out_spinlocked(&mdlog_queue, &msg, 1, &mdlog_lock))
++			break;
++		mutex_unlock(&mdlog_read_lock);
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(mdlog_wait,
++					       !kfifo_is_empty(&mdlog_queue));
++		if (ret)
++			return ret;
++	}
++	ret = copy_to_user(buf, &msg, sizeof(msg)) ? -EFAULT : sizeof(msg);
++	mutex_unlock(&mdlog_read_lock);
++	return ret;
++}
++
++static ssize_t mdlog_write(struct file *file, const char __user *buf,
++			   size_t count, loff_t *offset)
++{
++	struct ccci_msg msg;
++	int ret;
++
++	if (count != sizeof(msg))
++		return -EINVAL;
++	if (READ_ONCE(md1_st) != MD1_READY)
++		return -EAGAIN;
++	if (copy_from_user(&msg, buf, sizeof(msg)))
++		return -EFAULT;
++	msg.channel = CCCI_MD_LOG_TX;
++	ret = ccif_send_msg(&msg);
++	return ret ? ret : sizeof(msg);
++}
++
++static __poll_t mdlog_poll(struct file *file, poll_table *wait)
++{
++	poll_wait(file, &mdlog_wait, wait);
++	return kfifo_is_empty(&mdlog_queue) ? 0 : EPOLLIN | EPOLLRDNORM;
++}
++
++static long mdlog_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	if (cmd != MD1_LOG_ALLOC)
++		return -ENOTTY;
++	if (!md1_smem_phys)
++		return -ENODEV;
++	/* The stock binary uses the return value as the MD address and arg as length. */
++	if (arg && put_user(MD1_LOG_SIZE, (u32 __user *)arg))
++		return -EFAULT;
++	return (u32)md1_smem_phys - md1_md_offset + SMEM_OFF_MDLOG;
++}
++
++static int mdlog_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	if (!md1_smem_phys)
++		return -ENODEV;
++	if (vma->vm_pgoff || vma->vm_end - vma->vm_start > MD1_LOG_SIZE)
++		return -EINVAL;
++	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
++	return vm_iomap_memory(vma, md1_smem_phys + SMEM_OFF_MDLOG,
++			      MD1_LOG_SIZE);
++}
++
++static const struct file_operations mdlog_rx_fops = {
++	.owner = THIS_MODULE,
++	.read = mdlog_read,
++	.poll = mdlog_poll,
++	.unlocked_ioctl = mdlog_ioctl,
++	.mmap = mdlog_mmap,
++};
++
++static const struct file_operations mdlog_tx_fops = {
++	.owner = THIS_MODULE,
++	.write = mdlog_write,
++	.unlocked_ioctl = mdlog_ioctl,
++	.mmap = mdlog_mmap,
++};
++
++static struct miscdevice mdlog_rx_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "ccci_md_log_rx",
++	.fops = &mdlog_rx_fops,
++	.mode = 0600,
++};
++
++static struct miscdevice mdlog_tx_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "ccci_md_log_tx",
++	.fops = &mdlog_tx_fops,
++	.mode = 0600,
++};
++
++static int __init mt6592_md1_init(void)
++{
++	md1_infra   = ioremap(INFRA_PHYS_BASE, 0x1000);
++	md1_spm     = ioremap(SPM_PHYS_BASE, 0x1000);
++	md1_ccif_ap = ioremap(AP_CCIF0_PHYS_BASE, 0x1000);
++	md1_ccif_md = ioremap(MD_CCIF0_PHYS_BASE, 0x1000);
++	if (!md1_infra || !md1_spm || !md1_ccif_ap)
++		return -ENOMEM;
++
++	misc_register(&md1_misc);
++	misc_register(&ccci_fs_misc);
++	misc_register(&ttyc0_misc);
++	if (misc_register(&mdlog_rx_misc))
++		pr_warn("mt6592-md1: unable to register MDLOG receiver\n");
++	else if (misc_register(&mdlog_tx_misc)) {
++		misc_deregister(&mdlog_rx_misc);
++		pr_warn("mt6592-md1: unable to register MDLOG transmitter\n");
++	}
++	ccmni0_dev = alloc_netdev(0, "ccmni0", NET_NAME_ENUM, ccmni0_setup);
++	if (ccmni0_dev) {
++		if (register_netdev(ccmni0_dev) != 0) {
++			free_netdev(ccmni0_dev);
++			ccmni0_dev = NULL;
++		}
++	}
++	md1_poll_task = kthread_run(md1_ccif_poll_thread, NULL, "mt6592_md1_ccif");
++	pr_info("mt6592-md1: registered /dev/mt6592_md1, /dev/ccci_fs, /dev/ttyC0, ccmni0\n");
++	return 0;
++}
++late_initcall(mt6592_md1_init);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MT6592 open-source MD1 modem CCCI driver");
 --- /dev/null
 +++ b/drivers/misc/mt6592_platform_subsys.c
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,734 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * mt6592_platform_subsys.c - Open-source Linux 6.18 platform bring-up driver for
@@ -154,7 +2168,7 @@
 + *   2. Modem MD1 CCCI mailbox (AP_CCIF0 @ 0x1020A000, MD_CCIF0 @ 0x1020B000, IRQ 164)
 + *      exposed via /dev/mt6592_ccci.
 + *   3. CONNSYS Wi-Fi/BT/GPS/FM bring-up:
-+ *      - MT6322 PMIC LDOs VCN18 (0x0512), VCN28 (0x051C), VCN33_WIFI (0x0516/0x0518)
++ *      - MT6322 PMIC LDOs VCN18 (0x0512), VCN28 (0x041C); VCN33 PA (0x0416/0x0418) via mt6592_pmic_rmw()
 + *      - SPM_CONN_PWR_CON (0x10006280) power-on sequence
 + *      - CONNSYS EMI shared RAM mapping (upper window of the dedicated 1 MiB reservation) + Chip ID read (0x18070000)
 + *      - Exposed via /dev/mt6592_connsys.
@@ -240,6 +2254,32 @@
 +	writel(1, pwrap_base + PWRAP_WACS2_RDATA + 4);	/* VLDCLR */
 +	return val;
 +}
++
++
++/* Read-modify-write of an MT6322 register through PMIC_WRAP, for the
++ * Wi-Fi/WMT module (VCN33 PA LDO control). */
++static DEFINE_SPINLOCK(mt6592_pmic_lock);
++int mt6592_pmic_rmw(u16 reg, u16 mask, u16 val)
++{
++	unsigned long flags;
++	u16 v;
++
++	if (!pwrap_base)
++		return -ENODEV;
++	spin_lock_irqsave(&mt6592_pmic_lock, flags);
++	v = mt6592_pwrap_read(reg);
++	v = (v & ~mask) | (val & mask);
++	mt6592_pwrap_write(reg, v);
++	spin_unlock_irqrestore(&mt6592_pmic_lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6592_pmic_rmw);
++
++u16 mt6592_pmic_read(u16 reg)
++{
++	return mt6592_pwrap_read(reg);
++}
++EXPORT_SYMBOL_GPL(mt6592_pmic_read);
 +
 +/*
 + * Reboot and power-off as the stock kernel (wdt_arch_reset, mt_power_off).
@@ -389,8 +2429,13 @@
 +	u32 v;
 +	int retry;
 +
-+	if (conn_powered || !connsys_emi)
++	if (conn_powered)
 +		return;
++	if (!connsys_emi) {
++		pr_err("mt6592-subsys: CONNSYS EMI window %#x not mappable (missing no-map reservation?)\n",
++		       CONNSYS_EMI_PHYS);
++		return;
++	}
 +
 +	infra = ioremap(0x10001000u, 0x1000);
 +	if (!infra)
@@ -402,12 +2447,16 @@
 +		return;
 +	}
 +
-+	/* 1. Enable MT6322 CONNSYS LDOs (exact regs from mtk_wcn_consys_hw.c):
-+	 *    VCN18 (0x0512 bit 14), VCN28 (0x041C bits 14|12), VCN33_WIFI (0x0516 bit 12) */
-+	mt6592_pwrap_write(0x0512, 0x4000);
++	/* 1. CONNSYS LDOs as stock mtk_wcn_consys_hw_reg_ctrl(on, co_clock_en=0):
++	 *    VCN18: 0x512 bit 1 (LP mode) = 0, bit 14 (EN) = 1
++	 *    VCN28: 0x41C bit 14 (ON_CTRL = HW mode) = 1, bit 12 (EN) = 1
++	 *    Read-modify-write: the other bits of these registers belong to
++	 *    other LDOs. (The old code wrote whole registers and also 0x516,
++	 *    which is not a CONNSYS LDO.) VCN33 (Wi-Fi/BT PA) is switched by
++	 *    the WMT driver around RF calibration and by the Wi-Fi driver. */
++	mt6592_pmic_rmw(0x0512, BIT(1) | BIT(14), BIT(14));
 +	udelay(150);
-+	mt6592_pwrap_write(0x041C, 0x5000);
-+	mt6592_pwrap_write(0x0516, 0x1000);
++	mt6592_pmic_rmw(0x041C, BIT(14) | BIT(12), BIT(14) | BIT(12));
 +	msleep(2);
 +
 +	/* 2. Ungate INFRA_CONNMCU clock (0x10001084 bit 26) & set EMI mapping (0x10001310) */
@@ -415,38 +2464,63 @@
 +	writel((v & ~GENMASK(11, 0)) | BIT(12) | (CONNSYS_EMI_PHYS >> 20),
 +	       infra + 0x310);
 +	readl(infra + 0x310);
-+	iounmap(infra);
 +
-+	/* 3. Exact SPM_CONN_PWR_CON (0x10006280) power-on sequence from mtk_wcn_consys_hw.c */
-+	if (spm_base) {
-+		writel(0x0B160001u, spm_base + SPM_POWERON_CFG);
-+		v = readl(spm_base + SPM_CONN_PWR_CON);
-+		v |= BIT(2); /* PWR_ON */
-+		writel(v, spm_base + SPM_CONN_PWR_CON);
-+		udelay(20);
-+		v |= BIT(8); /* CONSYS_SRAM_CONN_PD_BIT = 1 (power ON MCU SRAM!) */
-+		writel(v, spm_base + SPM_CONN_PWR_CON);
-+		v |= BIT(3); /* PWR_ON_2ND */
-+		writel(v, spm_base + SPM_CONN_PWR_CON);
-+		v &= ~BIT(4); /* CLK_CTRL = 0 */
-+		writel(v, spm_base + SPM_CONN_PWR_CON);
-+		udelay(20);
-+		v &= ~BIT(1); /* PWR_ISO = 0 */
-+		writel(v, spm_base + SPM_CONN_PWR_CON);
-+		v |= BIT(0); /* PWR_RST_B = 1 */
-+		writel(v, spm_base + SPM_CONN_PWR_CON);
++	/* 3. SPM CONN MTCMOS power-on, as stock spm_mtcmos_ctrl_connsys(STA_POWER_ON)
++	 *    (mt_spm_mtcmos.c, reached through conn_power_on()):
++	 *    PWR_ON, PWR_ON_S, wait PWR_STATUS/PWR_STATUS_S bit 1, CLK_DIS=0,
++	 *    ISO=0, RST_B=1, SRAM_PDN (bit 8) = 0, then release the CONN bus
++	 *    protection (TOPAXI_PROT_EN 0x10001220 mask 0x104, wait STA1 0x10001228).
++	 *    The previous code SET bit 8 (keeping the CONNSYS SRAM powered down) and
++	 *    never released the bus protection, so any CONNSYS register access
++	 *    could stall the AXI bus. */
++	if (!spm_base) {
++		iounmap(infra);
++		return;
 +	}
-+	udelay(50);
++	writel(0x0B160001u, spm_base + SPM_POWERON_CFG);
++	writel(readl(spm_base + SPM_CONN_PWR_CON) | BIT(2), spm_base + SPM_CONN_PWR_CON);
++	writel(readl(spm_base + SPM_CONN_PWR_CON) | BIT(3), spm_base + SPM_CONN_PWR_CON);
++	for (retry = 0; retry < 1000; retry++) {
++		if ((readl(spm_base + 0x060c) & BIT(1)) && (readl(spm_base + 0x0610) & BIT(1)))
++			break;
++		udelay(10);
++	}
++	if (retry == 1000) {
++		pr_err("mt6592-subsys: CONNSYS power ack missing (STATUS=%#x/%#x), Wi-Fi left off\n",
++		       readl(spm_base + 0x060c), readl(spm_base + 0x0610));
++		iounmap(infra);
++		return;
++	}
++	writel(readl(spm_base + SPM_CONN_PWR_CON) & ~BIT(4), spm_base + SPM_CONN_PWR_CON);
++	writel(readl(spm_base + SPM_CONN_PWR_CON) & ~BIT(1), spm_base + SPM_CONN_PWR_CON);
++	writel(readl(spm_base + SPM_CONN_PWR_CON) | BIT(0), spm_base + SPM_CONN_PWR_CON);
++	writel(readl(spm_base + SPM_CONN_PWR_CON) & ~BIT(8), spm_base + SPM_CONN_PWR_CON);
 +
-+	/* 4. Poll CONSYS_CHIP_ID_REG (0x18070008) for 0x6592 */
++	writel(readl(infra + 0x0220) & ~0x0104u, infra + 0x0220);
++	for (retry = 0; retry < 1000; retry++) {
++		if (!(readl(infra + 0x0228) & 0x0104u))
++			break;
++		udelay(10);
++	}
++	if (retry == 1000) {
++		pr_err("mt6592-subsys: CONNSYS bus protection not released (STA1=%#x), Wi-Fi left off\n",
++		       readl(infra + 0x0228));
++		iounmap(infra);
++		return;
++	}
++	iounmap(infra);
++	udelay(10); /* stock: 26 MHz ready */
++
++	/* 4. Poll CONSYS_CHIP_ID_REG (0x18070008) for 0x6592 (stock: 10 x 20 ms) */
 +	if (connsys_base) {
 +		for (retry = 0; retry < 10; retry++) {
 +			conn_chip_id = readl(connsys_base + 0x0008) & 0xFFFFu;
 +			if (conn_chip_id == 0x6592 || conn_chip_id == 0x6582)
 +				break;
-+			msleep(10);
++			msleep(20);
 +		}
 +	}
++	msleep(5);
 +	conn_powered = 1;
 +	pr_info("mt6592-subsys: CONNSYS powered ON (chip_id=0x%04x, emi=0x%08x)\n",
 +		conn_chip_id, CONNSYS_EMI_PHYS);
@@ -455,7 +2529,7 @@
 +
 +u32 mt6592_connsys_get_chip_id(void)
 +{
-+	return conn_chip_id ? conn_chip_id : 0x6592u;
++	return conn_chip_id;
 +}
 +EXPORT_SYMBOL_GPL(mt6592_connsys_get_chip_id);
 +
@@ -718,6 +2792,81 @@
 +	}
 +}
 +
++/* ---- LED Flashlight / Torch (verified from stock FL_Enable / FL_Disable) ----
++ * GPIO 115 = FLASH_EN, GPIO 13 = TORCH_EN, GPIO 116 = FLASH_MODE (1=TORCH, 0=FLASH)
++ */
++static int flash_mode_state;
++
++static void mt6592_gpio_cfg_out(int pin, int val)
++{
++	u32 mode_off, shift, m, bank, bit;
++
++	if (!gpad_gpio_base)
++		return;
++	mode_off = 0x0C00u + (pin / 5) * 0x10u;
++	shift = (pin % 5) * 3;
++	m = readw(gpad_gpio_base + mode_off);
++	m &= ~(7u << shift); /* MODE = 0 (GPIO) */
++	writew(m, gpad_gpio_base + mode_off);
++
++	bank = pin >> 4;
++	bit = 1u << (pin & 15);
++	writew(bit, gpad_gpio_base + 0x0000u + bank * 0x10u + 0x4u); /* DIR_SET = OUT */
++	writew(bit, gpad_gpio_base + 0x0400u + bank * 0x10u + (val ? 0x4u : 0x8u)); /* DOUT SET/CLR */
++}
++
++static void mt6592_set_torch(int mode)
++{
++	if (mode == 1) {
++		/* TORCH ON (exact stock FL_Enable g_duty==0) */
++		mt6592_gpio_cfg_out(115, 1);
++		msleep(10);
++		mt6592_gpio_cfg_out(13, 1);
++		msleep(10);
++		mt6592_gpio_cfg_out(116, 1);
++	} else if (mode == 2) {
++		/* FLASH HIGH (exact stock FL_Enable g_duty!=0) */
++		mt6592_gpio_cfg_out(115, 1);
++		msleep(10);
++		mt6592_gpio_cfg_out(13, 1);
++		msleep(10);
++		mt6592_gpio_cfg_out(116, 0);
++	} else {
++		/* OFF (exact stock FL_Disable) */
++		mt6592_gpio_cfg_out(116, 1);
++		mt6592_gpio_cfg_out(13, 0);
++		msleep(10);
++		mt6592_gpio_cfg_out(115, 0);
++		mode = 0;
++	}
++	flash_mode_state = mode;
++}
++
++static ssize_t torch_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", flash_mode_state);
++}
++
++static ssize_t torch_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	int v = 0;
++
++	if (kstrtoint(buf, 10, &v) < 0)
++		return -EINVAL;
++	mt6592_set_torch(v);
++	return count;
++}
++static DEVICE_ATTR_RW(torch);
++static struct attribute *flash_attrs[] = { &dev_attr_torch.attr, NULL };
++ATTRIBUTE_GROUPS(flash);
++
++static struct miscdevice flash_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name  = "mt6592_flash",
++	.groups = flash_groups,
++};
++
 +static int __init mt6592_subsys_late_init(void)
 +{
 +	void __iomem *infra = ioremap(0x10001000u, 0x1000);
@@ -736,7 +2885,8 @@
 +	mt6592_gamepad_init();
 +	misc_register(&ccci_misc);
 +	misc_register(&connsys_misc);
-+	pr_info("mt6592-subsys: registered /dev/mt6592_ccci and /dev/mt6592_connsys\n");
++	misc_register(&flash_misc);
++	pr_info("mt6592-subsys: registered /dev/mt6592_ccci, connsys, flash\n");
 +	return 0;
 +}
 +late_initcall(mt6592_subsys_late_init);
@@ -744,8 +2894,789 @@
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("MT6592 open-source subsystem bring-up (MFG/Lima, CCCI, CONNSYS)");
 --- /dev/null
++++ b/drivers/misc/ov8858_stock_regs.h
+@@ -0,0 +1,371 @@
++/* Auto-extracted from 78P01 stock_kernel.bin (OV8858Open + OV8858PreviewSetting) */
++#ifndef OV8858_STOCK_REGS_H
++#define OV8858_STOCK_REGS_H
++struct ov8858_reg { u16 reg; u8 val; };
++static const struct ov8858_reg ov8858_init_regs[] = {
++	{ 0x0103, 0x01 },
++	{ 0x0100, 0x00 },
++	{ 0x0100, 0x00 },
++	{ 0x0100, 0x00 },
++	{ 0x0100, 0x00 },
++	{ 0x3021, 0x63 },
++	{ 0x0302, 0x19 },
++	{ 0x0303, 0x00 },
++	{ 0x0304, 0x03 },
++	{ 0x030e, 0x00 },
++	{ 0x030f, 0x09 },
++	{ 0x0312, 0x01 },
++	{ 0x031e, 0x0c },
++	{ 0x3600, 0x00 },
++	{ 0x3601, 0x00 },
++	{ 0x3602, 0x00 },
++	{ 0x3603, 0x00 },
++	{ 0x3604, 0x22 },
++	{ 0x3605, 0x30 },
++	{ 0x3606, 0x00 },
++	{ 0x3607, 0x20 },
++	{ 0x3608, 0x11 },
++	{ 0x3609, 0x28 },
++	{ 0x360a, 0x00 },
++	{ 0x360b, 0x06 },
++	{ 0x360c, 0xdc },
++	{ 0x360d, 0x40 },
++	{ 0x360e, 0x0c },
++	{ 0x360f, 0x20 },
++	{ 0x3610, 0x07 },
++	{ 0x3611, 0x20 },
++	{ 0x3612, 0x88 },
++	{ 0x3613, 0x80 },
++	{ 0x3614, 0x58 },
++	{ 0x3615, 0x00 },
++	{ 0x3616, 0x4a },
++	{ 0x3617, 0xb0 },
++	{ 0x3618, 0x56 },
++	{ 0x3619, 0x70 },
++	{ 0x361a, 0x99 },
++	{ 0x361b, 0x00 },
++	{ 0x361c, 0x07 },
++	{ 0x361d, 0x00 },
++	{ 0x361e, 0x00 },
++	{ 0x361f, 0x00 },
++	{ 0x3638, 0xff },
++	{ 0x3633, 0x0c },
++	{ 0x3634, 0x0c },
++	{ 0x3635, 0x0c },
++	{ 0x3636, 0x0c },
++	{ 0x3645, 0x13 },
++	{ 0x3646, 0x83 },
++	{ 0x364a, 0x07 },
++	{ 0x3015, 0x01 },
++	{ 0x3018, 0x72 },
++	{ 0x3020, 0x93 },
++	{ 0x3022, 0x01 },
++	{ 0x3034, 0x00 },
++	{ 0x3106, 0x01 },
++	{ 0x3305, 0xf1 },
++	{ 0x3308, 0x00 },
++	{ 0x3309, 0x28 },
++	{ 0x330a, 0x00 },
++	{ 0x330b, 0x20 },
++	{ 0x330c, 0x00 },
++	{ 0x330d, 0x00 },
++	{ 0x330e, 0x00 },
++	{ 0x330f, 0x40 },
++	{ 0x3307, 0x04 },
++	{ 0x3500, 0x00 },
++	{ 0x3501, 0x4d },
++	{ 0x3502, 0x40 },
++	{ 0x3503, 0x00 },
++	{ 0x3505, 0x80 },
++	{ 0x3508, 0x04 },
++	{ 0x3509, 0x00 },
++	{ 0x350c, 0x00 },
++	{ 0x350d, 0x80 },
++	{ 0x3510, 0x00 },
++	{ 0x3511, 0x02 },
++	{ 0x3512, 0x00 },
++	{ 0x3700, 0x18 },
++	{ 0x3701, 0x0c },
++	{ 0x3702, 0x28 },
++	{ 0x3703, 0x19 },
++	{ 0x3704, 0x14 },
++	{ 0x3705, 0x00 },
++	{ 0x3706, 0x35 },
++	{ 0x3707, 0x04 },
++	{ 0x3708, 0x24 },
++	{ 0x3709, 0x33 },
++	{ 0x370a, 0x00 },
++	{ 0x370b, 0xb5 },
++	{ 0x370c, 0x04 },
++	{ 0x3718, 0x12 },
++	{ 0x3719, 0x31 },
++	{ 0x3712, 0x42 },
++	{ 0x3714, 0x24 },
++	{ 0x371e, 0x19 },
++	{ 0x371f, 0x40 },
++	{ 0x3720, 0x05 },
++	{ 0x3721, 0x05 },
++	{ 0x3724, 0x06 },
++	{ 0x3725, 0x01 },
++	{ 0x3726, 0x06 },
++	{ 0x3728, 0x05 },
++	{ 0x3729, 0x02 },
++	{ 0x372a, 0x03 },
++	{ 0x372b, 0x53 },
++	{ 0x372c, 0xa3 },
++	{ 0x372d, 0x53 },
++	{ 0x372e, 0x06 },
++	{ 0x372f, 0x10 },
++	{ 0x3730, 0x01 },
++	{ 0x3731, 0x06 },
++	{ 0x3732, 0x14 },
++	{ 0x3733, 0x10 },
++	{ 0x3734, 0x40 },
++	{ 0x3736, 0x20 },
++	{ 0x373a, 0x05 },
++	{ 0x373b, 0x06 },
++	{ 0x373e, 0x03 },
++	{ 0x3755, 0x10 },
++	{ 0x3758, 0x00 },
++	{ 0x3759, 0x4c },
++	{ 0x375a, 0x06 },
++	{ 0x375b, 0x13 },
++	{ 0x375c, 0x20 },
++	{ 0x375d, 0x02 },
++	{ 0x375e, 0x00 },
++	{ 0x375f, 0x14 },
++	{ 0x3768, 0x22 },
++	{ 0x3769, 0x44 },
++	{ 0x376a, 0x44 },
++	{ 0x3761, 0x00 },
++	{ 0x3762, 0x00 },
++	{ 0x3763, 0x00 },
++	{ 0x3766, 0xff },
++	{ 0x376b, 0x00 },
++	{ 0x3772, 0x23 },
++	{ 0x3773, 0x02 },
++	{ 0x3774, 0x16 },
++	{ 0x3775, 0x12 },
++	{ 0x3776, 0x04 },
++	{ 0x3777, 0x00 },
++	{ 0x3778, 0x1b },
++	{ 0x37a0, 0x44 },
++	{ 0x37a1, 0x3d },
++	{ 0x37a2, 0x3d },
++	{ 0x37a3, 0x00 },
++	{ 0x37a4, 0x00 },
++	{ 0x37a5, 0x00 },
++	{ 0x37a6, 0x00 },
++	{ 0x37a7, 0x44 },
++	{ 0x37a8, 0x4c },
++	{ 0x37a9, 0x4c },
++	{ 0x3760, 0x00 },
++	{ 0x376f, 0x01 },
++	{ 0x37aa, 0x44 },
++	{ 0x37ab, 0x2e },
++	{ 0x37ac, 0x2e },
++	{ 0x37ad, 0x33 },
++	{ 0x37ae, 0x0d },
++	{ 0x37af, 0x0d },
++	{ 0x37b0, 0x00 },
++	{ 0x37b1, 0x00 },
++	{ 0x37b2, 0x00 },
++	{ 0x37b3, 0x42 },
++	{ 0x37b4, 0x42 },
++	{ 0x37b5, 0x33 },
++	{ 0x37b6, 0x00 },
++	{ 0x37b7, 0x00 },
++	{ 0x37b8, 0x00 },
++	{ 0x37b9, 0xff },
++	{ 0x3800, 0x00 },
++	{ 0x3801, 0x0c },
++	{ 0x3802, 0x00 },
++	{ 0x3803, 0x0c },
++	{ 0x3804, 0x0c },
++	{ 0x3805, 0xd3 },
++	{ 0x3806, 0x09 },
++	{ 0x3807, 0xa3 },
++	{ 0x3808, 0x06 },
++	{ 0x3809, 0x60 },
++	{ 0x380a, 0x04 },
++	{ 0x380b, 0xc8 },
++	{ 0x380c, 0x07 },
++	{ 0x380d, 0x88 },
++	{ 0x380e, 0x04 },
++	{ 0x380f, 0xdc },
++	{ 0x3810, 0x00 },
++	{ 0x3811, 0x04 },
++	{ 0x3813, 0x02 },
++	{ 0x3814, 0x03 },
++	{ 0x3815, 0x01 },
++	{ 0x3820, 0x00 },
++	{ 0x3821, 0x67 },
++	{ 0x382a, 0x03 },
++	{ 0x382b, 0x01 },
++	{ 0x3830, 0x08 },
++	{ 0x3836, 0x02 },
++	{ 0x3837, 0x18 },
++	{ 0x3841, 0xff },
++	{ 0x3846, 0x48 },
++	{ 0x3d85, 0x14 },
++	{ 0x3f08, 0x08 },
++	{ 0x3f0a, 0x80 },
++	{ 0x4000, 0xf1 },
++	{ 0x4001, 0x10 },
++	{ 0x4005, 0x10 },
++	{ 0x4002, 0x27 },
++	{ 0x4009, 0x81 },
++	{ 0x400b, 0x0c },
++	{ 0x401b, 0x00 },
++	{ 0x401d, 0x00 },
++	{ 0x4020, 0x00 },
++	{ 0x4021, 0x04 },
++	{ 0x4022, 0x04 },
++	{ 0x4023, 0xb9 },
++	{ 0x4024, 0x05 },
++	{ 0x4025, 0x2a },
++	{ 0x4026, 0x05 },
++	{ 0x4027, 0x2b },
++	{ 0x4028, 0x00 },
++	{ 0x4029, 0x02 },
++	{ 0x402a, 0x04 },
++	{ 0x402b, 0x04 },
++	{ 0x402c, 0x02 },
++	{ 0x402d, 0x02 },
++	{ 0x402e, 0x08 },
++	{ 0x402f, 0x02 },
++	{ 0x401f, 0x00 },
++	{ 0x4034, 0x3f },
++	{ 0x403d, 0x04 },
++	{ 0x4300, 0xff },
++	{ 0x4301, 0x00 },
++	{ 0x4302, 0x0f },
++	{ 0x4316, 0x00 },
++	{ 0x4500, 0x38 },
++	{ 0x4503, 0x18 },
++	{ 0x4600, 0x00 },
++	{ 0x4601, 0xcb },
++	{ 0x481f, 0x32 },
++	{ 0x4837, 0x1a },
++	{ 0x4850, 0x10 },
++	{ 0x4851, 0x32 },
++	{ 0x4b00, 0x2a },
++	{ 0x4b0d, 0x00 },
++	{ 0x4d00, 0x04 },
++	{ 0x4d01, 0x18 },
++	{ 0x4d02, 0xc3 },
++	{ 0x4d03, 0xff },
++	{ 0x4d04, 0xff },
++	{ 0x4d05, 0xff },
++	{ 0x5000, 0x7e },
++	{ 0x5001, 0x01 },
++	{ 0x5002, 0x08 },
++	{ 0x5003, 0x20 },
++	{ 0x5046, 0x12 },
++	{ 0x5901, 0x00 },
++	{ 0x5e00, 0x00 },
++	{ 0x5e01, 0x41 },
++	{ 0x382d, 0x7f },
++	{ 0x4825, 0x3a },
++	{ 0x4826, 0x40 },
++	{ 0x4808, 0x25 },
++	{ 0x0100, 0x01 },
++};
++static const struct ov8858_reg ov8858_preview_regs[] = {
++	{ 0x0100, 0x00 },
++	{ 0x030f, 0x09 },
++	{ 0x3501, 0x4d },
++	{ 0x3502, 0x40 },
++	{ 0x3508, 0x04 },
++	{ 0x3700, 0x18 },
++	{ 0x3701, 0x0c },
++	{ 0x3702, 0x28 },
++	{ 0x3703, 0x19 },
++	{ 0x3704, 0x14 },
++	{ 0x3706, 0x35 },
++	{ 0x3707, 0x04 },
++	{ 0x3708, 0x24 },
++	{ 0x3709, 0x33 },
++	{ 0x370a, 0x00 },
++	{ 0x370b, 0xb5 },
++	{ 0x370c, 0x04 },
++	{ 0x3718, 0x12 },
++	{ 0x3712, 0x42 },
++	{ 0x371e, 0x19 },
++	{ 0x371f, 0x40 },
++	{ 0x3720, 0x05 },
++	{ 0x3721, 0x05 },
++	{ 0x3724, 0x06 },
++	{ 0x3725, 0x01 },
++	{ 0x3726, 0x06 },
++	{ 0x3728, 0x05 },
++	{ 0x3729, 0x02 },
++	{ 0x372a, 0x03 },
++	{ 0x372b, 0x53 },
++	{ 0x372c, 0xa3 },
++	{ 0x372d, 0x53 },
++	{ 0x372e, 0x06 },
++	{ 0x372f, 0x10 },
++	{ 0x3730, 0x01 },
++	{ 0x3731, 0x06 },
++	{ 0x3732, 0x14 },
++	{ 0x3736, 0x20 },
++	{ 0x373a, 0x05 },
++	{ 0x373b, 0x06 },
++	{ 0x373e, 0x03 },
++	{ 0x375a, 0x06 },
++	{ 0x375b, 0x13 },
++	{ 0x375d, 0x02 },
++	{ 0x375f, 0x14 },
++	{ 0x3772, 0x23 },
++	{ 0x3773, 0x02 },
++	{ 0x3774, 0x16 },
++	{ 0x3775, 0x12 },
++	{ 0x3776, 0x04 },
++	{ 0x3778, 0x1b },
++	{ 0x37a0, 0x44 },
++	{ 0x37a1, 0x3d },
++	{ 0x37a2, 0x3d },
++	{ 0x37a7, 0x44 },
++	{ 0x37a8, 0x4c },
++	{ 0x37a9, 0x4c },
++	{ 0x37aa, 0x44 },
++	{ 0x37ab, 0x2e },
++	{ 0x37ac, 0x2e },
++	{ 0x37ad, 0x33 },
++	{ 0x37ae, 0x0d },
++	{ 0x37af, 0x0d },
++	{ 0x37b3, 0x42 },
++	{ 0x37b4, 0x42 },
++	{ 0x37b5, 0x33 },
++	{ 0x3808, 0x06 },
++	{ 0x3809, 0x60 },
++	{ 0x380a, 0x04 },
++	{ 0x380b, 0xc8 },
++	{ 0x380c, 0x07 },
++	{ 0x380d, 0x88 },
++	{ 0x380e, 0x04 },
++	{ 0x380f, 0xdc },
++	{ 0x3814, 0x03 },
++	{ 0x3821, 0x67 },
++	{ 0x382a, 0x03 },
++	{ 0x3830, 0x08 },
++	{ 0x3836, 0x02 },
++	{ 0x3f08, 0x08 },
++	{ 0x3f0a, 0x80 },
++	{ 0x4001, 0x10 },
++	{ 0x4022, 0x04 },
++	{ 0x4023, 0xb9 },
++	{ 0x4024, 0x05 },
++	{ 0x4025, 0x2a },
++	{ 0x4026, 0x05 },
++	{ 0x4027, 0x2b },
++	{ 0x402b, 0x04 },
++	{ 0x402e, 0x08 },
++	{ 0x4500, 0x38 },
++	{ 0x4600, 0x00 },
++	{ 0x4601, 0xcb },
++	{ 0x382d, 0x7f },
++	{ 0x0100, 0x01 },
++};
++#endif
+--- a/drivers/mmc/core/mmc.c
++++ b/drivers/mmc/core/mmc.c
+@@ -424,6 +424,17 @@
+ 		/* Cards with density > 2GiB are sector addressed */
+ 		if (card->ext_csd.sectors > (2u * 1024 * 1024 * 1024) / 512)
+ 			mmc_card_set_blockaddr(card);
++
++		/*
++		 * MUCH 78P01 (MT6592): the stock MediaTek eMMC driver hides the
++		 * last 0x1500000 bytes of the user area (BMTPOOL in the scatter),
++		 * and the MBR/EBR give USRDATA an "up to the end" size. Without
++		 * this, mmcblk0p8 grows 21 MiB into BMTPOOL, whose reads hang
++		 * (seen over USB mass storage). Stock: mmcblk0 = 15371264 KiB.
++		 */
++		if (of_machine_is_compatible("much,78p01") &&
++		    card->ext_csd.sectors > 0x1500000 / 512)
++			card->ext_csd.sectors -= 0x1500000 / 512;
+ 	}
+ 
+ 	card->ext_csd.strobe_support = ext_csd[EXT_CSD_STROBE_SUPPORT];
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -1278,9 +1278,17 @@
+ {
+ 	if (host->error &&
+ 	    ((!mmc_op_tuning(cmd->opcode) && !host->hs400_tuning) ||
+-	     cmd->error == -ETIMEDOUT))
+-		dev_warn(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
+-			 __func__, cmd->opcode, cmd->arg, host->error);
++	     cmd->error == -ETIMEDOUT)) {
++		/* 78P01: the microSD slot has no card detect (broken-cd) and is
++		 * polled every second; failures while no card is initialised
++		 * are just "slot empty" and used to flood the kernel log. */
++		if (!mmc_from_priv(host)->card)
++			dev_dbg(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
++				__func__, cmd->opcode, cmd->arg, host->error);
++		else
++			dev_warn(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
++				 __func__, cmd->opcode, cmd->arg, host->error);
++	}
+ }
+ 
+ static void msdc_request_done(struct msdc_host *host, struct mmc_request *mrq)
+@@ -1659,9 +1667,9 @@
+ 
+ 		/* Apply different pinctrl settings for different signal voltage */
+ 		if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180)
+-			pinctrl_select_state(host->pinctrl, host->pins_uhs);
++			if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
+ 		else
+-			pinctrl_select_state(host->pinctrl, host->pins_default);
++			if (host->pinctrl && host->pins_default) pinctrl_select_state(host->pinctrl, host->pins_default);
+ 	}
+ 	return 0;
+ }
+@@ -1731,7 +1739,7 @@
+ 			 * Since the current pinstate is pins_uhs, to ensure pinctrl select take
+ 			 * affect successfully, we change the pinstate to pins_eint firstly.
+ 			 */
+-			pinctrl_select_state(host->pinctrl, host->pins_eint);
++			if (host->pinctrl && host->pins_eint) pinctrl_select_state(host->pinctrl, host->pins_eint);
+ 			ret = dev_pm_set_dedicated_wake_irq_reverse(host->dev, host->eint_irq);
+ 
+ 			if (ret) {
+@@ -1742,7 +1750,7 @@
+ 				dev_dbg(host->dev, "SDIO eint irq: %d!\n", host->eint_irq);
+ 			}
+ 
+-			pinctrl_select_state(host->pinctrl, host->pins_uhs);
++			if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
+ 		} else {
+ 			dev_pm_clear_wake_irq(host->dev);
+ 		}
+@@ -3017,20 +3025,18 @@
+ 		return host->irq;
+ 
+ 	host->pinctrl = devm_pinctrl_get(&pdev->dev);
+-	if (IS_ERR(host->pinctrl))
+-		return dev_err_probe(&pdev->dev, PTR_ERR(host->pinctrl),
+-				     "Cannot find pinctrl");
+-
+-	host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
+-	if (IS_ERR(host->pins_default)) {
+-		dev_err(&pdev->dev, "Cannot find pinctrl default!\n");
+-		return PTR_ERR(host->pins_default);
+-	}
+-
+-	host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
+-	if (IS_ERR(host->pins_uhs)) {
+-		dev_err(&pdev->dev, "Cannot find pinctrl uhs!\n");
+-		return PTR_ERR(host->pins_uhs);
++	if (IS_ERR(host->pinctrl)) {
++		dev_warn(&pdev->dev, "No pinctrl node, using bootloader pinmux\n");
++		host->pinctrl = NULL;
++		host->pins_default = NULL;
++		host->pins_uhs = NULL;
++	} else {
++		host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
++		if (IS_ERR(host->pins_default))
++			host->pins_default = NULL;
++		host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
++		if (IS_ERR(host->pins_uhs))
++			host->pins_uhs = NULL;
+ 	}
+ 
+ 	/* Support for SDIO eint irq ? */
+@@ -3291,7 +3297,7 @@
+ 	if (sdio_irq_claimed(mmc)) {
+ 		if (host->pins_eint) {
+ 			disable_irq(host->irq);
+-			pinctrl_select_state(host->pinctrl, host->pins_eint);
++			if (host->pinctrl && host->pins_eint) pinctrl_select_state(host->pinctrl, host->pins_eint);
+ 		}
+ 
+ 		__msdc_enable_sdio_irq(host, 0);
+@@ -3313,7 +3319,7 @@
+ 	msdc_restore_reg(host);
+ 
+ 	if (sdio_irq_claimed(mmc) && host->pins_eint) {
+-		pinctrl_select_state(host->pinctrl, host->pins_uhs);
++		if (host->pinctrl && host->pins_uhs) pinctrl_select_state(host->pinctrl, host->pins_uhs);
+ 		enable_irq(host->irq);
+ 	}
+ 
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -17,6 +17,9 @@
+ #include <linux/usb/usb_phy_generic.h>
+ #include "musb_core.h"
+ #include "musb_dma.h"
++#include "musb_gadget.h"
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
+ 
+ #define USB_L1INTS		0x00a0
+ #define USB_L1INTM		0x00a4
+@@ -156,6 +159,12 @@
+ 	musb->int_usb = musb_clearb(musb->mregs, MUSB_INTRUSB);
+ 	musb->int_rx = musb_clearw(musb->mregs, MUSB_INTRRX);
+ 	musb->int_tx = musb_clearw(musb->mregs, MUSB_INTRTX);
++	/* MT6592 (stock generic_interrupt): only act on enabled sources */
++	if (of_machine_is_compatible("much,78p01")) {
++		musb->int_usb &= musb_readb(musb->mregs, MUSB_INTRUSBE);
++		musb->int_rx &= musb_readw(musb->mregs, MUSB_INTRRXE);
++		musb->int_tx &= musb_readw(musb->mregs, MUSB_INTRTXE);
++	}
+ 
+ 	if ((musb->int_usb & MUSB_INTR_RESET) && !is_host_active(musb)) {
+ 		/* ep0 FADDR must be 0 when (re)entering peripheral mode */
+@@ -252,6 +261,135 @@
+ 	return 0;
+ }
+ 
++/* On MT6592 phones VBUS is sensed by the PMIC (CHRDET), not by the USB PHY.
++ * Stock usb_phy_poweron()/usb_phy_recover() therefore force the OTG session
++ * signals in U2PHYDTM1 (PHY base 0x11210800 + 0x6c):
++ *   USBPHY_CLR8(0x6c, 0x10); USBPHY_SET8(0x6c, 0x2E); USBPHY_SET8(0x6d, 0x3E);
++ * i.e. IDDIG/AVALID/BVALID/VBUSVALID = 1, SESSEND = 0, and all five forced.
++ * The mainline T-PHY forces only IDDIG, so MUSB never sees a B-session and
++ * never raises D+: the gadget binds but the PC sees nothing.
++ */
++static void mt6592_usb_force_session(struct mtk_glue *glue)
++{
++	void __iomem *dtm1;
++	u32 v;
++
++	if (!of_machine_is_compatible("much,78p01") ||
++	    glue->phy_mode != PHY_MODE_USB_DEVICE)
++		return;
++
++	dtm1 = devm_ioremap(glue->dev, 0x1121086c, sizeof(u32));
++	if (!dtm1)
++		return;
++	v = readl(dtm1);
++	v &= ~BIT(4);				/* RG_SESSEND = 0 */
++	v |= BIT(1) | BIT(2) | BIT(3) | BIT(5);	/* IDDIG AVALID BVALID VBUSVALID */
++	v |= GENMASK(13, 9);			/* FORCE_* for the five signals */
++	writel(v, dtm1);
++	dev_info(glue->dev, "MT6592 USB session forced (U2PHYDTM1=%#x)\n", readl(dtm1));
++}
++
++/*
++ * 78P01 debug: /sys/kernel/debug/mt6592_musb
++ *   read  -> per-endpoint gadget queue / CSR / DMA state
++ *   write "kick" -> re-run musb_g_tx/musb_g_rx on every endpoint with a
++ *   queued request (tests whether a stall is a lost completion event)
++ */
++static struct musb *mt6592_dbg_musb;
++
++static int mt6592_musb_dbg_show(struct seq_file *m, void *v)
++{
++	struct musb *musb = mt6592_dbg_musb;
++	unsigned long flags;
++	int i;
++
++	if (!musb)
++		return 0;
++	spin_lock_irqsave(&musb->lock, flags);
++	for (i = 1; i < musb->nr_endpoints; i++) {
++		struct musb_hw_ep *hw = &musb->endpoints[i];
++		struct musb_ep *eps[2] = { &hw->ep_in, &hw->ep_out };
++		int d;
++
++		musb_ep_select(musb->mregs, i);
++		for (d = 0; d < 2; d++) {
++			struct musb_ep *ep = eps[d];
++			struct musb_request *req;
++			int n = 0;
++
++			if (!ep->desc)
++				continue;
++			list_for_each_entry(req, &ep->req_list, list)
++				n++;
++			req = next_request(ep);
++			seq_printf(m, "ep%d%s busy=%d q=%d csr=%04x dma=%d",
++				   i, d ? "out" : "in", ep->busy, n,
++				   musb_readw(hw->regs, d ? MUSB_RXCSR : MUSB_TXCSR),
++				   ep->dma ? (int)ep->dma->status : -1);
++			if (ep->dma)
++				seq_printf(m, " dmamax=%u act=%u mode=%d",
++					   (u32)ep->dma->max_len,
++					   (u32)ep->dma->actual_len,
++					   ep->dma->desired_mode);
++			if (req)
++				seq_printf(m, " req=%u/%u mapped=%d",
++					   req->request.actual,
++					   req->request.length, req->map_state);
++			if (d)
++				seq_printf(m, " rxcount=%u",
++					   musb_readw(hw->regs, MUSB_RXCOUNT));
++			seq_putc(m, '\n');
++		}
++	}
++	seq_printf(m, "intrtxe=%04x intrrxe=%04x l1ints=%08x l1intm=%08x dmaintr=%08x\n",
++		   musb_readw(musb->mregs, MUSB_INTRTXE),
++		   musb_readw(musb->mregs, MUSB_INTRRXE),
++		   musb_readl(musb->mregs, USB_L1INTS),
++		   musb_readl(musb->mregs, USB_L1INTM),
++		   musb_readl(musb->mregs, 0x200));
++	spin_unlock_irqrestore(&musb->lock, flags);
++	return 0;
++}
++
++static int mt6592_musb_dbg_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mt6592_musb_dbg_show, NULL);
++}
++
++static ssize_t mt6592_musb_dbg_write(struct file *file, const char __user *ubuf,
++				     size_t count, loff_t *ppos)
++{
++	struct musb *musb = mt6592_dbg_musb;
++	unsigned long flags;
++	int i;
++
++	if (!musb)
++		return count;
++	spin_lock_irqsave(&musb->lock, flags);
++	for (i = 1; i < musb->nr_endpoints; i++) {
++		struct musb_hw_ep *hw = &musb->endpoints[i];
++
++		if (hw->ep_in.desc && next_request(&hw->ep_in)) {
++			pr_info("mt6592_musb: kick ep%din\n", i);
++			musb_g_tx(musb, i);
++		}
++		if (hw->ep_out.desc && next_request(&hw->ep_out)) {
++			pr_info("mt6592_musb: kick ep%dout\n", i);
++			musb_g_rx(musb, i);
++		}
++	}
++	spin_unlock_irqrestore(&musb->lock, flags);
++	return count;
++}
++
++static const struct file_operations mt6592_musb_dbg_fops = {
++	.open = mt6592_musb_dbg_open,
++	.read = seq_read,
++	.write = mt6592_musb_dbg_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ static int mtk_musb_init(struct musb *musb)
+ {
+ 	struct device *dev = musb->controller;
+@@ -259,6 +397,11 @@
+ 	int ret;
+ 
+ 	glue->musb = musb;
++	if (of_machine_is_compatible("much,78p01")) {
++		mt6592_dbg_musb = musb;
++		debugfs_create_file("mt6592_musb", 0600, NULL, NULL,
++				    &mt6592_musb_dbg_fops);
++	}
+ 	musb->phy = glue->phy;
+ 	musb->xceiv = glue->xceiv;
+ 	musb->is_host = false;
+@@ -283,6 +426,7 @@
+ 		goto err_phy_power_on;
+ 
+ 	phy_set_mode(glue->phy, glue->phy_mode);
++	mt6592_usb_force_session(glue);
+ 
+ #if defined(CONFIG_USB_INVENTRA_DMA)
+ 	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
+@@ -397,6 +541,33 @@
+ 	.dma_mask = DMA_BIT_MASK(32),
+ };
+ 
++/* The 78P01 DT uses fixed clock references. Open the actual SoC gates
++ * as the stock usb_enable_clock() does before touching MUSB or its PHY.
++ */
++static int mt6592_usb_enable_clocks(struct device *dev)
++{
++	void __iomem *pll, *peri;
++	u32 gate;
++
++	if (!of_machine_is_compatible("much,78p01"))
++		return 0;
++
++	pll = devm_ioremap(dev, 0x10209220, sizeof(u32));
++	peri = devm_ioremap(dev, 0x10003000, 0x1c);
++	if (!pll || !peri)
++		return -ENOMEM;
++
++	writel(readl(pll) | BIT(26), pll);
++	readl(pll);
++	writel(BIT(10), peri + 0x10);
++	gate = readl(peri + 0x18);
++	if (gate & BIT(10))
++		return dev_err_probe(dev, -EIO, "MT6592 USB0 clock gate still closed\n");
++
++	dev_info(dev, "MT6592 USB0 clock gate enabled\n");
++	return 0;
++}
++
+ static int mtk_musb_probe(struct platform_device *pdev)
+ {
+ 	struct musb_hdrc_platform_data *pdata;
+@@ -414,6 +585,10 @@
+ 	pdata = devm_kzalloc(dev, sizeof(*pdata), GFP_KERNEL);
+ 	if (!pdata)
+ 		return -ENOMEM;
++
++	ret = mt6592_usb_enable_clocks(dev);
++	if (ret)
++		return ret;
+ 
+ 	ret = of_platform_populate(np, NULL, NULL, dev);
+ 	if (ret)
+--- a/drivers/usb/musb/musb_gadget.c
++++ b/drivers/usb/musb/musb_gadget.c
+@@ -1162,18 +1162,21 @@
+  */
+ void musb_ep_restart(struct musb *musb, struct musb_request *req)
+ {
+-	u16 csr;
+-	void __iomem *epio = req->ep->hw_ep->regs;
+-
+ 	trace_musb_req_start(req);
+ 	musb_ep_select(musb->mregs, req->epnum);
+ 	if (req->tx) {
+ 		txstate(musb, req);
+ 	} else {
+-		csr = musb_readw(epio, MUSB_RXCSR);
+-		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
+-		musb_writew(epio, MUSB_RXCSR, csr);
+-		musb_writew(epio, MUSB_RXCSR, csr);
++		/*
++		 * Never flush the RX FIFO here (as the vendor MTK driver).
++		 * The host may send the next mass-storage CBW right after the
++		 * CSW, before or while the gadget queues its OUT request: the
++		 * flush dropped that packet (seen on MT6592 with 6.18 traces,
++		 * the CBW arrived 0-10 us around the queue) and the host hung
++		 * for 30 s and reset the bus. rxstate() unloads a pending
++		 * packet; otherwise the RX IRQ will call it.
++		 */
++		rxstate(musb, req);
+ 	}
+ }
+ 
+--- a/sound/arm/Kconfig
++++ b/sound/arm/Kconfig
+@@ -11,6 +11,15 @@
+ 	  "ALSA for SoC audio support" section.
+ 
+ if SND_ARM
++
++config SND_MT6592_AFE
++	tristate "MUCH 78P01 MT6592 AFE + MT6322 codec"
++	depends on ARM && OF
++	select SND_PCM
++	help
++	  Playback for the MUCH Snail 78P01: MT6592 AFE (DL1 in SRAM, DL2 in
++	  DRAM, mixed in hardware), MT6322 codec over PMIC_WRAP and the
++	  external speaker amplifier on GPIO 119.
+ 
+ config SND_ARMAACI
+ 	tristate "ARM PrimeCell PL041 AC Link support"
+--- a/sound/arm/Makefile
++++ b/sound/arm/Makefile
+@@ -12,3 +12,5 @@
+ 
+ obj-$(CONFIG_SND_PXA2XX_AC97)	+= snd-pxa2xx-ac97.o
+ snd-pxa2xx-ac97-y		:= pxa2xx-ac97.o
++
++obj-$(CONFIG_SND_MT6592_AFE)	+= mt6592-afe.o
+--- /dev/null
 +++ b/sound/arm/mt6592-afe.c
-@@ -0,0 +1,722 @@
+@@ -0,0 +1,775 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MUCH Snail 78P01 (MT6592 AFE + MT6322 codec + external speaker amp) ALSA driver.
@@ -850,6 +3781,7 @@
 +	struct afe_stream st[NSTREAMS];
 +	int volume;		/* 0..7, 7 = loudest */
 +	bool speaker;
++	bool modem_call;
 +};
 +
 +/* ---- register helpers ---- */
@@ -978,7 +3910,7 @@
 +	writel(0, a->afe + AFE_ADDA_PREDIS_CON0);
 +	writel(0, a->afe + AFE_ADDA_PREDIS_CON1);
 +	writel(0x73001802, a->afe + AFE_ADDA_DL_SRC2_CON0);
-+	writel(0xf74f0000, a->afe + AFE_ADDA_DL_SRC2_CON1);
++	writel(0xd0000000, a->afe + AFE_ADDA_DL_SRC2_CON1); /* -1.5 dB digital headroom to prevent ext-amp clipping */
 +	writel((RATE_CODE << 8) | BIT(3), a->afe + AFE_I2S_CON1);	/* I2S format */
 +	afe_rmw(a, AFE_DAC_CON1, (RATE_CODE << 4) | RATE_CODE, 0xff);	/* DL2 | DL1 rate */
 +	afe_rmw(a, AFE_CONN1, BIT(21) | BIT(23), BIT(21) | BIT(23));	/* I05, I07 -> O03 */
@@ -1169,7 +4101,11 @@
 +	}
 +	if (s->base & 31)
 +		return -EINVAL;
-+	s->tick = ns_to_ktime(div_u64((u64)params_period_size(p) * NSEC_PER_SEC, RATE));
++	{
++		u64 period_ns = div_u64((u64)params_period_size(p) * NSEC_PER_SEC, RATE);
++		/* Poll at half-period (max 4 ms) so ALSA tracks AFE_DLx_CUR without SRAM underruns */
++		s->tick = ns_to_ktime(min_t(u64, period_ns >> 1, 4000000ULL));
++	}
 +	mutex_lock(&a->pwr_lock);
 +	afe_power_on(a);	/* the SRAM is only reachable with the AFE clock on */
 +	mutex_unlock(&a->pwr_lock);
@@ -1257,6 +4193,7 @@
 +		pos += n;
 +		bytes -= n;
 +	}
++	wmb(); /* flush WC writes to AFE SRAM before DMA reads */
 +	return 0;
 +}
 +
@@ -1266,6 +4203,7 @@
 +	struct mt6592_afe *a = snd_pcm_substream_chip(ss);
 +
 +	memset_io(a->sram + pos, 0, bytes);
++	wmb();
 +	return 0;
 +}
 +
@@ -1338,11 +4276,57 @@
 +	return changed;
 +}
 +
++static int md_call_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	struct mt6592_afe *a = snd_kcontrol_chip(k);
++
++	u->value.integer.value[0] = a->modem_call;
++	return 0;
++}
++
++static int md_call_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	struct mt6592_afe *a = snd_kcontrol_chip(k);
++	bool on = !!u->value.integer.value[0];
++	int changed;
++
++	mutex_lock(&a->pwr_lock);
++	changed = on != a->modem_call;
++	if (changed) {
++		a->modem_call = on;
++		if (on) {
++			/* Enable MD1 PCM2 <-> AFE I2S1 DAC/ADC speech interconnect (8/16 kHz) */
++			if (!a->powered) {
++				cancel_delayed_work(&a->off_work);
++				a->users++;
++				afe_power_on(a);
++			}
++			afe_rmw(a, 0x0024, BIT(14), BIT(14));          /* AFE_CONN1: I14(MD1 DL) -> O03 */
++			afe_rmw(a, 0x0028, BIT(14), BIT(14));          /* AFE_CONN2: I14(MD1 DL) -> O04 */
++			afe_rmw(a, 0x0060, BIT(3), BIT(3));            /* AFE_CONN16: I03(UL) -> O17(MD1 UL) */
++			afe_rmw(a, 0x0064, BIT(4), BIT(4));            /* AFE_CONN17: I04(UL) -> O18(MD1 UL) */
++			afe_rmw(a, 0x053c, 0x00000009u, 0x0000000Fu);  /* PCM2_INTF_CON: enable 16kHz WB */
++		} else {
++			afe_rmw(a, 0x053c, 0, 0x00000001u);            /* PCM2_INTF_CON: disable */
++			afe_rmw(a, 0x0024, 0, BIT(14));
++			afe_rmw(a, 0x0028, 0, BIT(14));
++			afe_rmw(a, 0x0060, 0, BIT(3));
++			afe_rmw(a, 0x0064, 0, BIT(4));
++			if (a->users > 0 && --a->users == 0)
++				schedule_delayed_work(&a->off_work, msecs_to_jiffies(1500));
++		}
++	}
++	mutex_unlock(&a->pwr_lock);
++	return changed;
++}
++
 +static const struct snd_kcontrol_new afe_controls[] = {
 +	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Master Playback Volume",
 +	  .info = vol_info, .get = vol_get, .put = vol_put },
 +	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Speaker Playback Switch",
 +	  .info = snd_ctl_boolean_mono_info, .get = spk_get, .put = spk_put },
++	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Modem Call Switch",
++	  .info = snd_ctl_boolean_mono_info, .get = md_call_get, .put = md_call_put },
 +};
 +
 +/* ---- probe ---- */

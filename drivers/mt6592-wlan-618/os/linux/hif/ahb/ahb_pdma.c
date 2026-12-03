@@ -156,6 +156,9 @@ HifPdmaClockCtrl(
     IN UINT32                   FlgIsEnabled
     );
 
+/* 3.4 static mappings (0xF0000000 = 0x10000000) do not exist on 6.18 */
+void __iomem *Mt6592IoTop, *Mt6592IoPeri;
+
 static VOID
 HifPdmaRegDump(
     IN void                     *HifInfoSrc
@@ -212,6 +215,11 @@ HifPdmaInit (
 {
     /* IO remap PDMA register memory */
     HifInfo->DmaRegBaseAddr = ioremap(AP_DMA_HIF_BASE, AP_DMA_HIF_0_LENGTH);
+    if (!Mt6592IoTop)
+        Mt6592IoTop = ioremap(0x10000000, 0x1000);
+    if (!Mt6592IoPeri)
+        Mt6592IoPeri = ioremap(0x10003000, 0x1000);
+    HifPdmaClockCtrl(TRUE);
 
     /* assign PDMA operators */
     HifInfo->DmaOps = &HifPdmaOps;
@@ -448,10 +456,11 @@ HifPdmaClockCtrl(
     IN UINT32                   FlgIsEnabled
     )
 {
-    if (FlgIsEnabled == TRUE)
-        enable_clock(MT_CG_PERI_AP_DMA, "WLAN");
-    else
-        disable_clock(MT_CG_PERI_AP_DMA, "WLAN");
+    /* MT_CG_PERI_AP_DMA = PERI_PDN0 bit 11: enable_clock() is a no-op stub
+     * on Linux 6.18, so open the gate directly (PERI_PDN0_CLR 0x10003010).
+     * The gate is left open on "disable": other AP DMA users may share it. */
+    if (FlgIsEnabled == TRUE && Mt6592IoPeri)
+        writel(BIT(11), Mt6592IoPeri + 0x10);
 }
 
 
@@ -502,7 +511,7 @@ HifPdmaRegDump(
         }
     }
 
-    printk("\nPDMA> clock status = 0x%x\n\n", *(volatile unsigned int *)0xF0003018);
+    printk("\nPDMA> clock status = 0x%x\n\n", Mt6592IoPeri ? readl(Mt6592IoPeri + 0x18) : 0);
 }
 
 

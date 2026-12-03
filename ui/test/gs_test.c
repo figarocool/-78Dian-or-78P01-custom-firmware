@@ -32,7 +32,7 @@ void _start(void) {
         sc1(248, 0);
     }
     int nf = (int)sc3(5, (long)"/dev/null", 2, 0);
-    gs_session(nf, (uint16_t *)0, "/game.sh", "/fake.iso");
+    gs_session(nf, (uint16_t *)0, "/game.sh", "/fake.iso", 0);
     say("SESSION_END\n");
     sleep_ms(800);
     int status = 0;

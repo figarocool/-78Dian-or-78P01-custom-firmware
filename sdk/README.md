@@ -34,3 +34,23 @@ Durante il gioco il firmware resta attivo:
 
 Da verificare sul telefono: il pin GPIO 74 come SELECT e il 168 come Quadrato.
 Test: `ui/test/run.sh` (QEMU) deve stampare `GS_TEST_PASS`.
+
+## Titolo e anteprima dei giochi nativi
+
+La XMB aggiornata legge il titolo interno dei file `.PBPX`. Per incorporare
+una copertina o un breve filmato nello stesso file:
+
+```sh
+python3 sdk/tools/mkpbpx.py gioco.elf GIOCO.PBPX --title "Nome del gioco" \
+    --icon icona.png --cover copertina.png --preview anteprima.mpg
+```
+
+Le tre opzioni sono facoltative. L'icona PNG può essere grande fino a
+144×80 pixel e lo sfondo PNG fino a 480×272 pixel. Usa PNG a 8 bit per
+canale, senza interlacciamento. La clip deve essere un programma MPEG con
+video MPEG-1, fino a 8 MiB. La XMB la riproduce prima dell'avvio per un
+massimo di otto secondi. Premi un tasto per saltarla.
+
+Copia `GIOCO.PBPX` direttamente in `PSP/GAME/`. Il firmware precedente
+può ancora avviare l'ELF dal pacchetto. Il titolo e le anteprime native
+richiedono la versione aggiornata della XMB.
