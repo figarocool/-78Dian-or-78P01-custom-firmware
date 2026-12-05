@@ -1373,35 +1373,49 @@ static int hw_gps_open_error;
 static unsigned hw_gps_started;
 
 static void hw_gps_poll(void) {
-    if (hw_gps_fd < 0) return;
-    char data[256];
-    long got = sc3(3, hw_gps_fd, (long)data, sizeof(data));
-    if (got > 0) {
-        unsigned now = now_ms();
-        for (long i = 0; i < got; ++i) gps_nmea_feed(&hw_gps_nmea, data[i], now);
+    if (hw_gps_pid > 0 && hw_gps_fd < 0) {
+        /* gps_start.sh creates this FIFO before loading CONNSYS. Module start
+         * can take longer than one UI frame, so retry instead of failing after
+         * a fixed 100 ms sleep. Opening the read side also lets gps_hal_runner
+         * attach its nonblocking writer without waiting for a future frame. */
+        hw_gps_fd = (int)sc3(5, (long)"/tmp/psp-gps-nmea", 0x800 /* O_NONBLOCK */, 0);
+        if (hw_gps_fd >= 0) hw_gps_open_error = 0;
+    }
+    if (hw_gps_fd >= 0) {
+        char data[256];
+        long got = sc3(3, hw_gps_fd, (long)data, sizeof(data));
+        if (got > 0) {
+            unsigned now = now_ms();
+            for (long i = 0; i < got; ++i) gps_nmea_feed(&hw_gps_nmea, data[i], now);
+        }
     }
     if (hw_gps_pid > 0) {
         int status = 0;
         long done = sc4(114, hw_gps_pid, (long)&status, 1 /* WNOHANG */, 0);
         if (done == hw_gps_pid) {
             hw_gps_pid = -1;
-            sc1(6, hw_gps_fd);
-            hw_gps_fd = -1;
+            if (hw_gps_fd >= 0) {
+                sc1(6, hw_gps_fd);
+                hw_gps_fd = -1;
+            }
             hw_gps_open_error = 1;
         }
     }
 }
 
 static void hw_gps_toggle(void) {
-    if (hw_gps_fd >= 0) {
+    if (hw_gps_pid > 0 || hw_gps_fd >= 0) {
         if (hw_gps_pid > 0) {
             sc2(37, hw_gps_pid, 15 /* SIGTERM */);
             int status = 0;
             sc4(114, hw_gps_pid, (long)&status, 0, 0);
             hw_gps_pid = -1;
         }
-        sc1(6, hw_gps_fd);
-        hw_gps_fd = -1;
+        if (hw_gps_fd >= 0) {
+            sc1(6, hw_gps_fd);
+            hw_gps_fd = -1;
+        }
+        hw_gps_open_error = 0;
         return;
     }
     hw_gps_nmea = (struct gps_nmea){0};
@@ -1418,12 +1432,12 @@ static void hw_gps_toggle(void) {
         hw_gps_open_error = 1;
         return;
     }
-    sleep_ms(100);
-    hw_gps_fd = (int)sc3(5, (long)"/tmp/psp-gps-nmea", 0x800 /* O_NONBLOCK */, 0);
-    hw_gps_open_error = hw_gps_fd < 0;
 }
 static const char *hw_gps_str(void) {
-    if (hw_gps_fd < 0) return hw_gps_open_error ? "GPS NON DISPONIBILE" : "OFF";
+    if (hw_gps_fd < 0) {
+        if (hw_gps_pid > 0 && now_ms() - hw_gps_started < 30000u) return "AVVIO GPS...";
+        return hw_gps_open_error || hw_gps_pid > 0 ? "GPS NON DISPONIBILE" : "OFF";
+    }
     unsigned now = now_ms();
     if (hw_gps_nmea.has_fix && now - hw_gps_nmea.last_fix_ms < 5000u) return "POSIZIONE AGGANCIATA";
     if (hw_gps_nmea.seen_sentence && now - hw_gps_nmea.last_sentence_ms < 5000u) return "RICERCA SATELLITI";
