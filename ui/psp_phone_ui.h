@@ -198,13 +198,17 @@ static void p_open_contact_edit(const char *prefill_num, int ret_scr) {
 }
 
 static void p_contact_edit_save(void) {
-    if (p_cedit_dlen <= 0 || p_contacts_cnt >= P_CONTACTS_MAX) return;
+    if (p_cedit_dlen <= 0) return;
     /* Update existing contact if same number, else append */
     int idx = -1;
     for (int i = 0; i < p_contacts_cnt; i++) {
         if (p_str_eq(p_contacts[i].num, p_cedit_num)) { idx = i; break; }
     }
-    if (idx < 0) idx = p_contacts_cnt++;
+    /* A full phonebook must still allow editing an existing contact. */
+    if (idx < 0) {
+        if (p_contacts_cnt >= P_CONTACTS_MAX) return;
+        idx = p_contacts_cnt++;
+    }
     p_strcpy(p_contacts[idx].name, p_cedit_nlen ? p_cedit_name : p_cedit_num, sizeof(p_contacts[idx].name));
     p_strcpy(p_contacts[idx].num, p_cedit_num, sizeof(p_contacts[idx].num));
     p_save_contacts();
