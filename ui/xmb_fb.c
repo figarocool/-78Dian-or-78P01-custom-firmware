@@ -2925,23 +2925,27 @@ void _start(void) {
 
         /* Touch handling */
         int tx = 0, ty = 0;
-        int touching = ft5336_read(&tx, &ty);
+        int physical_touching = ft5336_read(&tx, &ty);
         /* A PC browser can tap the mirrored display. The remote service writes
-         * normalized framebuffer coordinates into this shared state; convert
-         * them to the FT5336 coordinate space used by the phone/XMB UI. */
-        if (!touching) touching = remote_view_touch_read(&tx, &ty);
+         * normalized framebuffer coordinates into this shared state. Its
+         * sequence counter preserves quick mouse taps between UI poll frames. */
+        int remote_tx = 0, remote_ty = 0;
+        int remote_touching = remote_view_touch_read(&remote_tx, &remote_ty);
+        if (!physical_touching && remote_touching) { tx = remote_tx; ty = remote_ty; }
+        int touching = physical_touching || remote_touching;
+        int touch_edge = remote_touching || (physical_touching && !prev_touch);
         unsigned now = now_ms();
         int power = power_pressed();
         int consume_input = display_mode != DISPLAY_ACTIVE || power;
         if (power) {
             set_display(display_mode == DISPLAY_OFF ? DISPLAY_ACTIVE : DISPLAY_OFF, now);
-        } else if (touching && !prev_touch && display_mode == DISPLAY_LOCK) {
+        } else if (touch_edge && display_mode == DISPLAY_LOCK) {
             set_display(DISPLAY_ACTIVE, now);
-        } else if (touching && !prev_touch && display_mode == DISPLAY_OFF) {
+        } else if (touch_edge && display_mode == DISPLAY_OFF) {
             set_display(DISPLAY_ACTIVE, now);
         }
         if (!consume_input && touching) last_activity = now;
-        if (!consume_input && touching && !prev_touch) {
+        if (!consume_input && touch_edge) {
             int lx = ty, ly = (PW - 1) - tx;
             if (sec_locked) {
                 if (sec_sim_unlock_active && p_screen == PS_SIM_PIN) p_sim_pin_touch(tx, ty);
@@ -3061,7 +3065,7 @@ void _start(void) {
                 }
             }
         }
-        prev_touch = touching;
+        prev_touch = physical_touching;
 
         /* MPU6050 auto-rotate ONLY when explicitly enabled (orient_mode == 1) */
         if ((tick & 7) == 0 && orient_mode == 1 && !xmb_wifi_edit && p_screen != PS_BROWSER) {

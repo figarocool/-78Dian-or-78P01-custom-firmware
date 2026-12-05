@@ -16,6 +16,7 @@ static long remote_smbd_pid = -1, remote_nmbd_pid = -1;
 static long remote_view_pid = -1;
 static volatile uint8_t *remote_view_keys;
 static volatile uint32_t *remote_view_touch;
+static uint32_t remote_view_touch_seq;
 static char remote_user[25] = "psp";
 static char remote_pass[33] = "psp78p01";
 
@@ -226,12 +227,13 @@ static void remote_view_start(void) {
     if(!remote_view_touch){
         int fd=(int)sc3(5,(long)"/tmp/psp_remote_touch",2|0100,0600);
         if(fd<0)return;
-        sc3(93,fd,16,0);
+        sc3(93,fd,20,0);
         long map=sc6(192,0,4096,3,1,fd,0);
         sc1(6,fd);
         if(map<0&&map>-4096)return;
         remote_view_touch=(volatile uint32_t*)map;
-        for(int i=0;i<4;i++)remote_view_touch[i]=0;
+        for(int i=0;i<5;i++)remote_view_touch[i]=0;
+        remote_view_touch_seq=0;
     }
     long pid=sc1(2,0);
     if(pid==0){
@@ -244,8 +246,8 @@ static void remote_view_start(void) {
 
 static void remote_view_toggle(void) {
     remote_view_en=!remote_view_en;
-    if(remote_view_en)remote_view_start();
-    else {remote_stop_pid(&remote_view_pid);if(remote_view_keys)for(int i=0;i<200;i++)remote_view_keys[i]=0;if(remote_view_touch)remote_view_touch[0]=0;}
+    if(remote_view_en){remote_view_touch_seq=0;remote_view_start();}
+    else {remote_stop_pid(&remote_view_pid);if(remote_view_keys)for(int i=0;i<200;i++)remote_view_keys[i]=0;if(remote_view_touch){remote_view_touch[0]=0;remote_view_touch_seq=remote_view_touch[4];}}
     remote_save_cfg();
 }
 
@@ -254,9 +256,12 @@ static int remote_view_key_down(int pin) {
 }
 
 static int remote_view_touch_read(int *x, int *y) {
-    if(!remote_view_touch || !remote_view_touch[0])return 0;
+    if(!remote_view_touch)return 0;
     uint32_t stamp=remote_view_touch[3];
-    if((uint32_t)(now_ms()-stamp)>3000u){remote_view_touch[0]=0;return 0;}
+    uint32_t seq=remote_view_touch[4];
+    if(seq==remote_view_touch_seq)return 0;
+    remote_view_touch_seq=seq;
+    if((uint32_t)(now_ms()-stamp)>3000u)return 0;
     if(x)*x=(int)(((uint64_t)remote_view_touch[1]*PW)>>16);
     if(y)*y=(int)(((uint64_t)remote_view_touch[2]*PH)>>16);
     return 1;
