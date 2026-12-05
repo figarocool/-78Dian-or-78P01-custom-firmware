@@ -197,18 +197,18 @@
  obj-$(CONFIG_MISC_RP1)		+= rp1/
 +obj-y += mt6592_platform_subsys.o
 +obj-y += mt6592_md1.o
-+obj-y += mt6592_cam.o
++obj-m += mt6592_cam.o
 --- /dev/null
 +++ b/drivers/misc/mt6592_cam.c
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,746 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * mt6592_cam.c - Open-source Linux 6.18 MT6592 Camera Driver for MUCH Snail 78P01
 + *
 + * Hardware verified from live stock Android dump:
-+ *   - Main Back Sensor : OmniVision OV8858 (8MP MIPI RAW, I2C-1 @ 0x21, ID 0x8858)
++ *   - Main Back Sensor : OmniVision OV8858 (8MP MIPI RAW, stock kd_camera_hw bus I2C-1 @ 0x21)
 + *                        CMRST=GPIO 9 (1), CMPDN=GPIO 10 (1), CMMCLK=GPIO 120 (MODE 1)
-+ *   - Sub Front Sensor : GalaxyCore GC2235 (2MP, I2C-1 @ 0x3C, ID 0x2235)
++ *   - Sub Front Sensor : GalaxyCore GC2235 (2MP, stock camera I2C bus 1 @ 0x3C)
 + *                        CMRST=GPIO 16 (1), CMPDN=GPIO 18 (0)
 + *   - PMIC MT6322 LDOs : VCAM_IO(0x055E b14), VCAMA(0x0408 b15, 0x0412=2.8V),
 + *                        VCAMD(0x055A b14, 0x055C=1.2V), VCAM_AF(0x0536 b15, 0x0538=2.8V)
@@ -229,6 +229,7 @@
 +#include "ov8858_stock_regs.h"
 +
 +extern int mt6592_pmic_rmw(u16 reg, u16 mask, u16 val);
++extern u16 mt6592_pmic_read(u16 reg);
 +
 +#define GPIO_PHYS_BASE          0x10005000u
 +#define SPM_PHYS_BASE           0x10006000u
@@ -237,24 +238,49 @@
 +#define SPM_PWR_STATUS          0x060Cu
 +#define SPM_PWR_STATUS_S        0x0610u
 +#define TOPCKGEN_PHYS_BASE      0x10000000u
-+#define I2C1_PHYS_BASE          0x11008000u
 +#define MIPI_RX_PHYS_BASE       0x10206000u
 +#define CAMINF_PHYS_BASE        0x15000000u /* 0x0000: CG, 0x1000: LARB2, 0x4000: ISP, 0x8000: SENINF */
 +
 +#define OV8858_I2C_ADDR         0x21u /* 8-bit 0x42 >> 1 (verified from stock OV8858_read_cmos_sensor) */
 +#define CAM_RAW_W               1632u
 +#define CAM_RAW_H               1224u
++#define GC2235_I2C_ADDR         0x3cu
++#define GC2235_RAW_W            1600u
++#define GC2235_RAW_H            1200u
 +#define CAM_RAW_STRIDE          (CAM_RAW_W * 2u) /* 16-bit unpacked RAW10 */
 +#define CAM_RAW_SIZE            (CAM_RAW_STRIDE * CAM_RAW_H)
 +#define CAM_PREV_W              408u
 +#define CAM_PREV_H              306u
 +#define CAM_PREV_SIZE           (CAM_PREV_W * CAM_PREV_H * 2u) /* RGB565 */
 +
++/* GC2235 register sequence and delay from the 78P01 stock sensor initialization. */
++static const struct { u16 reg; u8 val; } gc2235_init[] = {
++	{ 0xfe, 0x80 }, { 0xfe, 0x80 }, { 0xfe, 0x80 }, { 0xf2, 0x00 }, { 0xf6, 0x00 },
++	{ 0xfc, 0x06 }, { 0xf7, 0x15 }, { 0xf8, 0x84 }, { 0xfa, 0x00 }, { 0xf9, 0xfe },
++	{ 0xfe, 0x00 }, { 0x03, 0x05 }, { 0x04, 0x4b }, { 0x05, 0x01 }, { 0x06, 0x1d },
++	{ 0x07, 0x00 }, { 0x08, 0x9b }, { 0x0a, 0x02 }, { 0x0c, 0x00 }, { 0x0d, 0x04 },
++	{ 0x0e, 0xd0 }, { 0x0f, 0x06 }, { 0x10, 0x50 }, { 0x17, 0x15 }, { 0x18, 0x12 },
++	{ 0x19, 0x06 }, { 0x1a, 0x01 }, { 0x1b, 0x48 }, { 0x1e, 0x88 }, { 0x1f, 0x48 },
++	{ 0x20, 0x03 }, { 0x21, 0x6f }, { 0x22, 0x80 }, { 0x23, 0xc1 }, { 0x24, 0x2f },
++	{ 0x26, 0x01 }, { 0x27, 0x30 }, { 0x3f, 0x00 }, { 0x8b, 0xa0 }, { 0x8c, 0x02 },
++	{ 0x90, 0x01 }, { 0x92, 0x02 }, { 0x94, 0x06 }, { 0x95, 0x04 }, { 0x96, 0xb0 },
++	{ 0x97, 0x06 }, { 0x98, 0x40 }, { 0x40, 0x72 }, { 0x41, 0x04 }, { 0x43, 0x18 },
++	{ 0x5e, 0x00 }, { 0x5f, 0x00 }, { 0x60, 0x00 }, { 0x61, 0x00 }, { 0x62, 0x00 },
++	{ 0x63, 0x00 }, { 0x64, 0x00 }, { 0x65, 0x00 }, { 0x66, 0x20 }, { 0x67, 0x20 },
++	{ 0x68, 0x20 }, { 0x69, 0x20 }, { 0x100, 0x64 }, { 0xb2, 0x00 }, { 0xb3, 0x40 },
++	{ 0xb4, 0x40 }, { 0xb5, 0x40 }, { 0xb8, 0x0f }, { 0xb9, 0x23 }, { 0xba, 0xff },
++	{ 0xbc, 0x00 }, { 0xbd, 0x00 }, { 0xbe, 0xff }, { 0xbf, 0x09 }, { 0xfe, 0x03 },
++	{ 0x01, 0x07 }, { 0x02, 0x11 }, { 0x03, 0x11 }, { 0x06, 0x80 }, { 0x11, 0x2b },
++	{ 0x12, 0xd0 }, { 0x13, 0x07 }, { 0x15, 0x12 }, { 0x04, 0x20 }, { 0x05, 0x00 },
++	{ 0x17, 0x01 }, { 0x21, 0x01 }, { 0x22, 0x02 }, { 0x23, 0x01 }, { 0x29, 0x02 },
++	{ 0x2a, 0x01 }, { 0x10, 0x91 }, { 0xfe, 0x00 }, { 0xf2, 0x00 },
++};
++
 +static DEFINE_MUTEX(cam_lock);
 +static void __iomem *cam_gpio;
 +static void __iomem *cam_spm;
 +static void __iomem *cam_topck;
-+static void __iomem *cam_i2c1;
++static struct i2c_adapter *cam_i2c_adap;
 +static void __iomem *cam_mipi;
 +static void __iomem *cam_inf;
 +
@@ -262,20 +288,32 @@
 +static dma_addr_t cam_dma_phys;
 +static u16 *cam_rgb_buf;
 +static bool cam_streaming;
++static bool cam_front;
 +static u16 cam_sensor_id;
 +static u32 cam_frame_cnt;
 +
++static void cam_pmic_rmw_checked(u16 reg, u16 mask, u16 val)
++{
++	int ret = mt6592_pmic_rmw(reg, mask, val);
++	u16 got = mt6592_pmic_read(reg);
++
++	if (ret || (got & mask) != (val & mask))
++		pr_err("mt6592-cam: PMIC write reg=%04x mask=%04x val=%04x got=%04x ret=%d\n",
++		       reg, mask, val, got, ret);
++}
++
 +static void cam_gpio_mode(int pin, int mode)
 +{
-+	u32 off = 0x0C00u + (pin / 5) * 0x10u;
++	/* mt_set_gpio_mode_base in the stock kernel starts at GPIO + 0x600. */
++	u32 off = 0x0600u + (pin / 5) * 0x10u;
 +	u32 shift = (pin % 5) * 3;
-+	u16 m;
++	u32 m;
 +
 +	if (!cam_gpio)
 +		return;
-+	m = readw(cam_gpio + off);
++	m = readl(cam_gpio + off);
 +	m = (m & ~(7u << shift)) | ((u32)(mode & 7) << shift);
-+	writew(m, cam_gpio + off);
++	writel(m, cam_gpio + off);
 +}
 +
 +static void cam_gpio_out(int pin, int val)
@@ -286,86 +324,146 @@
 +	if (!cam_gpio)
 +		return;
 +	cam_gpio_mode(pin, 0);
-+	writew(bit, cam_gpio + 0x0000u + bank * 0x10u + 0x4u); /* DIR_SET = OUT */
-+	writew(bit, cam_gpio + 0x0400u + bank * 0x10u + (val ? 0x4u : 0x8u));
++	writel(bit, cam_gpio + 0x0004u + bank * 0x10u); /* DIR_SET = output */
++	/* GPIO_REGS in the MTK stock kernel places DOUT at 0x400,
++	 * after PULLEN (0x100), PULLSEL (0x200), and the reserved 0x300. */
++	writel(bit, cam_gpio + (val ? 0x0404u : 0x0408u) + bank * 0x10u);
 +}
 +
-+/* Direct MT6592 I2C-1 PIO (FIFO mode @ 0x11008000, zero AP_DMA dependency) */
-+static int cam_i2c1_pio_write(u8 addr, const u8 *buf, int len)
++/* Use the Linux MTK adapter so its clocks, reset, timing and open-drain mode
++ * are configured for every transfer. */
++static int cam_i2c_write(u8 addr, const u8 *buf, int len)
 +{
-+	int i, t;
++	struct i2c_msg msg = {
++		.addr = addr,
++		.len = len,
++		.buf = (u8 *)buf,
++	};
++	int ret;
 +
-+	if (!cam_i2c1)
++	if (!cam_i2c_adap)
 +		return -ENODEV;
-+	writel(1u, cam_i2c1 + 0x50);
-+	writel(1u, cam_i2c1 + 0x38);
-+	writel(0u, cam_i2c1 + 0x08);
-+	writel(0xFFu, cam_i2c1 + 0x0C);
-+	writel(0x00u, cam_i2c1 + 0x40);
-+	writel(0x1020u, cam_i2c1 + 0x20);
-+	writel(0x0028u, cam_i2c1 + 0x10);
-+	writel((u32)(addr << 1), cam_i2c1 + 0x04);
-+	writel((u32)len, cam_i2c1 + 0x14);
-+	writel(1u, cam_i2c1 + 0x18);
-+	writel(2u, cam_i2c1 + 0x1C);
-+	for (i = 0; i < len; i++)
-+		writel(buf[i], cam_i2c1 + 0x00);
-+	writel(1u, cam_i2c1 + 0x24);
-+	for (t = 0; t < 25000; t++) {
-+		u32 st = readl(cam_i2c1 + 0x0C);
-+		if (st & 0x03u) {
-+			writel(0xFFu, cam_i2c1 + 0x0C);
-+			return (st & 0x02u) ? -ENXIO : 0;
-+		}
-+	}
-+	return -ETIMEDOUT;
++	ret = i2c_transfer(cam_i2c_adap, &msg, 1);
++	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
 +}
 +
-+static int cam_i2c1_pio_read(u8 addr, u8 *buf, int len)
++static int cam_i2c_write_read(u8 addr, const u8 *tx, int txlen,
++			      u8 *rx, int rxlen)
 +{
-+	int i, t;
++	struct i2c_msg msgs[2] = {
++		{ .addr = addr, .len = txlen, .buf = (u8 *)tx },
++		{ .addr = addr, .flags = I2C_M_RD, .len = rxlen, .buf = rx },
++	};
++	int ret;
 +
-+	if (!cam_i2c1)
++	if (!cam_i2c_adap)
 +		return -ENODEV;
-+	writel(1u, cam_i2c1 + 0x50);
-+	writel(1u, cam_i2c1 + 0x38);
-+	writel(0u, cam_i2c1 + 0x08);
-+	writel(0xFFu, cam_i2c1 + 0x0C);
-+	writel(0x00u, cam_i2c1 + 0x40);
-+	writel(0x1020u, cam_i2c1 + 0x20);
-+	writel(0x0028u, cam_i2c1 + 0x10);
-+	writel((u32)((addr << 1) | 1u), cam_i2c1 + 0x04);
-+	writel((u32)len, cam_i2c1 + 0x14);
-+	writel(1u, cam_i2c1 + 0x18);
-+	writel(2u, cam_i2c1 + 0x1C);
-+	writel(1u, cam_i2c1 + 0x24);
-+	for (t = 0; t < 25000; t++) {
-+		u32 st = readl(cam_i2c1 + 0x0C);
-+		if (st & 0x03u) {
-+			writel(0xFFu, cam_i2c1 + 0x0C);
-+			if (st & 0x02u)
-+				return -ENXIO;
-+			for (i = 0; i < len; i++)
-+				buf[i] = (u8)(readl(cam_i2c1 + 0x00) & 0xFFu);
-+			return 0;
++	ret = i2c_transfer(cam_i2c_adap, msgs, ARRAY_SIZE(msgs));
++	if (ret == ARRAY_SIZE(msgs))
++		return 0;
++	/* The MTK stock camera helpers write the register address and then
++	 * issue a separate read. Keep that STOP-separated form as a fallback
++	 * for sensors that do not accept a repeated START. */
++	{
++		int write_ret = i2c_transfer(cam_i2c_adap, &msgs[0], 1);
++		int read_ret = write_ret == 1 ?
++			i2c_transfer(cam_i2c_adap, &msgs[1], 1) : write_ret;
++
++		if (write_ret != 1 || read_ret != 1) {
++			pr_info_ratelimited("mt6592-cam: I2C-%d addr=%02x repeated=%d split=%d/%d\n",
++				cam_i2c_adap->nr, msgs[0].addr, ret, write_ret, read_ret);
++			return read_ret < 0 ? read_ret : -EIO;
 +		}
 +	}
-+	return -ETIMEDOUT;
++	return 0;
++}
++
++static int ov8858_read_reg(u8 addr, u16 reg, u8 *val);
++
++static int cam_scan_sensor(bool front, u8 *found_addr, u16 *found_id)
++{
++	static const u8 rear_addrs[] = { OV8858_I2C_ADDR, 0x36u, 0x10u };
++	int bus;
++
++	/* Stock Tinno board also registers a software camera I2C bus (id 3)
++	 * on GPIO118/119; probe it when the live diagnostic or DTS enables it. */
++	for (bus = 0; bus < 4; bus++) {
++		struct i2c_adapter *adap = i2c_get_adapter(bus);
++		size_t a;
++
++		if (!adap)
++			continue;
++		cam_i2c_adap = adap;
++		{
++			u8 actuator_id = 0;
++			struct i2c_msg msg = {
++				.addr = 0x0c, .flags = I2C_M_RD,
++				.len = 1, .buf = &actuator_id,
++			};
++			int actuator_ret = i2c_transfer(adap, &msg, 1);
++			pr_info("mt6592-cam: I2C-%d DW9714 read ret=%d value=%02x\n",
++				bus, actuator_ret, actuator_id);
++		}
++		if (!front) {
++			u8 sensor_byte = 0;
++			struct i2c_msg msg = {
++				.addr = OV8858_I2C_ADDR, .flags = I2C_M_RD,
++				.len = 1, .buf = &sensor_byte,
++			};
++			int sensor_ret = i2c_transfer(adap, &msg, 1);
++			pr_info("mt6592-cam: I2C-%d OV8858 direct read ret=%d value=%02x\n",
++				bus, sensor_ret, sensor_byte);
++		}
++		if (front) {
++			u8 reg = 0xf0, hi = 0, lo = 0;
++			int ret = cam_i2c_write_read(GC2235_I2C_ADDR, &reg, 1, &hi, 1);
++
++			reg = 0xf1;
++			if (!ret)
++				ret = cam_i2c_write_read(GC2235_I2C_ADDR, &reg, 1, &lo, 1);
++			if (!ret && (((u16)hi << 8) | lo) == 0x2235) {
++				*found_addr = GC2235_I2C_ADDR;
++				*found_id = 0x2235;
++				pr_info("mt6592-cam: GC2235 found on I2C-%d 0x%02x\n",
++					bus, *found_addr);
++				return 0; /* Keep this adapter reference for streaming. */
++			}
++			pr_info("mt6592-cam: I2C-%d 0x3c GC2235 probe error=%d ID=%02x%02x\n",
++				bus, ret, hi, lo);
++		} else {
++			for (a = 0; a < ARRAY_SIZE(rear_addrs); a++) {
++				u8 hi = 0, lo = 0;
++				int ret = ov8858_read_reg(rear_addrs[a], 0x300B, &hi);
++
++				if (!ret)
++					ret = ov8858_read_reg(rear_addrs[a], 0x300C, &lo);
++				if (!ret && (((u16)hi << 8) | lo) == 0x8858) {
++					*found_addr = rear_addrs[a];
++					*found_id = 0x8858;
++					pr_info("mt6592-cam: OV8858 found on I2C-%d 0x%02x\n",
++						bus, *found_addr);
++					return 0; /* Keep this adapter reference for streaming. */
++				}
++				pr_info("mt6592-cam: I2C-%d 0x%02x OV8858 probe error=%d ID=%02x%02x\n",
++					bus, rear_addrs[a], ret, hi, lo);
++			}
++		}
++		i2c_put_adapter(adap);
++		cam_i2c_adap = NULL;
++	}
++	return -ENODEV;
 +}
 +
 +static int ov8858_read_reg(u8 addr, u16 reg, u8 *val)
 +{
 +	u8 wbuf[2] = { reg >> 8, reg & 0xFF };
-+	int ret = cam_i2c1_pio_write(addr, wbuf, 2);
-+	if (ret)
-+		return ret;
-+	return cam_i2c1_pio_read(addr, val, 1);
++	return cam_i2c_write_read(addr, wbuf, sizeof(wbuf), val, 1);
 +}
 +
 +static int ov8858_write_reg(u8 addr, u16 reg, u8 val)
 +{
 +	u8 buf[3] = { reg >> 8, reg & 0xFF, val };
-+	return cam_i2c1_pio_write(addr, buf, 3);
++	return cam_i2c_write(addr, buf, 3);
 +}
 +
 +static void cam_isp_power_on(void)
@@ -396,11 +494,26 @@
 +		writel(v, cam_spm + SPM_ISP_PWR_CON);
 +		udelay(50);
 +	}
-+	/* Ungate MUX_CAMTG (TOPCKGEN+0x0040 bits [23:16] = 0 -> 26MHz/24MHz) */
++	/* Stock kdSetSensorMclk selects MUX_CAMTG source 1 in CLK_CFG_1,
++	 * then enables the mux. CLK_CFG_1 is TOPCKGEN + 0x50; bits 24..26
++	 * select the source and bit 31 is the power-down gate. */
 +	if (cam_topck) {
-+		v = readl(cam_topck + 0x0040u);
-+		v &= ~(0x87u << 16); /* clear PDN bit 23 and select 26MHz/UNIVPLL_D52 */
-+		writel(v, cam_topck + 0x0040u);
++		v = readl(cam_topck + 0x0050u);
++		v = (v & ~(7u << 24)) | BIT(24); /* MUX_CAMTG clksrc=1 */
++		v &= ~BIT(31); /* PDN=0: enable MUX_CAMTG output */
++		writel(v, cam_topck + 0x0050u);
++	}
++	/* Stock ISP_MCLK1_EN(true) writes ISP_ADDR + 0x4300, i.e. CAMINF
++	 * + 0x4300 = 0x15004300, bit 29. 0x15008300 is in SENINF and is
++	 * not the MCLK1 enable register. The sensor needs
++	 * its 24 MHz reference before it will answer on SCCB/I2C. TG1's
++	 * sensor-clock divider is a separate register: ISP clock / (CLKCNT+1).
++	 * Stock SensorHal selects CLKCNT=1 and CLKFL=1 for the 24 MHz sensor
++	 * clock from the 48 MHz CAMTG source. Program it before powering the
++	 * sensor; enabling MCLK1 alone only opens the output gate. */
++	if (cam_inf) {
++		writel(0x00010001u, cam_inf + 0x8304u); /* SENINF_TG1_SEN_CK */
++		writel(readl(cam_inf + 0x4300u) | BIT(29), cam_inf + 0x4300u);
 +	}
 +	/* Ungate CG_IMAGE clocks (0x15000008 CLR = SMI_LARB2 + CAM_SMI + CAM_CAM + SEN_TG + SEN_CAM) */
 +	if (cam_inf) {
@@ -411,7 +524,7 @@
 +	}
 +}
 +
-+static void cam_sensor_power_on(void)
++static void cam_sensor_power_on(bool front)
 +{
 +	int p;
 +
@@ -420,31 +533,51 @@
 +	cam_gpio_out(16, 0); /* GC2235 CMRST OFF */
 +	cam_gpio_out(18, 1); /* GC2235 CMPDN OFF */
 +
-+	mt6592_pmic_rmw(0x055E, BIT(14), BIT(14));          /* VCAM_IO 1.8V */
-+	msleep(5);
-+	mt6592_pmic_rmw(0x0412, 3u << 5, 3u << 5);          /* VCAMA 2.8V */
-+	mt6592_pmic_rmw(0x0408, BIT(15), BIT(15));
-+	msleep(5);
-+	mt6592_pmic_rmw(0x055C, 7u << 5, 0u << 5);          /* VCAMD 1.2V */
-+	mt6592_pmic_rmw(0x055A, BIT(14), BIT(14));
-+	msleep(5);
-+	mt6592_pmic_rmw(0x0538, 7u << 5, 4u << 5);          /* VCAM_AF 2.8V */
-+	mt6592_pmic_rmw(0x0536, BIT(15), BIT(15));
-+	msleep(5);
++	/* Match the OV8858 branch of stock kdCISModulePowerOn.
++	 * dct_pmic treats selector 5 as 2.8 V for the autofocus rail. */
++	cam_pmic_rmw_checked(0x055E, BIT(14), BIT(14));    /* VCAM_IO */
++	msleep(10);
++	cam_pmic_rmw_checked(0x0412, 3u << 5, 3u << 5);  /* VCAMA 2.8 V */
++	cam_pmic_rmw_checked(0x0408, BIT(15), BIT(15));
++	msleep(10);
++	cam_pmic_rmw_checked(0x055C, 3u << 5, front ? 3u << 5 : 0); /* stock: 1.8 V / 1.2 V */
++	cam_pmic_rmw_checked(0x055A, BIT(14), BIT(14));
++	msleep(50);
++	cam_pmic_rmw_checked(0x0538, 7u << 5, 5u << 5);  /* VCAM_AF 2.8 V */
++	cam_pmic_rmw_checked(0x0536, BIT(15), BIT(15));
 +
 +	cam_gpio_mode(120, 1); /* CMMCLK */
-+	/* Configure MIPI CSI-2 pins (verified from stock GPIO_CAM_ON diff) */
-+	for (p = 141; p <= 146; p++) cam_gpio_mode(p, 2);
-+	for (p = 153; p <= 156; p++) cam_gpio_mode(p, 2);
-+	msleep(2);
-+
-+	cam_gpio_out(10, 1); /* OV8858 CMPDN ON */
-+	cam_gpio_out(9, 1);  /* OV8858 CMRST ON */
++	/* DCT on this MT6592 family routes I2C0/1/2 through GPIO84..89
++	 * in mode 1. The stock dump has these pins in mode 1, but Linux may
++	 * inherit a different pinmux after boot, so restore it before probing. */
++	for (p = 84; p <= 89; p++)
++		cam_gpio_mode(p, 1);
++	for (p = 141; p <= 146; p++)
++		cam_gpio_mode(p, 2);
++	for (p = 153; p <= 156; p++)
++		cam_gpio_mode(p, 2);
 +	msleep(10);
++
++	if (front) {
++		cam_gpio_out(18, 0);
++		msleep(10);
++		cam_gpio_out(16, 1);
++	} else {
++		cam_gpio_out(10, 0);
++		msleep(10);
++		cam_gpio_out(10, 1);
++		usleep_range(1000, 2000);
++		cam_gpio_out(9, 0);
++		msleep(10);
++		cam_gpio_out(9, 1);
++	}
++	usleep_range(5000, 7000);
 +}
 +
 +static void cam_sensor_power_off(void)
 +{
++	cam_gpio_out(16, 0);
++	cam_gpio_out(18, 1);
 +	cam_gpio_out(9, 0);
 +	cam_gpio_out(10, 0);
 +	cam_gpio_mode(120, 0);
@@ -454,11 +587,14 @@
 +	mt6592_pmic_rmw(0x055E, BIT(14), 0);
 +}
 +
-+static void cam_hw_start_csi_isp(void)
++static void cam_hw_start_csi_isp(bool front)
 +{
 +	void __iomem *isp = cam_inf + 0x4000u;
 +	void __iomem *sen = cam_inf + 0x8000u;
 +	u32 v;
++	u32 width = front ? GC2235_RAW_W : CAM_RAW_W;
++	u32 height = front ? GC2235_RAW_H : CAM_RAW_H;
++	u32 stride = width * sizeof(u16);
 +
 +	if (!cam_inf || !cam_mipi || !cam_dma_phys)
 +		return;
@@ -473,13 +609,23 @@
 +	writel(readl(cam_mipi + 0x0008u) & ~0x08u, cam_mipi + 0x0008u);
 +	writel(readl(cam_mipi + 0x000Cu) & ~0x18u, cam_mipi + 0x000Cu);
 +
-+	/* 2. SENINF CSI-2 4-lane config (from stock SeninfDrvImp::setTg1CSI2/setTg1InputCfg) */
-+	writel(0x80008000u, sen + 0x0010u); /* SENINF_CTRL: EN + CSI2 source=8 */
-+	writel(0x00000001u, sen + 0x0014u); /* SENINF_TOP_MUX */
-+	writel(0x00000000u, sen + 0x0104u); /* SENINF_CSI2_DLY */
-+	writel(0x00000007u, sen + 0x0108u); /* SENINF_CSI2_INTEN */
-+	writel(0x00000020u, sen + 0x010Cu); /* SENINF_CSI2_LNRD */
-+	writel(0x0000003Fu, sen + 0x0100u); /* SENINF_CSI2_CTRL: EN + 4 lanes */
++	/* Match the stock SeninfDrvImp::setTg1CSI2 lane-enable field.
++	 * Bits 1-4 are a mask, not a lane count. Bits 0 and 4 are
++	 * set by stock before OR-ing the lane mask. */
++	writel(readl(sen + 0x0010u) & ~0xf000u, sen + 0x0010u);
++	writel(0, sen + 0x0104u);
++	writel(readl(sen + 0x0108u) | 7u, sen + 0x0108u);
++	writel((readl(sen + 0x010cu) & ~0x10u) | 0x20u, sen + 0x010cu);
++	writel(0, sen + 0x0614u);
++	v = readl(sen + 0x0100u);
++	v &= ~(0x0fu | 0x20u | BIT(17));
++	v |= 0x11u | (((1u << (front ? 1 : 4)) - 1u) << 1);
++	writel(v, sen + 0x0100u);
++	v = readl(sen + 0x0010u) & ~(0x0600u | 3u);
++	writel(v | 3u, sen + 0x0010u);
++	writel(v, sen + 0x0010u);
++	writel(readl(sen + 0x0010u) | 0x80008000u, sen + 0x0010u);
++	writel(1u, sen + 0x0014u);
 +
 +	/* 3. CAM_ISP SW Reset + TG1 -> IMGO DMA (from stock camera_isp.c) */
 +	writel(0x00000004u, isp + 0x005Cu); /* HW_RST */
@@ -489,12 +635,12 @@
 +	writel(0x00000001u, isp + 0x000Cu); /* CTL_DMA_EN: IMGO_EN */
 +	writel((u32)cam_dma_phys, isp + 0x0300u);        /* IMGO_BASE_ADDR */
 +	writel(0u, isp + 0x0304u);                       /* IMGO_OFST_ADDR */
-+	writel(CAM_RAW_STRIDE - 1u, isp + 0x0308u);      /* IMGO_XSIZE */
-+	writel(CAM_RAW_H - 1u, isp + 0x030Cu);           /* IMGO_YSIZE */
-+	writel(CAM_RAW_STRIDE, isp + 0x0310u);           /* IMGO_STRIDE */
++	writel(stride - 1u, isp + 0x0308u);      /* IMGO_XSIZE */
++	writel(height - 1u, isp + 0x030Cu);           /* IMGO_YSIZE */
++	writel(stride, isp + 0x0310u);           /* IMGO_STRIDE */
 +
-+	writel((CAM_RAW_W << 16) | 0u, isp + 0x0418u);   /* TG_SEN_GRAB_PXL */
-+	writel((CAM_RAW_H << 16) | 0u, isp + 0x041Cu);   /* TG_SEN_GRAB_LIN */
++	writel((width << 16) | 0u, isp + 0x0418u);   /* TG_SEN_GRAB_PXL */
++	writel((height << 16) | 0u, isp + 0x041Cu);   /* TG_SEN_GRAB_LIN */
 +	writel(0x00000001u, isp + 0x0410u);              /* TG_SEN_MODE: CMOS_EN */
 +	writel(0x00000001u, isp + 0x0414u);              /* TG_VF_CON: VFDATA_EN */
 +	wmb();
@@ -509,39 +655,87 @@
 +	writel(0u, cam_inf + 0x8000u + 0x0100u); /* CSI2_CTRL=0 */
 +}
 +
-+static int cam_start_stream(void)
++static int cam_start_stream(bool front)
 +{
-+	static const u8 addrs[] = { OV8858_I2C_ADDR, 0x36u, 0x10u };
-+	u8 id_h = 0, id_l = 0, found_addr = 0;
-+	size_t i, a;
++	u8 found_addr = 0;
++	size_t i;
++	int ret;
 +
++	if (!cam_dma_virt || !cam_rgb_buf)
++		return -ENOMEM;
 +	cam_isp_power_on();
-+	cam_sensor_power_on();
-+
++	cam_sensor_power_on(front);
++	pr_info("mt6592-cam: CLK_CFG_1=%08x MCLK1=%08x TG1_SEN_CK=%08x GPIO0_DIR=%08x GPIO0_DOUT=%08x GPIO1_DIR=%08x GPIO1_DOUT=%08x\n",
++		readl(cam_topck + 0x0050u), readl(cam_inf + 0x4300u),
++		readl(cam_inf + 0x8304u),
++		readl(cam_gpio + 0x0000u), readl(cam_gpio + 0x0400u),
++		readl(cam_gpio + 0x0010u),
++		readl(cam_gpio + 0x0410u));
++	pr_info("mt6592-cam: I2C pads MODE84_85=%08x MODE86_89=%08x DIN84_89=%08x\n",
++		readl(cam_gpio + 0x0700u), readl(cam_gpio + 0x0710u),
++		readl(cam_gpio + 0x0550u));
++	pr_info("mt6592-cam: PMIC rails IO=%04x A=%04x D=%04x AF=%04x\n",
++		 mt6592_pmic_read(0x055E), mt6592_pmic_read(0x0408),
++		 mt6592_pmic_read(0x055A), mt6592_pmic_read(0x0536));
 +	cam_sensor_id = 0;
-+	for (a = 0; a < ARRAY_SIZE(addrs); a++) {
-+		if (ov8858_read_reg(addrs[a], 0x300Bu, &id_h) == 0 &&
-+		    ov8858_read_reg(addrs[a], 0x300Cu, &id_l) == 0) {
-+			cam_sensor_id = ((u16)id_h << 8) | id_l;
-+			found_addr = addrs[a];
-+			pr_info("mt6592-cam: OV8858 probed on I2C-1 @ 0x%02x -> ID=0x%04x\n",
-+				found_addr, cam_sensor_id);
-+			break;
++	if (front) {
++		ret = cam_scan_sensor(true, &found_addr, &cam_sensor_id);
++		if (ret) {
++			cam_sensor_power_off();
++			return ret;
++		}
++		for (i = 0; i < ARRAY_SIZE(gc2235_init); i++) {
++			u8 buf[] = { gc2235_init[i].reg, gc2235_init[i].val };
++
++			if (gc2235_init[i].reg == 0x100) {
++				msleep(gc2235_init[i].val);
++				continue;
++			}
++			if (cam_i2c_write(GC2235_I2C_ADDR, buf, sizeof(buf)))
++				goto configuration_failed;
++		}
++		pr_info("mt6592-cam: GC2235 configured at I2C 0x%02x\n", found_addr);
++		goto start_capture;
++	}
++
++	ret = cam_scan_sensor(false, &found_addr, &cam_sensor_id);
++	if (ret) {
++		/* The stock DCT names GPIO9 CMRST but the board trace may be
++		 * inverted. Retry with reset held low and CMPDN unchanged. */
++		pr_warn("mt6592-cam: OV8858 absent with CMRST high; retry low\n");
++		cam_gpio_out(9, 0);
++		msleep(20);
++		ret = cam_scan_sensor(false, &found_addr, &cam_sensor_id);
++		if (ret) {
++			cam_sensor_power_off();
++			return ret;
 +		}
 +	}
-+	if (found_addr && cam_sensor_id == 0x8858u) {
-+		for (i = 0; i < ARRAY_SIZE(ov8858_init_regs); i++)
-+			ov8858_write_reg(found_addr, ov8858_init_regs[i].reg, ov8858_init_regs[i].val);
-+		msleep(10);
-+		for (i = 0; i < ARRAY_SIZE(ov8858_preview_regs); i++)
-+			ov8858_write_reg(found_addr, ov8858_preview_regs[i].reg, ov8858_preview_regs[i].val);
-+	} else {
-+		pr_warn("mt6592-cam: OV8858 I2C-1 probe failed (id=0x%04x)\n", cam_sensor_id);
++
++	for (i = 0; i < ARRAY_SIZE(ov8858_init_regs); i++) {
++		if (ov8858_write_reg(found_addr, ov8858_init_regs[i].reg,
++				     ov8858_init_regs[i].val))
++			goto configuration_failed;
++	}
++	msleep(10);
++	for (i = 0; i < ARRAY_SIZE(ov8858_preview_regs); i++) {
++		if (ov8858_write_reg(found_addr, ov8858_preview_regs[i].reg,
++				     ov8858_preview_regs[i].val))
++			goto configuration_failed;
 +	}
 +
-+	cam_hw_start_csi_isp();
++start_capture:
++	memset(cam_dma_virt, 0, CAM_RAW_SIZE);
++	dma_wmb();
++	cam_hw_start_csi_isp(front);
++	cam_front = front;
 +	cam_streaming = true;
 +	return 0;
++
++configuration_failed:
++	pr_warn("mt6592-cam: sensor configuration failed at entry %zu\n", i);
++	cam_sensor_power_off();
++	return -EIO;
 +}
 +
 +static void cam_stop_stream(void)
@@ -556,17 +750,19 @@
 +{
 +	const u16 *raw = (const u16 *)cam_dma_virt;
 +	u32 y, x;
++	u32 width = cam_front ? GC2235_RAW_W : CAM_RAW_W;
++	u32 height = cam_front ? GC2235_RAW_H : CAM_RAW_H;
 +
 +	if (!raw || !cam_rgb_buf)
 +		return;
 +	rmb();
 +	for (y = 0; y < CAM_PREV_H; y++) {
-+		u32 sy = y * 4u;
-+		const u16 *row0 = raw + sy * CAM_RAW_W;
-+		const u16 *row1 = row0 + CAM_RAW_W;
++		u32 sy = (y * height / CAM_PREV_H) & ~1u;
++		const u16 *row0 = raw + sy * width;
++		const u16 *row1 = row0 + width;
 +		u16 *dst = cam_rgb_buf + y * CAM_PREV_W;
 +		for (x = 0; x < CAM_PREV_W; x++) {
-+			u32 sx = x * 4u;
++			u32 sx = (x * width / CAM_PREV_W) & ~1u;
 +			/* BGGR 10-bit -> 8-bit */
 +			u32 b = (row0[sx] >> 2) & 0xFFu;
 +			u32 g = (((row0[sx + 1] + row1[sx]) >> 3)) & 0xFFu;
@@ -577,13 +773,24 @@
 +	cam_frame_cnt++;
 +}
 +
++static int cam_open_sensor(bool front)
++{
++	int ret;
++
++	mutex_lock(&cam_lock);
++	ret = cam_streaming ? -EBUSY : cam_start_stream(front);
++	mutex_unlock(&cam_lock);
++	return ret;
++}
++
 +static int cam_open(struct inode *inode, struct file *file)
 +{
-+	mutex_lock(&cam_lock);
-+	if (!cam_streaming)
-+		cam_start_stream();
-+	mutex_unlock(&cam_lock);
-+	return 0;
++	return cam_open_sensor(false);
++}
++
++static int cam_front_open(struct inode *inode, struct file *file)
++{
++	return cam_open_sensor(true);
 +}
 +
 +static int cam_release(struct inode *inode, struct file *file)
@@ -603,9 +810,15 @@
 +		return -ENOMEM;
 +	mutex_lock(&cam_lock);
 +	cam_demosaic_preview();
-+	mutex_unlock(&cam_lock);
-+	if (copy_to_user(buf, cam_rgb_buf, n))
++	if (!memchr_inv(cam_rgb_buf, 0, CAM_PREV_SIZE)) {
++		mutex_unlock(&cam_lock);
++		return -EAGAIN;
++	}
++	if (copy_to_user(buf, cam_rgb_buf, n)) {
++		mutex_unlock(&cam_lock);
 +		return -EFAULT;
++	}
++	mutex_unlock(&cam_lock);
 +	return n;
 +}
 +
@@ -636,29 +849,107 @@
 +	.groups = mt6592_cam_groups,
 +};
 +
++static const struct file_operations cam_front_fops = {
++	.owner = THIS_MODULE,
++	.open = cam_front_open,
++	.release = cam_release,
++	.read = cam_read,
++};
++
++static struct miscdevice mt6592_cam_front_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "mt6592_cam_front",
++	.fops = &cam_front_fops,
++	.groups = mt6592_cam_groups,
++};
++
 +static int __init mt6592_cam_init(void)
 +{
++	int ret;
++
 +	cam_gpio  = ioremap(GPIO_PHYS_BASE, 0x1000);
 +	cam_spm   = ioremap(SPM_PHYS_BASE, 0x1000);
 +	cam_topck = ioremap(TOPCKGEN_PHYS_BASE, 0x1000);
-+	cam_i2c1  = ioremap(I2C1_PHYS_BASE, 0x1000);
++	cam_i2c_adap = NULL; /* Camera sensors may be on any enabled I2C controller. */
 +	cam_mipi  = ioremap(MIPI_RX_PHYS_BASE, 0x1000);
 +	cam_inf   = ioremap(CAMINF_PHYS_BASE, 0x10000);
 +	cam_rgb_buf = kmalloc(CAM_PREV_SIZE, GFP_KERNEL);
-+
-+	if (misc_register(&mt6592_cam_misc) == 0) {
-+		dma_coerce_mask_and_coherent(mt6592_cam_misc.this_device, DMA_BIT_MASK(32));
-+		cam_dma_virt = dma_alloc_coherent(mt6592_cam_misc.this_device, CAM_RAW_SIZE,
-+						  &cam_dma_phys, GFP_KERNEL);
-+		pr_info("mt6592-cam: registered /dev/mt6592_cam (OV8858 1632x1224 -> 408x306 RGB565, dma=0x%08x)\n",
-+			(u32)cam_dma_phys);
++	if (!cam_gpio || !cam_spm || !cam_topck ||
++	    !cam_mipi || !cam_inf || !cam_rgb_buf) {
++		ret = -ENOMEM;
++		goto err_resources;
 +	}
++	ret = misc_register(&mt6592_cam_misc);
++	if (ret)
++		goto err_resources;
++	dma_coerce_mask_and_coherent(mt6592_cam_misc.this_device, DMA_BIT_MASK(32));
++	cam_dma_virt = dma_alloc_coherent(mt6592_cam_misc.this_device, CAM_RAW_SIZE,
++							  &cam_dma_phys, GFP_KERNEL);
++	if (!cam_dma_virt) {
++		ret = -ENOMEM;
++		goto err_misc;
++	}
++	ret = misc_register(&mt6592_cam_front_misc);
++	if (ret)
++		goto err_dma;
++	pr_info("mt6592-cam: registered /dev/mt6592_cam (OV8858 1632x1224 -> 408x306 RGB565, dma=0x%08x)\n",
++		(u32)cam_dma_phys);
 +	return 0;
++
++err_dma:
++	dma_free_coherent(mt6592_cam_misc.this_device, CAM_RAW_SIZE,
++			   cam_dma_virt, cam_dma_phys);
++	cam_dma_virt = NULL;
++err_misc:
++	misc_deregister(&mt6592_cam_misc);
++err_resources:
++	kfree(cam_rgb_buf);
++	cam_rgb_buf = NULL;
++	if (cam_inf)
++		iounmap(cam_inf);
++	if (cam_mipi)
++		iounmap(cam_mipi);
++	if (cam_topck)
++		iounmap(cam_topck);
++	if (cam_spm)
++		iounmap(cam_spm);
++	if (cam_gpio)
++		iounmap(cam_gpio);
++	if (cam_i2c_adap)
++		i2c_put_adapter(cam_i2c_adap);
++	return ret;
 +}
-+late_initcall(mt6592_cam_init);
++
++static void __exit mt6592_cam_exit(void)
++{
++	misc_deregister(&mt6592_cam_front_misc);
++	misc_deregister(&mt6592_cam_misc);
++	if (cam_streaming)
++		cam_stop_stream();
++	if (cam_dma_virt)
++		dma_free_coherent(mt6592_cam_misc.this_device, CAM_RAW_SIZE,
++				  cam_dma_virt, cam_dma_phys);
++	kfree(cam_rgb_buf);
++	if (cam_inf)
++		iounmap(cam_inf);
++	if (cam_mipi)
++		iounmap(cam_mipi);
++	if (cam_topck)
++		iounmap(cam_topck);
++	if (cam_spm)
++		iounmap(cam_spm);
++	if (cam_gpio)
++		iounmap(cam_gpio);
++	if (cam_i2c_adap)
++		i2c_put_adapter(cam_i2c_adap);
++}
++
++module_init(mt6592_cam_init);
++module_exit(mt6592_cam_exit);
 +
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("MT6592 open-source OV8858 + SENINF + CAM_ISP camera driver");
+
 --- /dev/null
 +++ b/drivers/misc/mt6592_md1.c
 @@ -0,0 +1,1494 @@

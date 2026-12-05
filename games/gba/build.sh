@@ -20,4 +20,4 @@ make -s -C "$source_dir" -j "$(nproc)" platform=unix STATIC_LINKING=1 \
     ../common/libretro_frontend.c "$out/libgpsp.a" \
     -L "$sdl/lib" -lSDL2 -lm -Wl,-rpath,/system/lib -o "$out/gba"
 python3 "$root/sdk/tools/mkpbpx.py" "$out/gba" "$out/GBA.PBPX" \
-    --title GBA --author "gpSP team" --game-menu-chord
+    --title GBA --author "gpSP team"

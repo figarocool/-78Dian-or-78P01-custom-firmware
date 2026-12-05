@@ -20,26 +20,32 @@ SCATTER = ROOT / "release/MT6592_PSP_Phone_scatter.txt"
 ALLOWED = {"BOOTIMG", "ANDROID", "APP", "USRDATA", "LOGO"}
 
 
-def partitions():
-    text = SCATTER.read_text()
+def partitions(scatter=SCATTER):
+    text = scatter.read_text()
     rows = re.findall(
-        r"partition_index: SYS\d+\s+partition_name: (\S+)\s+file_name: (\S+)\s+is_download: (\S+)",
+        r"partition_index: SYS(\d+)\s+partition_name: (\S+)\s+file_name: (\S+)\s+is_download: (\S+)",
         text,
     )
-    dl_idx = 0
     out = []
-    for name, file_name, is_dl in rows:
-        if is_dl == "true":
-            out.append((str(dl_idx), name, file_name))
-            dl_idx += 1
+    # ROM-list indices mirror scatter SYS indices. BMTPOOL is a pseudo
+    # partition and has no ROM-list entry in this SP Flash Tool version.
+    for sys_idx, name, file_name, is_dl in rows:
+        if name != "BMTPOOL":
+            out.append((sys_idx, name, file_name, is_dl))
     return out
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("parts", nargs="+", help="partizioni da scrivere")
+    ap.add_argument("--package-dir", type=Path, default=ROOT / "release",
+                    help="cartella con scatter e immagini (default: release)")
     ap.add_argument("--timeout", type=int, default=900)
     a = ap.parse_args()
+    package = a.package_dir.resolve()
+    scatter = package / "MT6592_PSP_Phone_scatter.txt"
+    if not scatter.is_file():
+        raise SystemExit(f"Scatter mancante: {scatter}")
     want = {p.upper() for p in a.parts}
     if not want <= ALLOWED:
         raise SystemExit(f"Partizioni non permesse: {sorted(want - ALLOWED)}")
@@ -48,15 +54,15 @@ def main():
     general = ET.SubElement(config, "general")
     for key, value in (("chip-name", "MT6592"), ("storage-type", "EMMC"),
                        ("download-agent", FLASH / "MTK_AllInOne_DA.bin"),
-                       ("scatter", SCATTER)):
+                       ("scatter", scatter)):
         ET.SubElement(general, key).text = str(value)
     roms = ET.SubElement(general, "rom-list")
     found = set()
-    for index, name, file_name in partitions():
-        enable = name in want
+    for index, name, file_name, is_download in partitions(scatter):
+        enable = is_download == "true" and name in want
         rom = ET.SubElement(roms, "rom", enable="true" if enable else "false", index=index)
         if enable:
-            image = ROOT / "release" / file_name
+            image = package / file_name
             if not image.is_file():
                 raise SystemExit(f"Immagine mancante per {name}: {image}")
             rom.text = str(image)

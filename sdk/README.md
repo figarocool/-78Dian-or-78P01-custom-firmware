@@ -26,6 +26,8 @@ e lo avvia automaticamente passando il percorso del gioco.
 
 ## Sessione di gioco (`ui/game_session.h`)
 Durante il gioco il firmware resta attivo:
+- **Start + Select** apre il VSH Menu con le impostazioni del clock CPU e GPU anche per i giochi nativi. Il menu funziona con il firmware aggiornato senza codice aggiuntivo nel pacchetto PBPx. Nei giochi SDL2/KMSDRM l’avvio dalla XMB gestisce anche il passaggio del display al menu e il ritorno al gioco.
+- In PPSSPP, **HOME → SÌ** chiude il gioco. Il firmware tenta un salvataggio dello stato prima di spegnere o riavviare dal VSH Menu e quando rileva la batteria al minimo.
 - i tasti GPIO e lo stick analogico arrivano al gioco come joypad virtuale `78P01 PSP Pad` (`/dev/uinput`);
 - **HOME** non arriva mai al gioco: lo mette in pausa e mostra «VUOI USCIRE DAL GIOCO?» (SI/NO);
 - **chiamata in arrivo**: il gioco si congela, compare «CHIAMATA IN ARRIVO» (RISPONDI/RIFIUTA); dopo la chiamata «RIPRENDERE IL GIOCO?». Il segnale arriva da `/tmp/chiamata-in-arrivo` (numero del chiamante): lo scriverà il livello modem quando MD1 funzionerà;
@@ -34,6 +36,10 @@ Durante il gioco il firmware resta attivo:
 
 Da verificare sul telefono: il pin GPIO 74 come SELECT e il 168 come Quadrato.
 Test: `ui/test/run.sh` (QEMU) deve stampare `GS_TEST_PASS`.
+
+I porting inclusi di NES, SNES e GBA gestiscono sia i salvataggi della cartuccia
+sia lo stato per riprendere la partita. Questi salvataggi sono implementati
+nei rispettivi emulatori.
 
 ## Titolo e anteprima dei giochi nativi
 

@@ -72,6 +72,7 @@ static int  wifi_cur_signal = -100;
 static char wifi_ip[20];
 static const char *wifi_msg = "";    /* last event shown on the Wi-Fi screen */
 static int  wifi_scanning;
+static unsigned wifi_last_scan, wifi_dhcp_started;
 static unsigned wifi_scan_at;        /* when scan_results may be read */
 static unsigned wifi_next_poll;
 static unsigned wifi_connect_since;
@@ -326,6 +327,7 @@ static void wifi_start_dhcp(void) {
                             "-p", "/tmp/udhcpc.pid", "-t", "6", "-T", "3", 0 };
     wifi_write_dhcp_script();
     wifi_stop_dhcp();
+    wifi_dhcp_started = now_ms();
     long pid = wifi_spawn("/bin/busybox", argv, 0);
     (void)pid; /* udhcpc -b backgrounds itself; the pidfile tracks it */
     wifi_state = WST_DHCP;
@@ -336,6 +338,7 @@ static void wifi_scan(void) {
     if (wifi_state < WST_IDLE) return;
     if (wifi_cli(WJ_SCAN, "scan", 0)) {
         wifi_scanning = 1;
+        wifi_last_scan = now_ms();
         wifi_msg = "RICERCA RETI...";
     }
 }
@@ -356,8 +359,15 @@ static void wifi_connect_saved(int idx) {
     wifi_stop_dhcp();
     wifi_state = WST_CONNECTING;
     wifi_msg = "CONNESSIONE IN CORSO...";
-    if (wifi_daemon_running()) wifi_cli(WJ_RECONF, "reconfigure", 0);
-    else wifi_start_daemon();
+    if (wifi_daemon_running()) {
+        wifi_cli(WJ_RECONF, "reconfigure", 0);
+    } else if (wifi_iface_present() && !wifi_job_busy()) {
+        wifi_start_daemon();
+    } else {
+        /* Let the normal startup path wait for the interface before starting WPA. */
+        wifi_state = WST_LOADING;
+        wifi_loading_since = now_ms();
+    }
 }
 
 /* Save (or update) a network from the password screen and connect. */
@@ -574,7 +584,7 @@ static void wifi_poll(unsigned now) {
         } else if (kind == WJ_RESULTS) {
             wifi_parse_results(wifi_txt);
             wifi_scanning = 0;
-            if (wifi_state == WST_IDLE && wifi_saved_cnt > 0) {
+            if (wifi_state == WST_IDLE && wifi_saved_cnt > 0 && !opt_airplane) {
                 /* Auto-connect to highest-priority saved network in range (PSP style!) */
                 int best = -1;
                 for (int i = 0; i < wifi_ap_cnt; i++) {
@@ -614,6 +624,8 @@ static void wifi_poll(unsigned now) {
                     if (wifi_state != WST_CONNECTED) { wifi_state = WST_CONNECTED; wifi_msg = "CONNESSO"; }
                 } else if (wifi_state == WST_CONNECTED) {
                     wifi_state = WST_DHCP;
+                } else if (wifi_state == WST_DHCP && now - wifi_dhcp_started >= 20000u) {
+                    wifi_msg = "WI-FI ASSOCIATO, DHCP SENZA INDIRIZZO";
                 }
             } else {
                 if (wifi_state == WST_CONNECTED || wifi_state == WST_DHCP) {
@@ -673,6 +685,11 @@ static void wifi_poll(unsigned now) {
         wifi_scan_at = 0;
         wifi_cli(WJ_RESULTS, "scan_results", 0);
         return;
+    }
+    if (wifi_state == WST_IDLE && wifi_saved_cnt > 0 && !opt_airplane &&
+        !wifi_scanning && now - wifi_last_scan >= 15000u) {
+        wifi_scan();
+        if (wifi_scanning) return;
     }
     if (now >= wifi_next_poll) {
         wifi_next_poll = now + (wifi_state == WST_CONNECTING || wifi_state == WST_DHCP ? 1500 : 4000);

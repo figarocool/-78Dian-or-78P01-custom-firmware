@@ -38,10 +38,22 @@ static const uint8_t gpu_mfg_sel[GPU_CLK_STEPS] = { 4, 3, 1 };
 
 static const char *const fps_mode_str[3] = { "OFF", "SOLO FPS", "FPS + VELOCITA" };
 
+#define PPSSPP_SPEED_STEPS 4
+static const char *const ppsspp_speed_str[PPSSPP_SPEED_STEPS] = {
+    "NORMALE", "125%", "150%", "200%"
+};
+
+#define PPSSPP_FRAMESKIP_STEPS 4
+static const char *const ppsspp_frameskip_str[PPSSPP_FRAMESKIP_STEPS] = {
+    "AUTO", "MANUALE 1", "MANUALE 2", "MANUALE 3"
+};
+
 static int opt_cpu_xmb  = 2; /* 1300 MHz default in XMB (cool & snappy) */
 static int opt_cpu_game = 3; /* 1664 MHz stock default in games */
 static int opt_gpu_clk  = 2; /* 700 MHz max default */
-static int opt_fps_mode = 1; /* 1=Show FPS counter in PPSSPP by default */
+static int opt_fps_mode = 0; /* FPS overlay disabled by default; enable it in the VSH menu */
+static int opt_ppsspp_speed = 0; /* PPSSPP game speed: original speed by default */
+static int opt_ppsspp_frameskip = 0; /* PPSSPP automatic frameskip by default */
 static int cur_cpu_idx  = 3;
 
 static void mt6592_clk_init(int mfd) {

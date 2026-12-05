@@ -110,9 +110,10 @@ static void nes_mapper_write(nes_t *n, uint16_t a, uint8_t v) {
             nes_m1_update(n);
         }
         break;
-    case 2: nes_prg8(n, 0, (v & 15) * 2); nes_prg8(n, 1, (v & 15) * 2 + 1); break;
-    case 3: for (int i = 0; i < 8; i++) nes_chr1(n, i, (v & 3) * 8 + i); break;
+    case 2: n->m_bank = v; nes_prg8(n, 0, (v & 15) * 2); nes_prg8(n, 1, (v & 15) * 2 + 1); break;
+    case 3: n->m_bank = v; for (int i = 0; i < 8; i++) nes_chr1(n, i, (v & 3) * 8 + i); break;
     case 7:
+        n->m_bank = v;
         nes_prg8(n, 0, (v & 7) * 4); nes_prg8(n, 1, (v & 7) * 4 + 1); nes_prg8(n, 2, (v & 7) * 4 + 2); nes_prg8(n, 3, (v & 7) * 4 + 3);
         nes_set_mirror(n, (v & 0x10) ? 3 : 2);
         break;

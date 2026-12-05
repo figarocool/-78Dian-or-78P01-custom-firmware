@@ -70,6 +70,28 @@ MODULE_PARM_DESC(patch_frag, "WMT patch fragment size (stock 1000)");
 
 static void __iomem *btif;
 static int stp_acks_rx, stp_bytes_rx;	/* diagnostics */
+static unsigned int stp_rx_total_bytes, stp_rx_total_acks;
+static unsigned int stp_rx_frames_by_type[8];
+module_param(stp_rx_total_bytes, uint, 0444);
+MODULE_PARM_DESC(stp_rx_total_bytes, "BTIF bytes received since module load");
+module_param(stp_rx_total_acks, uint, 0444);
+MODULE_PARM_DESC(stp_rx_total_acks, "STP ACK frames received since module load");
+module_param_array(stp_rx_frames_by_type, uint, NULL, 0444);
+MODULE_PARM_DESC(stp_rx_frames_by_type, "STP payload frames received, indexed by type");
+module_param(stp_acks_rx, int, 0444);
+MODULE_PARM_DESC(stp_acks_rx, "STP ACK frames received since module load");
+module_param(stp_bytes_rx, int, 0444);
+MODULE_PARM_DESC(stp_bytes_rx, "BTIF bytes received since module load");
+static unsigned int stp_gps_frames_rx, stp_gps_bytes_rx;
+static unsigned int stp_gps_frames_tx, stp_gps_bytes_tx;
+module_param(stp_gps_frames_rx, uint, 0444);
+MODULE_PARM_DESC(stp_gps_frames_rx, "GPS STP frames received since module load");
+module_param(stp_gps_bytes_rx, uint, 0444);
+MODULE_PARM_DESC(stp_gps_bytes_rx, "GPS STP payload bytes received since module load");
+module_param(stp_gps_frames_tx, uint, 0444);
+MODULE_PARM_DESC(stp_gps_frames_tx, "GPS STP frames sent since module load");
+module_param(stp_gps_bytes_tx, uint, 0444);
+MODULE_PARM_DESC(stp_gps_bytes_tx, "GPS STP payload bytes sent since module load");
 static u8 rxbuf[2048];
 
 
@@ -245,6 +267,7 @@ static int btif_rx_byte(unsigned long end)
 	for (;;) {
 		if (readl(btif + BTIF_LSR) & LSR_DR) {
 			stp_bytes_rx++;
+			stp_rx_total_bytes++;
 			return readl(btif + BTIF_RBR) & 0xff;
 		}
 		if (time_after(jiffies, end))
@@ -369,6 +392,7 @@ static int stp_recv_wmt(u8 *out, int cap)
 		}
 		if (stp_full && len == 0) {
 			stp_acks_rx++;			/* pure ACK from the chip */
+			stp_rx_total_acks++;
 			continue;
 		}
 		for (i = 0; i < len; i++) {
@@ -396,6 +420,8 @@ static int stp_recv_wmt(u8 *out, int cap)
 			}
 			stp_rxseq = (stp_rxseq + 1) & 7;
 		}
+		if (type < ARRAY_SIZE(stp_rx_frames_by_type))
+			stp_rx_frames_by_type[type]++;
 		if (type == STP_TYPE_WMT)
 			return len;
 		pr_info("mt6592-wmt: dropped STP type %d len %d (hdr %*ph)\n", type, len, 4, h);
@@ -681,6 +707,7 @@ static int btif_rx_byte_stop(unsigned long end)
 	for (;;) {
 		if (readl(btif + BTIF_LSR) & LSR_DR) {
 			stp_bytes_rx++;
+			stp_rx_total_bytes++;
 			return readl(btif + BTIF_RBR) & 0xff;
 		}
 		if (kthread_should_stop())
@@ -739,6 +766,7 @@ static int mt6592_bt_rx_thread(void *arg)
 		}
 		if (len == 0) {
 			stp_acks_rx++;
+			stp_rx_total_acks++;
 			continue;
 		}
 		for (i = 0; i < len; i++) {
@@ -768,11 +796,19 @@ static int mt6592_bt_rx_thread(void *arg)
 		if (seq != stp_rxseq)
 			continue;
 		stp_rxseq = (stp_rxseq + 1) & 7;
+		if (type < ARRAY_SIZE(stp_rx_frames_by_type))
+			stp_rx_frames_by_type[type]++;
 
 		if (type == STP_TYPE_BT && hdev && len <= (int)sizeof(bt_stp_buf))
 			h4_feed_bytes(hdev, bt_stp_buf, len);
-		else if (type == STP_TYPE_GPS && len <= (int)sizeof(bt_stp_buf))
+		else if (type == STP_TYPE_GPS && len <= (int)sizeof(bt_stp_buf)) {
+			stp_gps_frames_rx++;
+			stp_gps_bytes_rx += len;
+			if (!(stp_gps_frames_rx % 20))
+				pr_info("mt6592-gps: STP RX frames=%u bytes=%u last=%d\n",
+					stp_gps_frames_rx, stp_gps_bytes_rx, len);
 			gps_feed_bytes(bt_stp_buf, len);
+		}
 	}
 	return 0;
 }
@@ -781,6 +817,55 @@ static int mt6592_bt_rx_thread(void *arg)
 static const u8 WMT_GPS_ON_CMD[]   = {0x01, 0x06, 0x02, 0x00, 0x02, 0x01};
 static const u8 WMT_GPS_OFF_CMD[]  = {0x01, 0x06, 0x02, 0x00, 0x02, 0x00};
 static const u8 WMT_GPS_CTRL_EVT[] = {0x02, 0x06, 0x01, 0x00, 0x00};
+
+/* Stock mtk_wcn_soc_gps_sync_ctrl: switch the CONNSYS GSYNC pin
+ * to its GPS function before GPS ON and restore its GPIO mode on OFF. */
+static int wmt_gps_sync(bool enable)
+{
+	u8 cmd[] = {
+		0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
+		0x78, 0x00, 0x05, 0x80, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x70
+	};
+	static const u8 evt[] = {0x02, 0x08, 0x04, 0x00, 0, 0, 0, 1};
+
+	cmd[15] = enable ? 0x10 : 0x50;
+	return WMT("GPS sync mux", cmd, evt, true);
+}
+
+static void __iomem *gps_gpio;
+static u32 gps_lna_saved_mode, gps_lna_saved_dir, gps_lna_saved_out;
+
+static int gps_lna_enable(void)
+{
+	const u32 bit = BIT(15); /* GPIO 47, verified in stock wmt_plat_gps_lna_ctrl */
+
+	gps_gpio = ioremap(0x10005000, 0x1000);
+	if (!gps_gpio)
+		return -ENOMEM;
+	gps_lna_saved_mode = readl(gps_gpio + 0x690) & (7u << 6);
+	gps_lna_saved_dir = readl(gps_gpio + 0x020) & bit;
+	gps_lna_saved_out = readl(gps_gpio + 0x420) & bit;
+	writel(bit, gps_gpio + 0x424);
+	writel(bit, gps_gpio + 0x024);
+	writel(readl(gps_gpio + 0x690) & ~(7u << 6), gps_gpio + 0x690);
+	return 0;
+}
+
+static void gps_lna_disable(void)
+{
+	const u32 bit = BIT(15);
+
+	if (!gps_gpio)
+		return;
+	writel(bit, gps_gpio + (gps_lna_saved_out ? 0x424 : 0x428));
+	writel(bit, gps_gpio + (gps_lna_saved_dir ? 0x024 : 0x028));
+	writel((readl(gps_gpio + 0x690) & ~(7u << 6)) | gps_lna_saved_mode,
+	       gps_gpio + 0x690);
+	iounmap(gps_gpio);
+	gps_gpio = NULL;
+}
+
 
 #define GPS_RING_SIZE 4096
 static u8 gps_rx_ring[GPS_RING_SIZE];
@@ -879,14 +964,13 @@ static int stpgps_open(struct inode *inode, struct file *file)
 		kthread_stop(bt_rx_task);
 		bt_rx_task = NULL;
 	}
-	ret = WMT("GPS func ON", WMT_GPS_ON_CMD, WMT_GPS_CTRL_EVT, false);
-	if (ret) {
-		pr_err("mt6592-gps: WMT GPS ON failed (%d)\n", ret);
-		if (stp_rx_users > 0)
-			bt_rx_task = kthread_run(mt6592_bt_rx_thread, mt6592_hdev, "mt6592-bt-rx");
-		mutex_unlock(&bt_state_lock);
-		return ret;
-	}
+	ret = wmt_gps_sync(true);
+	if (!ret)
+		ret = gps_lna_enable();
+	if (!ret)
+		ret = WMT("GPS func ON", WMT_GPS_ON_CMD, WMT_GPS_CTRL_EVT, true);
+	if (ret)
+		goto restore_transport;
 	gps_rx_head = gps_rx_tail = 0;
 	gps_is_open = true;
 	stp_rx_users++;
@@ -896,12 +980,24 @@ static int stpgps_open(struct inode *inode, struct file *file)
 		bt_rx_task = NULL;
 		stp_rx_users--;
 		gps_is_open = false;
-		mutex_unlock(&bt_state_lock);
-		return ret;
+		WMT("GPS func OFF", WMT_GPS_OFF_CMD, WMT_GPS_CTRL_EVT, true);
+		goto restore_transport;
 	}
 	pr_info("mt6592-gps: /dev/stpgps powered ON (CONNSYS GPS ready)\n");
 	mutex_unlock(&bt_state_lock);
 	return 0;
+
+restore_transport:
+	pr_err("mt6592-gps: GPS startup failed (%d)\n", ret);
+	gps_lna_disable();
+	wmt_gps_sync(false);
+	if (stp_rx_users > 0) {
+		bt_rx_task = kthread_run(mt6592_bt_rx_thread, mt6592_hdev, "mt6592-bt-rx");
+		if (IS_ERR(bt_rx_task))
+			bt_rx_task = NULL;
+	}
+	mutex_unlock(&bt_state_lock);
+	return ret;
 }
 
 static int stpgps_release(struct inode *inode, struct file *file)
@@ -915,8 +1011,13 @@ static int stpgps_release(struct inode *inode, struct file *file)
 			kthread_stop(bt_rx_task);
 			bt_rx_task = NULL;
 		}
-		if (wmt_min_done && btif)
-			WMT("GPS func OFF", WMT_GPS_OFF_CMD, WMT_GPS_CTRL_EVT, false);
+		if (wmt_min_done && btif) {
+			wmt_gps_sync(false);
+			gps_lna_disable();
+			WMT("GPS func OFF", WMT_GPS_OFF_CMD, WMT_GPS_CTRL_EVT, true);
+		} else {
+			gps_lna_disable();
+		}
 		if (stp_rx_users > 0)
 			bt_rx_task = kthread_run(mt6592_bt_rx_thread, mt6592_hdev, "mt6592-bt-rx");
 		pr_info("mt6592-gps: /dev/stpgps powered OFF\n");
@@ -958,6 +1059,10 @@ static ssize_t stpgps_write(struct file *file, const char __user *buf, size_t co
 	if (copy_from_user(tmp, buf, n))
 		return -EFAULT;
 	ret = stp_send_pkt(STP_TYPE_GPS, tmp, (int)n);
+	if (!ret) {
+		stp_gps_frames_tx++;
+		stp_gps_bytes_tx += n;
+	}
 	return ret ? ret : (ssize_t)n;
 }
 

@@ -406,11 +406,13 @@ typedef struct {
     int is_cso;
     uint32_t cso_blocks;
     uint8_t  cso_align;
+    uint16_t sector_stride, sector_offset;
 } pgm_disc_t;
 
 static int pgm_read_sector(pgm_disc_t *d, uint32_t lba, uint8_t *sec2048) {
     if (!d->is_cso) {
-        if (pgm_seek_fd(d->fd, (uint64_t)lba * 2048ULL) < 0) return 0;
+        uint64_t stride = d->sector_stride ? d->sector_stride : 2048;
+        if (pgm_seek_fd(d->fd, (uint64_t)lba * stride + d->sector_offset) < 0) return 0;
         return pgm_read_fd(d->fd, sec2048, 2048) == 2048;
     }
     if (lba >= d->cso_blocks) return 0;
@@ -469,6 +471,25 @@ static int pgm_iso_find(pgm_disc_t *d, uint32_t dir_lba, uint32_t dir_sz,
             }
             pos += rlen;
         }
+    }
+    return 0;
+}
+
+static int ps1_iso(int fd) {
+    pgm_disc_t disc = { .fd = fd };
+    static const uint16_t strides[] = { 2048, 2352, 2352 };
+    static const uint16_t offsets[] = { 0, 16, 24 };
+    uint8_t pvd[2048];
+    for (unsigned i = 0; i < sizeof(strides) / sizeof(strides[0]); i++) {
+        disc.sector_stride = strides[i];
+        disc.sector_offset = offsets[i];
+        if (!pgm_read_sector(&disc, 16, pvd) || pvd[0] != 1 ||
+            pvd[1] != 'C' || pvd[2] != 'D' || pvd[3] != '0' || pvd[4] != '0' || pvd[5] != '1')
+            continue;
+        uint32_t root_lba = pgm_le32(pvd + 158), root_size = pgm_le32(pvd + 166);
+        uint32_t lba, size;
+        return pgm_iso_find(&disc, root_lba, root_size, "SYSTEM.CNF", &lba, &size) &&
+               !pgm_iso_find(&disc, root_lba, root_size, "PSP_GAME", &lba, &size);
     }
     return 0;
 }
@@ -540,6 +561,39 @@ static void pgm_read_pbpx(int fd, const uint8_t *hdr) {
     pgm_preview_size = preview;
 }
 
+/* A same-name PNG is shared by the CUE and BIN of a PlayStation disc. */
+static void pgm_load_disc_cover(const char *path) {
+    char cover[136];
+    int end = 0, dot = -1;
+    while (path[end] && end < 127) {
+        if (path[end] == '/') dot = -1;
+        if (path[end] == '.') dot = end;
+        cover[end] = path[end];
+        end++;
+    }
+    if (path[end] || dot < 0) return;
+    cover[dot] = '.'; cover[dot + 1] = 'p'; cover[dot + 2] = 'n';
+    cover[dot + 3] = 'g'; cover[dot + 4] = 0;
+
+    int fd = pgm_open_ro(cover);
+    if (fd < 0) return;
+    long size = pgm_read_fd(fd, pgm_raw_buf, PGM_RAW_CAP);
+    pgm_close_fd(fd);
+    if (size <= 0) return;
+    pgm_has_pic1 = pgm_decode_png_rgb565(pgm_raw_buf, (unsigned)size, pgm_pic1_px,
+                                       PGM_PIC1_MAX_W, PGM_PIC1_MAX_H,
+                                       &pgm_pic1_w, &pgm_pic1_h);
+    if (!pgm_has_pic1) return;
+    pgm_icon_w = PGM_ICON_MAX_W;
+    pgm_icon_h = PGM_ICON_MAX_H;
+    for (int y = 0; y < pgm_icon_h; y++)
+        for (int x = 0; x < pgm_icon_w; x++)
+            pgm_icon_px[y * pgm_icon_w + x] =
+                pgm_pic1_px[(y * pgm_pic1_h / pgm_icon_h) * pgm_pic1_w +
+                            x * pgm_pic1_w / pgm_icon_w];
+    pgm_has_icon = 1;
+}
+
 static void pgm_load_game_meta(const char *path) {
     if (!path || !path[0]) {
         pgm_preview_off = pgm_preview_size = 0;
@@ -561,9 +615,20 @@ static void pgm_load_game_meta(const char *path) {
     pgm_preview_off = pgm_preview_size = 0;
     pgm_has_icon = pgm_has_pic1 = 0;
 
+    if (ps1_disc_extension(path) || (ps1_directory(path) && p_strend_ci(path, ".iso"))) {
+        pgm_load_disc_cover(path);
+        return;
+    }
+
     int fd = pgm_open_ro(path);
     if (fd < 0) return;
 
+    if (p_strend_ci(path, ".iso") && ps1_iso(fd)) {
+        pgm_close_fd(fd);
+        pgm_load_disc_cover(path);
+        return;
+    }
+    pgm_seek_fd(fd, 0);
     uint8_t hdr[72];
     long hn = pgm_read_fd(fd, hdr, sizeof(hdr));
     if (hn < 24) { pgm_close_fd(fd); return; }
@@ -605,7 +670,7 @@ static void pgm_load_game_meta(const char *path) {
     }
 
     /* Case B: ISO9660 or CSO ("CISO") */
-    pgm_disc_t d = { fd, 0, 0, 0 };
+    pgm_disc_t d = { .fd = fd };
     if (hdr[0] == 'C' && hdr[1] == 'I' && hdr[2] == 'S' && hdr[3] == 'O') {
         uint64_t total_bytes = (uint64_t)pgm_le32(hdr + 8) | ((uint64_t)pgm_le32(hdr + 12) << 32);
         uint32_t blk_sz = pgm_le32(hdr + 16);

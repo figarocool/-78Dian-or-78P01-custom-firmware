@@ -183,3 +183,88 @@ index 4a26924..602d8a5 100644
  		INFO_LOG(Log::System, "Launching EmuScreen with boot filename '%s'", boot_filename.c_str());
  		g_screenManager->switchScreen(new EmuScreen(boot_filename));
  	} else {
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+index 9cc9bc7..2033bd3 100644
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -20,6 +20,9 @@
+ #include <map>
+ #include <mutex>
+ #include <vector>
++#ifdef PSPPHONE
++#include <stdio.h>
++#endif
+ 
+ // TODO: Move this somewhere else, cleanup.
+ #ifndef _WIN32
+@@ -357,7 +360,35 @@ void __DisplaySetWasPaused() {
+ }
+ 
+ // TOOD: Should return 59.997?
++#ifdef PSPPHONE
++static void PSPPhoneApplyFrameSkipSetting() {
++	static double nextPoll;
++	static int current = -1;
++	const double now = time_now_d();
++	if (now < nextPoll)
++		return;
++	nextPoll = now + 0.25;
++	int requested = 0;
++	FILE *file = fopen("/tmp/pspphone-ppsspp-frameskip", "r");
++	if (file) {
++		if (fscanf(file, "%d", &requested) != 1)
++			requested = 0;
++		fclose(file);
++	}
++	if (requested < 0 || requested > 3)
++		requested = 0;
++	if (requested != current) {
++		current = requested;
++		g_Config.bAutoFrameSkip = current == 0;
++		g_Config.iFrameSkip = current == 0 ? 1 : current;
++	}
++}
++#endif
++
+ static int FrameTimingLimit() {
++	#ifdef PSPPHONE
++	PSPPhoneApplyFrameSkipSetting();
++	#endif
+ 	if (!NetworkAllowSpeedControl()) {
+ 		return 60;
+ 	}
+@@ -376,6 +407,34 @@ static int FrameTimingLimit() {
+ 	// Note: Fast-forward is OK in hardcore mode.
+ 	if (PSP_CoreParameter().fastForward)
+ 		return 0;
++	#ifdef PSPPHONE
++	// The phone firmware can change PPSSPP speed from its Start+Select VSH
++	// menu while this process is paused. Poll the shared setting at low rate.
++	static double nextPhoneSpeedPoll;
++	static int phoneSpeed = -1;
++	const double now = time_now_d();
++	if (now >= nextPhoneSpeedPoll) {
++		nextPhoneSpeedPoll = now + 0.25;
++		int requested = 0;
++		FILE *file = fopen("/tmp/pspphone-ppsspp-speed", "r");
++		if (file) {
++			if (fscanf(file, "%d", &requested) != 1)
++				requested = 0;
++			fclose(file);
++		}
++		if (requested != 0 && requested != 75 && requested != 90 && requested != 120)
++			requested = 0;
++		if (requested != phoneSpeed) {
++			phoneSpeed = requested;
++			if (phoneSpeed == 0) {
++				PSP_CoreParameter().fpsLimit = FPSLimit::NORMAL;
++			} else {
++				g_Config.iFpsLimit1 = phoneSpeed;
++				PSP_CoreParameter().fpsLimit = FPSLimit::CUSTOM1;
++			}
++		}
++	}
++	#endif
+ 	// Can't slow down in hardcore mode.
+ 	if (PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM1)
+ 		return fixRate(g_Config.iFpsLimit1);

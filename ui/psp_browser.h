@@ -33,6 +33,22 @@ static int br_sel_line = 0;
 static char br_url[192] = "https://lite.duckduckgo.com/lite/";
 static char br_title[64] = "BROWSER INTERNET";
 static char br_status[48] = "PRONTO";
+static unsigned br_wifi_started, br_wifi_last_scan;
+static int br_wifi_waiting, br_wifi_page_pending;
+static int br_origin_portrait, br_origin_screen;
+
+
+
+
+static void br_request_wifi(void) {
+    if (opt_airplane || !wifi_saved_cnt || wifi_state == WST_CONNECTED || br_wifi_waiting) return;
+    if (!wifi_enabled) wifi_set_enabled(1);
+    else if (wifi_state == WST_FAILED && wifi_daemon_running()) wifi_state = WST_IDLE;
+    br_wifi_started = now_ms();
+    br_wifi_last_scan = br_wifi_started - 8000u;
+    br_wifi_waiting = 1;
+}
+
 static char br_hist[BR_MAX_HIST][192];
 static int  br_hist_cnt = 0;
 
@@ -46,6 +62,15 @@ static int  br_kbd_sel = 10;  /* 0..39 main keys, 40..46 quick/action row */
 static char br_input[192] = "";
 
 static uint8_t br_html_buf[BR_HTML_CAP];
+
+static void br_return_to_origin(void) {
+    is_portrait = br_origin_portrait;
+    p_screen = br_origin_portrait ? br_origin_screen : PS_HOME;
+    sub_open = 0;
+    br_kbd_open = 0;
+    br_wifi_waiting = 0;
+    br_wifi_page_pending = 0;
+}
 
 static void br_strcpy(char *d, const char *s, int cap) {
     int i = 0;
@@ -312,8 +337,9 @@ static void br_uinput_emit(int fd, uint16_t type, uint16_t code, int32_t val) {
     sc3(4, fd, (long)&ev, sizeof(ev));
 }
 
-static int br_launch_webkit(const char *url) {
-    int tfd = (int)sc3(5, (long)"/system/bin/psp_webkit", 0, 0);
+static int br_launch_gui(const char *url, int offline_maps) {
+    const char *app = offline_maps ? "/system/bin/navit" : "/system/bin/psp_webkit";
+    int tfd = (int)sc3(5, (long)app, 0, 0);
     if (tfd < 0) return 0;
     sc1(6, tfd);
 
@@ -325,7 +351,8 @@ static int br_launch_webkit(const char *url) {
         sc1(66, 0); /* __NR_setsid: Xorg + psp_webkit + WebKit helpers share PGID = pid */
         const char *argv[] = {
             "/bin/busybox", "sh", "/system/bin/psp_webkit_launch.sh",
-            url, is_portrait ? "0" : "1", (const char *)0
+            url ? url : "", is_portrait ? "0" : "1",
+            offline_maps ? "navit" : "browser", (const char *)0
         };
         const char *envp[] = {
             "PATH=/system/bin:/bin:/sbin:/usr/bin",
@@ -341,7 +368,7 @@ static int br_launch_webkit(const char *url) {
         return 0;
     }
 
-    int prev_t = 0, home_prev = 1, status = 0, ticks = 0, exited_home = 0;
+    int prev_t = 0, home_prev = 1, status = 0, ticks = 0;
     for (;;) {
         if (sc4(114, pid, (long)&status, 1 /* WNOHANG */, 0) == pid) break;
         if ((++ticks & 63) == 0) wdt_disarm_and_kick();
@@ -365,7 +392,6 @@ static int br_launch_webkit(const char *url) {
         /* HOME button kills entire Xorg + WebKit process group cleanly and returns to XMB */
         int home = gpio_base ? (gpio_read_raw(3) != idle_gpio[3]) : 0;
         if (home && !home_prev) {
-            exited_home = 1;
             sc3(37, -pid, 15 /* SIGTERM to process group */, 0);
             for (int i = 0; i < 20; i++) {
                 if (sc4(114, pid, (long)&status, 1, 0) == pid) break;
@@ -382,17 +408,14 @@ static int br_launch_webkit(const char *url) {
     /* Make sure no stray Xorg/WebKit processes remain */
     sc3(37, -pid, 9, 0);
     if (ufd >= 0) { sc3(54, ufd, 0x5502u /* UI_DEV_DESTROY */, 0); sc1(6, ufd); }
-    fb_take_display(g_fbfd);
+    restore_display_after_game();
     init_gpio_baseline();
-    if (exited_home) {
-        /* Return directly to XMB (landscape) or Phone Home (portrait) */
-        br_kbd_open = 0;
-        p_screen = PS_HOME;
-    } else {
-        br_kbd_open = 1; /* Ready for next address if closed via ESCI button */
-    }
+    br_return_to_origin();
     return 1;
 }
+
+static int br_launch_webkit(const char *url) { return br_launch_gui(url, 0); }
+static int br_launch_navit(void) { return br_launch_gui("", 1); }
 
 static void br_navigate(const char *raw_url, int push_hist) {
     if (!raw_url || !raw_url[0]) return;
@@ -426,6 +449,12 @@ static void br_navigate(const char *raw_url, int push_hist) {
     br_strcpy(br_url, final_url, sizeof(br_url));
     br_strcpy(br_input, final_url, sizeof(br_input));
     br_kbd_open = 0;
+    br_request_wifi();
+    if (br_wifi_waiting && wifi_state != WST_CONNECTED) {
+        br_wifi_page_pending = 1;
+        br_strcpy(br_status, "CONNESSIONE WI-FI...", sizeof(br_status));
+        return;
+    }
     if (br_launch_webkit(br_url)) {
         br_strcpy(br_status, "PRONTO", sizeof(br_status));
         return;
@@ -472,6 +501,29 @@ static void br_navigate(const char *raw_url, int push_hist) {
 }
 
 static void br_poll(unsigned now) {
+    if (p_screen != PS_BROWSER) {
+        br_wifi_waiting = 0;
+        br_wifi_page_pending = 0;
+    }
+    if (br_wifi_waiting) {
+        if (wifi_state == WST_CONNECTED) {
+            br_wifi_waiting = 0;
+            br_strcpy(br_status, "WI-FI CONNESSO", sizeof(br_status));
+            if (br_wifi_page_pending) {
+                br_wifi_page_pending = 0;
+                br_navigate(br_url, 0);
+                return;
+            }
+        } else if (opt_airplane || now - br_wifi_started >= 35000u) {
+            br_wifi_waiting = br_wifi_page_pending = 0;
+            br_strcpy(br_status, "WI-FI NON CONNESSO", sizeof(br_status));
+        } else if (wifi_state == WST_IDLE && !wifi_scanning && !wifi_job_pid &&
+                   now - br_wifi_last_scan >= 8000u) {
+            br_wifi_last_scan = now;
+            wifi_scan();
+        }
+    }
+
     if (br_fetch_pid <= 0) return;
     int st = 0;
     long r = sc4(114, br_fetch_pid, (long)&st, 1 /* WNOHANG */, 0);
@@ -497,12 +549,17 @@ static void br_poll(unsigned now) {
 }
 
 static void p_open_browser(void) {
+    br_origin_portrait = is_portrait;
+    br_origin_screen = p_screen;
+    br_hist_cnt = 0;
     br_load_bookmarks();
     br_input[0] = 0;
     br_kbd_open = 0; /* Start on bookmarks list so D-Pad + X scrolls sites immediately; Square/Select opens keyboard */
     br_kbd_layer = 0;
     br_kbd_sel = 10;
     p_screen = PS_BROWSER;
+    br_request_wifi();
+    if (br_wifi_waiting) br_strcpy(br_status, "CONNESSIONE WI-FI...", sizeof(br_status));
 }
 
 /* ---- PS Vita-style keyboard input helpers ---- */
@@ -577,6 +634,9 @@ static void p_render_browser(int tick) {
     fill_rect(frame_buf, W - 16 - rel_w, tb_y, rel_w, tb_h, th->title_r, th->title_g, th->title_b, 225);
     draw_border(frame_buf, W - 16 - rel_w, tb_y, rel_w, tb_h, 2, th->acc_r, th->acc_g, th->acc_b, 210);
     draw_text(frame_buf, W - 16 - rel_w + 30, tb_y + (tb_h - 24) / 2, "R", 3, 255, 255, 255, 255);
+
+    if (!br_kbd_open)
+        draw_text(frame_buf, 24, tb_y - 22, br_status, 2, 210, 230, 255, 235);
 
     /* Loading bar */
     int load_y = tb_y + tb_h + 4;
@@ -676,8 +736,8 @@ static void p_browser_touch(int tx, int ty) {
                 br_hist_cnt--;
                 audio_play_xmb_back();
                 br_navigate(br_hist[br_hist_cnt], 0);
-            } else if (!is_portrait) {
-                p_screen = PS_HOME; sub_open = 0; audio_play_xmb_back();
+            } else {
+                br_return_to_origin(); audio_play_xmb_back();
             }
         } else if (tx >= 104 && tx <= W - 104) {
             br_kbd_open = !br_kbd_open;
@@ -751,7 +811,7 @@ static void p_browser_key_input(int pin) {
     int page_rows = is_portrait ? 20 : 15;
     if (pin == 92 || pin == 6) {
         if (br_hist_cnt > 0) { br_hist_cnt--; audio_play_xmb_back(); br_navigate(br_hist[br_hist_cnt], 0); }
-        else { p_screen = is_portrait ? PS_MENU12 : PS_HOME; sub_open = 0; audio_play_xmb_back(); }
+        else { br_return_to_origin(); audio_play_xmb_back(); }
     } else if (pin == 74 || pin == 168) { /* SELECT or SQUARE -> open PS Vita keyboard */
         br_kbd_open = 1;
         br_strcpy(br_input, br_url, sizeof(br_input));

@@ -21,7 +21,8 @@ static void p_render_charge(int tick) {
     const phone_theme_t *th = &p_themes[p_theme_idx];
     p_draw_chrome("RICARICA BATTERIA", "CAMBIA", "INDIETRO", tick);
 
-    const char *state = chg_state == 1 ? "IN CARICA" : (chg_state == 2 ? "CARICA COMPLETA" : "NON IN CARICA");
+    const char *state = chg_full_latch ? "100% - RICARICA ARRESTATA" :
+                        (chg_state == 1 ? "IN CARICA" : (chg_state == 2 ? "CARICA COMPLETA" : "NON IN CARICA"));
     const char *labels[P_CHG_ROWS] = { state, "LIMITE DA PORTA PC", "CORRENTE DI CARICA", "VALORI ANDROID ORIGINALI", "BATTERY FIXER (RESET CHIP)" };
     const char *vals[P_CHG_ROWS] = { charge_summary(), chg_pc_limit_str[chg_pc_limit % 3],
                                      charge_current_str(), "500 MA DA PC / 550 MA", bat_fixer_msg };

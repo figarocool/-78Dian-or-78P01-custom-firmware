@@ -67,4 +67,4 @@ sdl="$root/emu/sdl2-install"
     -I "$sdl/include/SDL2" -I "$root/ui" -I "$out" main.c "$out/roms.S" \
     -L "$sdl/lib" -lSDL2 -Wl,-rpath,/system/lib -o "$out/nes"
 python3 "$root/sdk/tools/mkpbpx.py" "$out/nes" "$out/EBOOT.PBPX" \
-    --title NES --game-menu-chord --author "PSP Phone" --icon z1010/nes_icon.png
+    --title NES --author "PSP Phone" --icon z1010/nes_icon.png

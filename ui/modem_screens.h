@@ -154,7 +154,9 @@ static void p_sim_pin_ok(void) {
     else
         md_submit_pin(p_mod_pin_sim, p_mod_pin_buf, (const char *)0);
     audio_play_xmb_confirm();
-    p_screen = PS_MODEM;
+    /* Keep the isolated SIM keypad visible while the modem validates the
+     * code. In theft-lock mode the main UI remains locked until SIM READY. */
+    p_screen = (sec_locked && sec_sim_unlock_active) ? PS_SIM_PIN : PS_MODEM;
 }
 
 static void p_render_sim_pin(int tick) {

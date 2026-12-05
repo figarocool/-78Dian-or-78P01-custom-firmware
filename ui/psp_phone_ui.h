@@ -38,7 +38,9 @@ enum {
     PS_BROWSER,
     PS_BT,
     PS_INCOMING,
-    PS_CONTACT_EDIT
+    PS_CONTACT_EDIT,
+    PS_DEVICE_SECURITY,
+    PS_SECURITY_INPUT
 };
 
 static int p_screen = PS_HOME;
@@ -451,6 +453,129 @@ typedef struct {
 static p_fm_entry_t p_fm_list[P_FM_MAX];
 static int  p_fm_cnt = 0;
 static char p_fm_dir[768] = "/mnt/internal";
+static char p_fm_clip[768];
+static int p_fm_clip_mode; /* 1 copy, 2 move */
+static int p_fm_clip_is_dir;
+static uint64_t p_fm_copy_total, p_fm_copy_done;
+static void p_fm_scan_dir(const char *path);
+
+static void p_fm_progress(const char *title) {
+    fill_rect(frame_buf,0,0,PW,PH,5,12,24,255);
+    draw_text(frame_buf,48,500,title,3,255,255,255,255);
+    draw_border(frame_buf,48,570,PW-96,30,2,100,205,255,255);
+    uint32_t done_kb=(uint32_t)(p_fm_copy_done>>10), total_kb=(uint32_t)(p_fm_copy_total>>10);
+    if(p_fm_copy_done && !done_kb) done_kb=1;
+    if(p_fm_copy_total && !total_kb) total_kb=1;
+    int pct=0;
+    if(total_kb && done_kb>=total_kb) pct=100;
+    else if(total_kb) {
+        uint32_t remainder=done_kb;
+        for(int i=0;i<100;i++) {
+            if(remainder>=total_kb-done_kb){remainder-=total_kb-done_kb;++pct;}
+            else remainder+=done_kb;
+        }
+    }
+    fill_rect(frame_buf,52,574,(PW-104)*pct/100,22,45,165,240,255);
+    draw_2d(frame_buf,PW/2-18,630,pct,3,255,255,255,255);
+    draw_text(frame_buf,PW/2+27,630,"%",3,255,255,255,255);
+    blit_fb(g_fbfd,g_fb);
+    wdt_disarm_and_kick();
+}
+
+static uint64_t p_fm_measure_tree(const char *path, int is_dir) {
+    if (!is_dir) {
+        int fd=(int)sc3(5,(long)path,0,0); if(fd<0)return 0;
+        long n=sc3(19,fd,0,2); sc1(6,fd); return n>0?(uint64_t)n:0;
+    }
+    int dfd=(int)sc3(5,(long)path,ARM_O_DIRECTORY,0); if(dfd<0)return 0;
+    uint8_t buf[1024]; uint64_t total=0;
+    for(;;){long n=sc3(217,dfd,(long)buf,sizeof(buf));if(n<=0)break;
+        for(long pos=0;pos<n;){struct linux_dirent64_u *de=(struct linux_dirent64_u*)(buf+pos);pos+=de->d_reclen;
+            if(de->d_name[0]=='.'&&(de->d_name[1]==0||(de->d_name[1]=='.'&&de->d_name[2]==0)))continue;
+            char child[768];str_cat_path(child,sizeof(child),path,de->d_name);
+            total+=p_fm_measure_tree(child,de->d_type==4);
+        }
+    }
+    sc1(6,dfd); return total;
+}
+
+static int p_fm_copy_file(const char *src,const char *dst) {
+    int in=(int)sc3(5,(long)src,0,0); if(in<0)return 0;
+    int out=(int)sc3(5,(long)dst,01101,0666); if(out<0){sc1(6,in);return 0;}
+    uint8_t buf[8192]; int ok=1;
+    for(;;){long n=sc3(3,in,(long)buf,sizeof(buf));if(n==0)break;if(n<0){ok=0;break;}
+        long off=0;while(off<n){long w=sc3(4,out,(long)(buf+off),n-off);if(w<=0){ok=0;break;}off+=w;}if(!ok)break;
+        p_fm_copy_done+=(uint64_t)n;p_fm_progress("COPIA FILE IN CORSO");
+    }
+    sc1(6,in);sc1(6,out);if(!ok)sc1(10,(long)dst);return ok;
+}
+
+static int p_fm_copy_tree(const char *src,const char *dst,int is_dir) {
+    if(!is_dir)return p_fm_copy_file(src,dst);
+    sc3(39,(long)dst,0777,0);
+    int dfd=(int)sc3(5,(long)src,ARM_O_DIRECTORY,0);if(dfd<0)return 0;
+    uint8_t buf[1024];int ok=1;
+    for(;;){long n=sc3(217,dfd,(long)buf,sizeof(buf));if(n<=0)break;
+        for(long pos=0;pos<n;){struct linux_dirent64_u *de=(struct linux_dirent64_u*)(buf+pos);pos+=de->d_reclen;
+            if(de->d_name[0]=='.'&&(de->d_name[1]==0||(de->d_name[1]=='.'&&de->d_name[2]==0)))continue;
+            char a[768],b[768];str_cat_path(a,sizeof(a),src,de->d_name);str_cat_path(b,sizeof(b),dst,de->d_name);
+            if(!p_fm_copy_tree(a,b,de->d_type==4)){ok=0;break;}
+        }
+        if(!ok)break;
+    }
+    sc1(6,dfd);if(!ok)sc1(40,(long)dst);return ok;
+}
+
+static void p_fm_delete_tree(const char *path,int is_dir) {
+    if(!is_dir){sc1(10,(long)path);return;}
+    int dfd=(int)sc3(5,(long)path,ARM_O_DIRECTORY,0);
+    if(dfd>=0){uint8_t buf[1024];for(;;){long n=sc3(217,dfd,(long)buf,sizeof(buf));if(n<=0)break;
+        for(long pos=0;pos<n;){struct linux_dirent64_u *de=(struct linux_dirent64_u*)(buf+pos);pos+=de->d_reclen;
+            if(de->d_name[0]=='.'&&(de->d_name[1]==0||(de->d_name[1]=='.'&&de->d_name[2]==0)))continue;
+            char child[768];str_cat_path(child,sizeof(child),path,de->d_name);p_fm_delete_tree(child,de->d_type==4);
+        }}sc1(6,dfd);}
+    sc1(40,(long)path);
+}
+
+static int p_fm_action(int action) {
+    if(p_fm_cnt<=0||p_file_sel>=p_fm_cnt)return 0;
+    p_fm_entry_t *e=&p_fm_list[p_file_sel];
+    if(e->is_dir==2 && action!=2)return 0;
+    if(action==0){p_strcpy(p_fm_clip,e->path,sizeof(p_fm_clip));p_fm_clip_mode=1;p_fm_clip_is_dir=e->is_dir==1;launch_msg="COPIA PRONTA: NAVIGA E PREMI TRIANGOLO";return 1;}
+    if(action==1){p_strcpy(p_fm_clip,e->path,sizeof(p_fm_clip));p_fm_clip_mode=2;p_fm_clip_is_dir=e->is_dir==1;launch_msg="SPOSTAMENTO PRONTO: NAVIGA E PREMI TRIANGOLO";return 1;}
+    if(action==2){
+        if(!p_fm_clip[0]){launch_msg="NESSUN FILE IN APPUNTI";return 0;}
+        const char *base=p_fm_clip;for(int i=0;p_fm_clip[i];i++)if(p_fm_clip[i]=='/')base=p_fm_clip+i+1;
+        char dst[768];str_cat_path(dst,sizeof(dst),p_fm_dir,base);
+        int same=1;for(int i=0;p_fm_clip[i]||dst[i];i++)if(p_fm_clip[i]!=dst[i]){same=0;break;}
+        if(same){launch_msg="DESTINAZIONE UGUALE ALL'ORIGINE";return 0;}
+        int source_dir=p_fm_clip_is_dir;
+        if(source_dir){int n=p_strlen(p_fm_clip);int inside=1;for(int i=0;i<n;i++)if(dst[i]!=p_fm_clip[i]){inside=0;break;}if(inside&&dst[n]=='/'){launch_msg="NON PUOI INCOLLARE UNA CARTELLA AL SUO INTERNO";return 0;}}
+        p_fm_copy_total=p_fm_measure_tree(p_fm_clip,source_dir);p_fm_copy_done=0;
+        if(!p_fm_copy_tree(p_fm_clip,dst,source_dir)){launch_msg="COPIA NON RIUSCITA";p_fm_scan_dir(p_fm_dir);return 0;}
+        if(p_fm_clip_mode==2)p_fm_delete_tree(p_fm_clip,source_dir);
+        p_fm_clip[0]=0;p_fm_clip_mode=0;p_fm_clip_is_dir=0;sc1(36,0);launch_msg="COPIA COMPLETATA";p_fm_scan_dir(p_fm_dir);return 1;
+    }
+    if(action==3){
+        if(gs_dialog(g_fbfd,g_fb,(const uint16_t*)0,"ELIMINARE QUESTO ELEMENTO?",e->name,"SI, ELIMINA","ANNULLA",1)==0){p_fm_delete_tree(e->path,e->is_dir==1);sc1(36,0);p_fm_scan_dir(p_fm_dir);launch_msg="ELEMENTO ELIMINATO";return 1;}
+    }
+    return 0;
+}
+
+static void p_fm_action_menu(void) {
+    static const char *const labels[]={"COPIA","SPOSTA","INCOLLA QUI","ELIMINA","ANNULLA"};
+    int selected=0,old[6]={0};const int pins[]={114,82,83,81,167,92};
+    for(int i=0;i<6;i++)old[i]=gs_pressed(pins[i]);
+    for(;;){fill_rect(frame_buf,0,0,PW,PH,0,0,0,145);int x=70,y=330;
+        fill_rect(frame_buf,x,y,PW-140,520,14,30,58,250);draw_border(frame_buf,x,y,PW-140,520,3,120,210,255,255);
+        draw_text(frame_buf,x+24,y+18,"GESTIONE FILE",3,255,255,255,255);
+        for(int i=0;i<5;i++){int yy=y+92+i*78;if(i==selected)fill_rect(frame_buf,x+12,yy-5,PW-164,64,40,120,210,240);draw_text(frame_buf,x+34,yy+8,labels[i],3,255,255,255,255);}
+        blit_fb(g_fbfd,g_fb);int hit=-1;
+        while(hit<0){for(int i=0;i<6;i++){int v=gs_pressed(pins[i]);if(v&&!old[i])hit=pins[i];old[i]=v;}wdt_disarm_and_kick();sleep_ms(12);}
+        if(hit==114||hit==83)selected=(selected+4)%5;else if(hit==82||hit==81)selected=(selected+1)%5;
+        else if(hit==92)return;else if(hit==167){if(selected<4)p_fm_action(selected);return;}
+    }
+}
 
 static void p_fm_scan_dir(const char *path) {
     p_strcpy(p_fm_dir, path, sizeof(p_fm_dir));
@@ -499,13 +624,18 @@ static void p_fm_scan_dir(const char *path) {
                 struct linux_dirent64_u *de = (struct linux_dirent64_u *)(buf + pos);
                 if (de->d_name[0] != '.') {
                     int is_d = (de->d_type == 4); /* DT_DIR */
+                    if (de->d_type == 0) {
+                        char probe[768]; str_cat_path(probe,sizeof(probe),dir,de->d_name);
+                        int pd=(int)sc3(5,(long)probe,ARM_O_DIRECTORY,0);
+                        if(pd>=0){is_d=1;sc1(6,pd);}
+                    }
                     if (p_strlen(dir) + 1 + p_strlen(de->d_name) >= (int)sizeof(p_fm_list[0].path)) {
                         pos += de->d_reclen;
                         continue;
                     }
                     int group = is_d ? 1 : 2;
                     if (is_d && prioritize) {
-                        static const char *const media[] = { "PSP", "ISO", "PICTURE", "MUSIC", "VIDEO", "DCIM", "WhatsApp" };
+                        static const char *const media[] = { "PSP", "ISO", "PS1", "PICTURE", "MUSIC", "VIDEO", "DCIM", "WhatsApp" };
                         for (unsigned i = 0; i < sizeof(media) / sizeof(media[0]); ++i)
                             if (p_strlen(de->d_name) == p_strlen(media[i]) && p_strend_ci(de->d_name, media[i])) group = 0;
                     }
@@ -515,7 +645,14 @@ static void p_fm_scan_dir(const char *path) {
                         if (p_file_cat == 1 && !is_d) {
                             keep = p_strend_ci(de->d_name, ".JPG") || p_strend_ci(de->d_name, ".PNG") || p_strend_ci(de->d_name, ".BMP");
                         } else if (p_file_cat == 2 && !is_d) {
-                            keep = p_strend_ci(de->d_name, ".MP3") || p_strend_ci(de->d_name, ".WAV") || p_strend_ci(de->d_name, ".OGG");
+                            static const char *const audio_exts[] = {
+                                ".MP3", ".WAV", ".FLAC", ".OGG", ".OGA", ".OPUS", ".AAC", ".M4A", ".M4B",
+                                ".WMA", ".AIF", ".AIFF", ".APE", ".WV", ".TTA", ".CAF", ".AU", ".AC3", ".DTS",
+                                ".MP2", ".MPC", ".AMR", ".3GA", ".MKA", ".SPX", ".RA", ".MID", ".MIDI", ".KAR", ".RMI"
+                            };
+                            keep = 0;
+                            for (unsigned ai = 0; ai < sizeof(audio_exts)/sizeof(audio_exts[0]); ++ai)
+                                if (p_strend_ci(de->d_name, audio_exts[ai])) { keep = 1; break; }
                         }
                         if (keep) {
                             p_strcpy(p_fm_list[p_fm_cnt].name, de->d_name, sizeof(p_fm_list[0].name));
@@ -563,12 +700,12 @@ static void p_fm_open_selected(void) {
     } else if (p_strend_ci(e->path, ".MP3")) {
         audio_play_xmb_confirm();
         p_fm_launch_media("--music", e->path);
-    } else if (p_strend_ci(e->path, ".MPG") || p_strend_ci(e->path, ".MPEG")) {
+    } else if (is_video_file(e->path)) {
         audio_play_xmb_confirm();
-        p_fm_launch_media("--video", e->path);
+        launch_video_file(e->path);
     } else if (p_strend_ci(e->path, ".WAV")) {
         wav_play(e->path);
-    } else if (p_strend_ci(e->path, ".ISO") || p_strend_ci(e->path, ".CSO") ||
+    } else if (p_strend_ci(e->path, ".ISO") || p_strend_ci(e->path, ".CSO") || ps1_disc_extension(e->path) ||
                p_strend_ci(e->path, ".PBP") || p_strend_ci(e->path, ".PBPX")) {
         audio_play_xmb_confirm();
         launch_game_file(e->path);
@@ -577,11 +714,11 @@ static void p_fm_open_selected(void) {
     }
 }
 
-static const char *const p_menu12_names[12] = {
+static const char *const p_menu12_names[13] = {
     "TEMI", "BROWSER", "GIOCHI PSP",
     "FOTO", "MESSAGGI", "MUSICA",
     "FILE", "RUBRICA", "CHIAMATE",
-    "RETE / SIM", "SFONDI", "IMPOSTAZIONI"
+    "RETE / SIM", "SFONDI", "IMPOSTAZIONI", "MAPS"
 };
 static const char *const p_set_tabs[8] = {
     "GEN", "WIFI", "BT", "SUON", "DISP", "SIM", "BATT", "PSP"
@@ -803,18 +940,30 @@ static void p_render_menu12(int tick) {
     draw_text(frame_buf, 64, 96, p_menu12_names[p_menu_sel], 3, th->t_fg_r, th->t_fg_g, th->t_fg_b, 255);
     draw_text(frame_buf, PW - 210, 100, "LAUNCHER 3D", 2, th->acc_r, th->acc_g, th->acc_b, 210);
 
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < 13; i++) {
         int col = i % 3, row = i / 3;
         int cx = 132 + col * 228;
-        int cy = 248 + row * 228;
+        int cy = 240 + row * 190;
         int sel = (i == p_menu_sel);
         if (sel) {
-            draw_circle(frame_buf, cx, cy, 86, 86, th->acc_r, th->acc_g, th->acc_b, 48);
-            draw_circle(frame_buf, cx, cy, 66, 66, 255, 255, 255, 36);
+            draw_circle(frame_buf, cx, cy, 78, 78, th->acc_r, th->acc_g, th->acc_b, 48);
+            draw_circle(frame_buf, cx, cy, 60, 60, 255, 255, 255, 36);
         }
-        int src = psp3d_menu_map[i];
-        const psp3d_icon_t *icn = sel ? &psp3d_menu_sel[src] : &psp3d_menu_unsel[src];
-        psp3d_draw_scaled(frame_buf, cx, cy - 10, icn, 3);
+        if (i < 12) {
+            int src = psp3d_menu_map[i];
+            const psp3d_icon_t *icn = sel ? &psp3d_menu_sel[src] : &psp3d_menu_unsel[src];
+            psp3d_draw_scaled(frame_buf, cx, cy - 10, icn, 3);
+        } else {
+            /* Native Maps tile: folded map, route, and location pin. */
+            fill_rect(frame_buf, cx - 42, cy - 48, 84, 76, 35, 108, 91, 255);
+            fill_rect(frame_buf, cx - 42, cy - 15, 84, 14, 50, 149, 204, 255);
+            fill_rect(frame_buf, cx - 22, cy - 48, 3, 76, 231, 231, 208, 255);
+            fill_rect(frame_buf, cx + 18, cy - 48, 3, 76, 231, 231, 208, 255);
+            fill_rect(frame_buf, cx - 17, cy + 10, 34, 5, 255, 205, 48, 255);
+            fill_rect(frame_buf, cx + 12, cy - 8, 5, 22, 255, 205, 48, 255);
+            draw_circle(frame_buf, cx + 14, cy - 28, 15, 15, 230, 53, 65, 255);
+            draw_circle(frame_buf, cx + 14, cy - 28, 5, 5, 255, 255, 255, 255);
+        }
 
         int ln = p_strlen(p_menu12_names[i]);
         if (sel) fill_rect(frame_buf, cx - ln * 6 - 14, cy + 56, ln * 12 + 28, 30, th->hi_r, th->hi_g, th->hi_b, 190);
@@ -1215,33 +1364,91 @@ static const char *hw_torch_str(void) {
     return "OFF";
 }
 
+#include "gps_nmea.h"
+
 static int hw_gps_fd = -1;
+static int hw_gps_pid = -1;
+static struct gps_nmea hw_gps_nmea;
+static int hw_gps_open_error;
+static unsigned hw_gps_started;
+
+static void hw_gps_poll(void) {
+    if (hw_gps_fd < 0) return;
+    char data[256];
+    long got = sc3(3, hw_gps_fd, (long)data, sizeof(data));
+    if (got > 0) {
+        unsigned now = now_ms();
+        for (long i = 0; i < got; ++i) gps_nmea_feed(&hw_gps_nmea, data[i], now);
+    }
+    if (hw_gps_pid > 0) {
+        int status = 0;
+        long done = sc4(114, hw_gps_pid, (long)&status, 1 /* WNOHANG */, 0);
+        if (done == hw_gps_pid) {
+            hw_gps_pid = -1;
+            sc1(6, hw_gps_fd);
+            hw_gps_fd = -1;
+            hw_gps_open_error = 1;
+        }
+    }
+}
+
 static void hw_gps_toggle(void) {
     if (hw_gps_fd >= 0) {
+        if (hw_gps_pid > 0) {
+            sc2(37, hw_gps_pid, 15 /* SIGTERM */);
+            int status = 0;
+            sc4(114, hw_gps_pid, (long)&status, 0, 0);
+            hw_gps_pid = -1;
+        }
         sc1(6, hw_gps_fd);
         hw_gps_fd = -1;
         return;
     }
-    hw_gps_fd = (int)sc3(5, (long)"/dev/stpgps", 2 | 04000 /* O_RDWR|O_NONBLOCK */, 0);
-    if (hw_gps_fd < 0) {
-        long pid = sc1(2, 0);
-        if (pid == 0) {
-            const char *argv[4] = { "/bin/sh", "-c", "/sbin/insmod /system/lib/modules/wlan_mt.ko 2>/dev/null", 0 };
-            const char *envp[2] = { "PATH=/system/bin:/bin:/sbin", 0 };
-            sc3(11, (long)"/bin/sh", (long)argv, (long)envp);
-            sc1(1, 1);
-        } else if (pid > 0) {
-            int st = 0;
-            sc4(114, pid, (long)&st, 0, 0);
-        }
-        hw_gps_fd = (int)sc3(5, (long)"/dev/stpgps", 2 | 04000, 0);
+    hw_gps_nmea = (struct gps_nmea){0};
+    hw_gps_open_error = 0;
+    hw_gps_started = now_ms();
+    hw_gps_pid = (int)sc1(2, 0);
+    if (hw_gps_pid == 0) {
+        const char *argv[3] = { "/bin/sh", "/system/bin/gps_start.sh", 0 };
+        const char *envp[2] = { "PATH=/system/bin:/system/xbin:/bin:/sbin", 0 };
+        sc3(11, (long)"/bin/sh", (long)argv, (long)envp);
+        sc1(1, 1);
     }
+    if (hw_gps_pid < 0) {
+        hw_gps_open_error = 1;
+        return;
+    }
+    sleep_ms(100);
+    hw_gps_fd = (int)sc3(5, (long)"/tmp/psp-gps-nmea", 0x800 /* O_NONBLOCK */, 0);
+    hw_gps_open_error = hw_gps_fd < 0;
 }
 static const char *hw_gps_str(void) {
-    return hw_gps_fd >= 0 ? "ATTIVO (SATELLITI)" : "OFF";
+    if (hw_gps_fd < 0) return hw_gps_open_error ? "GPS NON DISPONIBILE" : "OFF";
+    unsigned now = now_ms();
+    if (hw_gps_nmea.has_fix && now - hw_gps_nmea.last_fix_ms < 5000u) return "POSIZIONE AGGANCIATA";
+    if (hw_gps_nmea.seen_sentence && now - hw_gps_nmea.last_sentence_ms < 5000u) return "RICERCA SATELLITI";
+    return now - hw_gps_started >= 30000u ? "ATTIVO, NESSUN DATO VALIDO" : "IN ATTESA DI DATI";
 }
 
+#include "device_security.h"
+
 static void hw_launch_camera(void) {
+    for (int i = 0; gpio_base && gpio_read_raw(167) != idle_gpio[167] && i < 50; ++i)
+        sleep_ms(10);
+    /* Camera is an unloadable module so it can be replaced over USB while
+     * developing. Load it on demand the first time the camera app is opened. */
+    if (sc3(33, (long)"/dev/mt6592_cam", 0, 0) != 0) {
+        long load_pid = sc1(2, 0);
+        if (load_pid == 0) {
+            const char *load_argv[3] = { "/bin/insmod", "/system/lib/modules/mt6592_cam.ko", 0 };
+            const char *load_envp[2] = { "PATH=/bin:/sbin:/system/bin", 0 };
+            sc3(11, (long)"/bin/insmod", (long)load_argv, (long)load_envp);
+            sc1(1, 1);
+        } else if (load_pid > 0) {
+            int load_status = 0;
+            sc4(114, load_pid, (long)&load_status, 0, 0);
+        }
+    }
     long pid = sc1(2, 0); /* fork */
     if (pid == 0) {
         const char *argv[2] = { "/bin/psp_camera", 0 };
@@ -1251,6 +1458,8 @@ static void hw_launch_camera(void) {
     } else if (pid > 0) {
         int st = 0;
         sc4(114, pid, (long)&st, 0, 0); /* wait4 */
+        restore_display_after_game();
+        init_gpio_baseline();
     }
 }
 
@@ -1278,7 +1487,8 @@ static int p_settings_rows_for_tab(int tab, const char **labels, const char **va
         labels[2] = "VISIBILITA";       vals[2] = bt_discoverable ? "VISIBILE" : "NASCOSTO";
         labels[3] = "CERCA ORA";        vals[3] = bt_msg;
         labels[4] = "GPS SATELLITARE";  vals[4] = hw_gps_str();
-        return 5;
+        labels[5] = "MAPPE OFFLINE"; vals[5] = "NAVIT (OPENSTREETMAP)";
+        return 6;
     } else if (tab == 3) {
         static const char *const vstr[8] = {"0 (MIN)","1","2","3","4","5","6 (ALTO)","7 (MAX)"};
         labels[0] = "PROFILO AUDIO";    vals[0] = p_profiles[p_profile];
@@ -1293,7 +1503,7 @@ static int p_settings_rows_for_tab(int tab, const char **labels, const char **va
         labels[0] = "TEMA UNIFICATO";   vals[0] = themes[cur_theme].name;
         labels[1] = "SFONDO TELEFONO";  vals[1] = p_wp_names[p_wallpaper];
         labels[2] = "LUMINOSITA LCD";   vals[2] = bstr[hw_bls_level % 5];
-        labels[3] = "MODALITA SCHERMO"; vals[3] = orient_mode_str();
+        labels[3] = "SALVASCHERMO";     vals[3] = screensaver_labels[opt_screensaver];
         labels[4] = "SBLOCCO CON TASTI"; vals[4] = opt_key_unlock ? "SI (TASTI + TOUCH)" : "NO (SOLO TOUCH)";
         labels[5] = "FOTOCAMERA";       vals[5] = "APRI (OV8858)";
         labels[6] = "TORCIA LED";       vals[6] = hw_torch_str();
@@ -1306,7 +1516,8 @@ static int p_settings_rows_for_tab(int tab, const char **labels, const char **va
         labels[3] = "DATI MOBILI GPRS";  vals[3] = md_gprs_str();
         labels[4] = "MODALITA AEREO";    vals[4] = opt_airplane ? "ON" : "OFF";
         labels[5] = "RUBRICA";           vals[5] = "APRI";
-        return 6;
+        labels[6] = "SICUREZZA / ANTIFURTO"; vals[6] = sec_store.theft_enabled ? "ANTIFURTO ATTIVO" : (sec_store.lock_enabled ? "PIN ATTIVO" : "CONFIGURA PIN");
+        return 7;
     } else if (tab == 6) {
         labels[0] = "RICARICA";         vals[0] = charge_summary();
         labels[1] = "MOSTRA % BATT";    vals[1] = p_bat_pct ? "ON" : "OFF";
@@ -1327,6 +1538,8 @@ static int p_settings_rows_for_tab(int tab, const char **labels, const char **va
         return 8;
     }
 }
+
+static void p_open_maps(void);
 
 static void p_settings_activate(int tab, int row) {
     if (tab == 0) {
@@ -1350,6 +1563,7 @@ static void p_settings_activate(int tab, int row) {
         else if (row == 2) bt_toggle_vis();
         else if (row == 3) { p_bt_sel = 0; p_screen = PS_BT; bt_scan(); }
         else if (row == 4) hw_gps_toggle();
+        else if (row == 5) p_open_maps();
     } else if (tab == 3) {
         if (row == 0) p_profile = (p_profile + 1) % 8;
         else if (row == 1) { audio_vol = (audio_vol + 1) % 8; audio_apply_hw_volume(); audio_play_xmb_confirm(); }
@@ -1361,7 +1575,7 @@ static void p_settings_activate(int tab, int row) {
         if (row == 0) { cur_theme = (cur_theme + 1) % NUM_THEMES; build_land_bg(); }
         else if (row == 1) p_wallpaper = (p_wallpaper + 1) % 6;
         else if (row == 2) hw_set_backlight_level(hw_bls_level + 1);
-        else if (row == 3) cycle_orient_mode();
+        else if (row == 3) { opt_screensaver = (opt_screensaver + 1) % SCREENSAVER_CHOICES; cfg_save(); }
         else if (row == 4) { opt_key_unlock = !opt_key_unlock; cfg_save(); }
         else if (row == 5) hw_launch_camera();
         else if (row == 6) hw_torch_cycle();
@@ -1373,6 +1587,13 @@ static void p_settings_activate(int tab, int row) {
         else if (row == 3) md_gprs_toggle();
         else if (row == 4) { opt_airplane = !opt_airplane; md_send_at(opt_airplane ? "AT+CFUN=0" : "AT+CFUN=1"); }
         else if (row == 5) p_screen = PS_PHONEBOOK;
+        else if (row == 6) {
+            sec_return_screen = is_portrait ? PS_SETTINGS : p_screen;
+            sec_return_portrait = is_portrait;
+            sec_sel = 0;
+            p_screen = PS_DEVICE_SECURITY;
+            is_portrait = 1;
+        }
     } else if (tab == 6) {
         if (row == 0) { p_chg_sel = 0; p_screen = PS_CHARGE; }
         else if (row == 1) toggle_battery_percent();
@@ -1508,13 +1729,20 @@ static void p_render_files(int tick) {
                   sel ? th->hi_r : th->title_r, sel ? th->hi_g : th->title_g, sel ? th->hi_b : th->title_b, sel ? 240 : 175);
         draw_border(frame_buf, 24, y, PW - 48, 94, sel ? 3 : 1, th->acc_r, th->acc_g, th->acc_b, 210);
 
-        const char *name = e->name;
+        char game_name[128];
+        p_strcpy(game_name, e->name, sizeof(game_name));
+        const char *name = game_name;
+        if (!e->is_dir && ps1_disc_extension(e->path)) {
+            for (int j = p_strlen(game_name) - 1; j > 0; --j) {
+                if (game_name[j] == '.') { game_name[j] = 0; break; }
+            }
+        }
         /* Z1010-style folder/file badge */
         if (e->is_dir) {
             fill_rect(frame_buf, 40, y + 20, 86, 52, 238, 185, 42, 240);
             draw_text(frame_buf, 54, y + 38, e->is_dir == 2 ? "SU" : "DIR", 2, 24, 20, 10, 255);
         } else {
-            int is_psp = p_strend_ci(e->path, ".ISO") || p_strend_ci(e->path, ".CSO") || p_strend_ci(e->path, ".PBP") || p_strend_ci(e->path, ".PBPX");
+            int is_psp = p_strend_ci(e->path, ".ISO") || p_strend_ci(e->path, ".CSO") || ps1_disc_extension(e->path) || p_strend_ci(e->path, ".PBP") || p_strend_ci(e->path, ".PBPX");
             if (is_psp && sel) {
                 pgm_load_game_meta(e->path);
                 if (pgm_title[0]) name = pgm_title;
@@ -1548,6 +1776,7 @@ static void p_render_files(int tick) {
             draw_text(frame_buf, 144, y + 50, line, 2, red, green, blue, 255);
         }
     }
+    draw_text(frame_buf,28,1190,"SELECT: OPZIONI FILE   START: SPOSTA   TRIANGOLO: INCOLLA",2,th->acc_r,th->acc_g,th->acc_b,245);
 }
 
 static void p_render_net(int tick) {
@@ -1597,6 +1826,18 @@ static void p_net_activate(int row) {
 #include "remote_screen.h"
 #include "modem_screens.h"
 #include "psp_browser.h"
+
+/* Open the offline Navit navigator, preserving the Phone/XMB return screen. */
+static void p_open_maps(void) {
+    br_origin_portrait = is_portrait;
+    br_origin_screen = p_screen;
+    br_kbd_open = 0;
+    p_screen = PS_BROWSER;
+    int started_gps = hw_gps_fd < 0;
+    if (started_gps) hw_gps_toggle();
+    br_launch_navit();
+    if (started_gps && hw_gps_fd >= 0) hw_gps_toggle();
+}
 #include "bt_screens.h"
 
 static void render_psp_phone_portrait(int fd, uint16_t *fb, int tick) {
@@ -1622,6 +1863,8 @@ static void render_psp_phone_portrait(int fd, uint16_t *fb, int tick) {
     else if (p_screen == PS_SIM_PIN)        p_render_sim_pin(tick);
     else if (p_screen == PS_BROWSER)        p_render_browser(tick);
     else if (p_screen == PS_BT)             p_render_bt(tick);
+    else if (p_screen == PS_DEVICE_SECURITY) sec_render(tick);
+    else if (p_screen == PS_SECURITY_INPUT) sec_render_input(tick);
     else                                    p_render_info(tick);
     blit_fb(fd, fb);
 }
@@ -1639,11 +1882,14 @@ static void p_open_menu12_item(int idx) {
     else if (idx == 8) { p_call_tab = 0; p_call_sel = 0; p_screen = PS_DIALER; }
     else if (idx == 10) { p_wallpaper = (p_wallpaper + 1) % 6; audio_play_xmb_click(); }
     else if (idx == 11) { p_screen = PS_SETTINGS; p_set_tab = 0; p_set_row = 0; }
+    else if (idx == 12) p_open_maps();
     else p_screen = PS_INFO;
 }
 
 static void p_handle_touch(int tx, int ty) {
     /* Softkey bar at bottom (ty >= PH - 96) */
+    if (p_screen == PS_DEVICE_SECURITY) { sec_security_touch(tx, ty); return; }
+    if (p_screen == PS_SECURITY_INPUT) { sec_input_touch(tx, ty); return; }
     if (ty >= PH - 96) {
         int left = (tx < 240), mid = (tx >= 240 && tx <= 480), right = (tx > 480);
         if (p_screen == PS_HOME) {
@@ -1818,11 +2064,12 @@ static void p_handle_touch(int tx, int ty) {
             }
         }
     } else if (p_screen == PS_MENU12) {
-        if (ty >= 160 && ty < 1072) {
+        if (ty >= 160 && ty < 1110) {
             int col = (tx - 18) / 228;
-            int row = (ty - 160) / 228;
-            if (col >= 0 && col < 3 && row >= 0 && row < 4) {
-                p_menu_sel = row * 3 + col;
+            int row = (ty - 160) / 190;
+            int item = row * 3 + col;
+            if (col >= 0 && col < 3 && row >= 0 && row < 5 && item < 13) {
+                p_menu_sel = item;
                 audio_play_xmb_confirm();
                 p_open_menu12_item(p_menu_sel);
             }
@@ -1997,7 +2244,9 @@ static void p_handle_touch(int tx, int ty) {
             }
         }
     } else if (p_screen == PS_FILES && !usb_active && p_fm_cnt > 0) {
-        if (ty >= 190) {
+        if (ty >= 1140) {
+            p_fm_action_menu();
+        } else if (ty >= 190) {
             int start = p_file_sel > 7 ? p_file_sel - 7 : 0;
             int r = (ty - 190) / 106;
             if (r >= 0 && start + r < p_fm_cnt) {
@@ -2045,6 +2294,8 @@ static void p_handle_touch(int tx, int ty) {
 }
 
 static void p_handle_key(int pin) {
+    if (p_screen == PS_DEVICE_SECURITY) { sec_security_key(pin); return; }
+    if (p_screen == PS_SECURITY_INPUT) { sec_input_key(pin); return; }
     if (pin == 3) { p_screen = PS_HOME; audio_play_xmb_back(); return; }
     if (p_screen == PS_HOME) {
         if (pin == 167 || pin == 11) { p_screen = PS_MENU12; audio_play_xmb_confirm(); }
@@ -2052,10 +2303,16 @@ static void p_handle_key(int pin) {
         else if (pin == 92 || pin == 81 || pin == 118) { p_screen = PS_PHONEBOOK; audio_play_xmb_click(); }
     } else if (p_screen == PS_MENU12) {
         if (pin == 92 || pin == 6) { p_screen = PS_HOME; audio_play_xmb_back(); }
-        else if (pin == 83 || pin == 117) { p_menu_sel = (p_menu_sel + 11) % 12; audio_play_xmb_click(); }
-        else if (pin == 81 || pin == 118) { p_menu_sel = (p_menu_sel + 1) % 12; audio_play_xmb_click(); }
-        else if (pin == 114 || pin == 168) { p_menu_sel = (p_menu_sel + 9) % 12; audio_play_xmb_click(); }
-        else if (pin == 82) { p_menu_sel = (p_menu_sel + 3) % 12; audio_play_xmb_click(); }
+        else if (pin == 83 || pin == 117) { p_menu_sel = (p_menu_sel + 12) % 13; audio_play_xmb_click(); }
+        else if (pin == 81 || pin == 118) { p_menu_sel = (p_menu_sel + 1) % 13; audio_play_xmb_click(); }
+        else if (pin == 114 || pin == 168) {
+            p_menu_sel = p_menu_sel == 12 ? 9 : (p_menu_sel < 3 ? 12 : p_menu_sel - 3);
+            audio_play_xmb_click();
+        }
+        else if (pin == 82) {
+            p_menu_sel = p_menu_sel == 9 ? 12 : (p_menu_sel >= 10 ? p_menu_sel % 3 : p_menu_sel + 3);
+            audio_play_xmb_click();
+        }
         else if (pin == 167) { audio_play_xmb_confirm(); p_open_menu12_item(p_menu_sel); }
     } else if (p_screen == PS_INCOMING) {
         if (pin == 167 || pin == 11) {
@@ -2166,7 +2423,10 @@ static void p_handle_key(int pin) {
         else if (pin == 114 || pin == 168) { cur_theme = (cur_theme + NUM_THEMES - 1) % NUM_THEMES; p_theme_page = cur_theme >= 7 ? 1 : 0; build_land_bg(); audio_play_xmb_click(); }
         else if (pin == 167) { p_screen = PS_HOME; audio_play_xmb_confirm(); }
     } else if (p_screen == PS_FILES) {
-        if (pin == 92 || pin == 6) {
+        if (pin == 74) { p_fm_action_menu(); }
+        else if (pin == 5) { p_fm_action(2); audio_play_xmb_confirm(); }
+        else if (pin == 11 && p_fm_cnt > 0) { p_fm_action(1); audio_play_xmb_confirm(); }
+        else if (pin == 92 || pin == 6) {
             if (p_fm_cnt > 0 && p_fm_list[0].is_dir == 2) p_fm_scan_dir(p_fm_list[0].path);
             else p_screen = PS_MENU12;
             audio_play_xmb_back();
@@ -2214,6 +2474,92 @@ static int xmb_max_phone_sub(void) {
         return tot > 0 ? tot : 1;
     }
     return 5; /* Stato SIM & Rete */
+}
+
+static void xmb_open_wifi_password(int ap) {
+    if (!wifi_sec_supported(wifi_aps[ap].sec)) {
+        wifi_msg = "SICUREZZA NON SUPPORTATA DAL CHIP";
+        return;
+    }
+    p_wifi_open_pass(wifi_aps[ap].ssid, wifi_aps[ap].sec, 0, "");
+    xmb_wifi_edit = 1;
+}
+
+static void xmb_open_hidden_wifi(void) {
+    p_wifi_open_pass("", WSEC_WPA2, 1, "");
+    xmb_wifi_edit = 1;
+}
+
+static void xmb_edit_saved_wifi(void) {
+    int saved = xmb_saved_network;
+    xmb_saved_network = -1;
+    if (saved < 0 || saved >= wifi_saved_cnt) return;
+    if (xmb_saved_action == 0) {
+        if (!wifi_enabled) wifi_set_enabled(1);
+        wifi_connect_saved(saved);
+    } else if (xmb_saved_action == 1) {
+        p_wifi_open_pass(wifi_saved[saved].ssid, wifi_saved[saved].sec,
+                         wifi_saved[saved].hidden, wifi_saved[saved].pass);
+        xmb_wifi_edit = 1;
+    } else if (gs_dialog(g_fbfd, g_fb, (const uint16_t *)0, "DIMENTICARE LA RETE?",
+                         wifi_saved[saved].ssid, "DIMENTICA", "ANNULLA", 1) == 0) {
+        wifi_forget(saved);
+        if (sub_sel >= XMB_NET_BASE + wifi_saved_cnt + (wifi_enabled ? wifi_ap_cnt : 0))
+            sub_sel = XMB_NET_BASE - 1;
+    }
+}
+
+static void xmb_render_wifi_password(int px, int py) {
+    const unified_theme_t *th = &themes[cur_theme];
+    char shown[42];
+    int first = p_wpass_len > 40 ? p_wpass_len - 40 : 0;
+    for (int i = first; i < p_wpass_len; ++i)
+        shown[i - first] = p_wpass_show ? p_wpass_txt[i] : '*';
+    shown[p_wpass_len - first] = 0;
+    if (p_wpass_hidden)
+        draw_text(frame_buf, px + 28, py + 55, p_wpass_field ? "PASSWORD (SELECT:SSID)" : "SSID (SELECT:PASSWORD)",
+                  2, th->acc_r, th->acc_g, th->acc_b, 255);
+    draw_text_cs(frame_buf, px + 28, py + 80, p_wpass_ssid, 2, th->txt_r, th->txt_g, th->txt_b, 255);
+    draw_text_cs(frame_buf, px + 28, py + 110, shown, 2, th->txt_r, th->txt_g, th->txt_b, 255);
+    draw_text(frame_buf, px + 28, py + 163, wifi_sec_names[p_wpass_sec], 2, th->acc_r, th->acc_g, th->acc_b, 235);
+    draw_text(frame_buf, px + 28, py + 140, p_wpass_err, 2, 255, 120, 110, 255);
+    for (int row = 0; row < 5; ++row) {
+        int count = row == 4 ? 5 : p_wkbd_row_len(row);
+        for (int col = 0; col < count; ++col) {
+            int x = px + 26 + col * (row == 4 ? 110 : 54);
+            int y = py + 180 + row * 50;
+            int selected = p_wpass_key == row * 10 + col;
+            char key[2] = {row == 4 ? 0 : p_wkbd[p_wpass_layer][row][col], 0};
+            draw_text_cs(frame_buf, x, y, row == 4 ? p_wfn[col] : key, 2,
+                         selected ? th->acc_r : th->txt_r,
+                         selected ? th->acc_g : th->txt_g,
+                         selected ? th->acc_b : th->txt_b, selected ? 255 : 170);
+            if (selected) fill_rect(frame_buf, x, y + 18, 12, 2, th->acc_r, th->acc_g, th->acc_b, 255);
+        }
+    }
+    draw_text(frame_buf, px + 28, py + 467, "CONNETTI (START)", 2, th->acc_r, th->acc_g, th->acc_b, 255);
+    draw_text(frame_buf, px + 300, py + 467, "ANNULLA (O)", 2, th->txt_r, th->txt_g, th->txt_b, 235);
+}
+
+static void xmb_wifi_password_touch(int x, int y, int px, int py) {
+    x -= px;
+    y -= py;
+    if (x < 26 || x >= 576) return;
+    if (p_wpass_hidden && y >= 55 && y < 133) {
+        p_wpass_field = y >= 105;
+    } else if (p_wpass_hidden && y >= 155 && y < 180) {
+        p_wpass_sec = (p_wpass_sec + 1) % WSEC_NUM;
+    } else if (y >= 180 && y < 430) {
+        int row = (y - 180) / 50;
+        int col = (x - 26) / (row == 4 ? 110 : 54);
+        if (col < (row == 4 ? 5 : p_wkbd_row_len(row))) {
+            p_wpass_key = row * 10 + col;
+            p_wpass_press(p_wpass_key);
+        }
+    } else if (y >= 448 && y < 510) {
+        p_wpass_key_input(x < 290 ? 11 : 92);
+        if (p_screen != PS_WIFI_PASS) xmb_wifi_edit = 0;
+    }
 }
 
 static void xmb_render_phone_sub(int px, int py, int pw, int ph) {

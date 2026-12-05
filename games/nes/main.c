@@ -7,6 +7,10 @@
 
 #include "z1010/nes_core.h"
 #include "font5x7.h"
+#include "../common/native_saves.h"
+#include "../common/fps_overlay.h"
+
+#define SAVE_DIRECTORY "/persist/apps/nes"
 
 static unsigned now_ms(void)
 {
@@ -16,7 +20,7 @@ static unsigned now_ms(void)
 #include "mt6592_sticks.h"
 
 enum { WIDTH = 256, HEIGHT = 240, AUDIO_RATE = 44100 };
-enum { A = 1, B = 2, SELECT = 4, START = 8, UP = 16, DOWN = 32, LEFT = 64, RIGHT = 128 };
+enum { A = 1, B = 2, SELECT = 4, START = 8, UP = 16, DOWN = 32, LEFT = 64, RIGHT = 128, ROM_BACK = 256 };
 
 #include "roms.h"
 
@@ -25,6 +29,7 @@ static const struct {
     SDL_Scancode key;
     unsigned mask;
 } buttons[] = {
+    {5, SDL_SCANCODE_ESCAPE, ROM_BACK},
     {167, SDL_SCANCODE_Z, A}, {168, SDL_SCANCODE_X, B},
     {74, SDL_SCANCODE_RSHIFT, SELECT}, {11, SDL_SCANCODE_RETURN, START},
     {114, SDL_SCANCODE_UP, UP}, {82, SDL_SCANCODE_DOWN, DOWN},
@@ -35,6 +40,56 @@ static volatile uint32_t *gpio;
 static unsigned idle[SDL_arraysize(buttons)];
 static uint16_t pixels[HEIGHT][WIDTH];
 static nes_t nes;
+static char ram_path[96], state_path[96];
+static uint64_t ram_checksum;
+static bool battery_ram;
+
+static void save_nes_progress(void)
+{
+    if (battery_ram) {
+        uint64_t checksum = save_hash(nes.sram, sizeof(nes.sram));
+        if (checksum != ram_checksum && save_write(ram_path, nes.sram, sizeof(nes.sram)))
+            ram_checksum = checksum;
+    }
+    nes_t state = nes;
+    state.prg = state.chr_rom = NULL;
+    state.chr = NULL;
+    memset(state.prg_bank, 0, sizeof(state.prg_bank));
+    memset(state.chr_bank, 0, sizeof(state.chr_bank));
+    memset(state.nt, 0, sizeof(state.nt));
+    state.line_cb = NULL;
+    state.line_ctx = NULL;
+    save_write(state_path, &state, sizeof(state));
+}
+
+static void restore_nes_progress(const uint8_t *rom, size_t size, bool resume)
+{
+    save_paths(SAVE_DIRECTORY, save_hash(rom, size), ram_path, state_path);
+    battery_ram = (rom[6] & 2) != 0;
+    nes_t state;
+    if (resume && save_read(state_path, &state, sizeof(state)) &&
+        state.mapper == nes.mapper && state.prg_size == nes.prg_size &&
+        state.chr_size == nes.chr_size && state.m4_sel < 8 && state.m1_count < 5) {
+        state.prg = nes.prg;
+        state.chr_rom = nes.chr_rom;
+        state.line_cb = nes.line_cb;
+        nes = state;
+        nes.chr = nes.chr_rom ? (uint8_t *)nes.chr_rom : nes.chr_ram;
+        nes_set_mirror(&nes, nes.mirror);
+        nes_prg8(&nes, 0, 0); nes_prg8(&nes, 1, 1);
+        nes_prg8(&nes, 2, -2); nes_prg8(&nes, 3, -1);
+        for (int i = 0; i < 8; i++) nes_chr1(&nes, i, i);
+        if (nes.mapper == 1) nes_m1_update(&nes);
+        if (nes.mapper == 4 || nes.mapper == 119) nes_m4_update(&nes);
+        if (nes.mapper == 2 || nes.mapper == 3 || nes.mapper == 7)
+            nes_mapper_write(&nes, 0x8000, nes.m_bank);
+    }
+    if (battery_ram) {
+        save_read(ram_path, nes.sram, sizeof(nes.sram));
+        ram_checksum = save_hash(nes.sram, sizeof(nes.sram));
+    }
+}
+
 
 static unsigned read_gpio(unsigned pin)
 {
@@ -69,7 +124,7 @@ static unsigned read_controller(void)
         if (!controller) return 0;
     }
     static const struct { SDL_GameControllerButton button; unsigned mask; } mapping[] = {
-        {SDL_CONTROLLER_BUTTON_A, A}, {SDL_CONTROLLER_BUTTON_X, B},
+        {SDL_CONTROLLER_BUTTON_Y, ROM_BACK}, {SDL_CONTROLLER_BUTTON_A, A}, {SDL_CONTROLLER_BUTTON_X, B},
         {SDL_CONTROLLER_BUTTON_B, B}, {SDL_CONTROLLER_BUTTON_BACK, SELECT},
         {SDL_CONTROLLER_BUTTON_START, START}, {SDL_CONTROLLER_BUTTON_DPAD_UP, UP},
         {SDL_CONTROLLER_BUTTON_DPAD_DOWN, DOWN}, {SDL_CONTROLLER_BUTTON_DPAD_LEFT, LEFT},
@@ -139,20 +194,23 @@ static void menu(unsigned selected, int error)
         if (i == selected) text(12, y, ">", 0x5eff, 1);
         text(24, y, roms[i].label, i == selected ? 0x5eff : 0xffff, 1);
     }
-    text(18, 182, error ? "IMPOSSIBILE CARICARE LA ROM" : "CROCE O START: GIOCA", 0xffff, 1);
-    text(18, 202, "SELECT + START: INDIETRO", 0xffff, 1);
+    text(18, 182, error ? "IMPOSSIBILE CARICARE LA ROM" : "CROCE: RIPRENDI   START: NUOVA", 0xffff, 1);
+    text(18, 202, "TRIANGOLO: INDIETRO", 0xffff, 1);
 }
 
 static void present(SDL_Renderer *renderer, SDL_Texture *texture, int rotated)
 {
     int w, h;
     if (SDL_GetRendererOutputSize(renderer, &w, &h) != 0) return;
-    int width = SDL_min(rotated ? h : w, (rotated ? w : h) * 16 / 9);
+    int rotate_frame = rotated && h > w;
+    int width = SDL_min(rotate_frame ? h : w,
+                        (rotate_frame ? w : h) * 16 / 9);
     int height = width * 9 / 16;
     SDL_Rect dest = {(w - width) / 2, (h - height) / 2, width, height};
     SDL_UpdateTexture(texture, NULL, pixels, sizeof(pixels[0]));
     SDL_RenderClear(renderer);
-    SDL_RenderCopyEx(renderer, texture, NULL, &dest, rotated ? 90 : 0, NULL, SDL_FLIP_NONE);
+    SDL_RenderCopyEx(renderer, texture, NULL, &dest, rotate_frame ? 90 : 0, NULL, SDL_FLIP_NONE);
+    fps_overlay(renderer);
     SDL_RenderPresent(renderer);
 }
 
@@ -189,11 +247,13 @@ int main(void)
     else SDL_Log("NES: audio non disponibile: %s", SDL_GetError());
     SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
     open_hardware();
+    save_init(SAVE_DIRECTORY);
 
     unsigned selected = 0, previous = 0;
     int playing = 0, running = 1, error = 0, back_held = 0;
     Uint64 clock = SDL_GetPerformanceFrequency(), deadline = SDL_GetPerformanceCounter();
-    while (running) {
+    Uint32 next_save = 0;
+    while (running && !save_quit) {
         SDL_Event event;
         while (SDL_PollEvent(&event))
             if (event.type == SDL_QUIT) running = 0;
@@ -201,9 +261,10 @@ int main(void)
         unsigned pressed = pad & ~previous;
         previous = pad;
 
-        int back = (pad & (SELECT | START)) == (SELECT | START);
+        int back = pad & ROM_BACK;
         if (back && !back_held) {
             if (!playing) break;
+            save_nes_progress();
             playing = 0;
             if (audio) SDL_ClearQueuedAudio(audio);
         } else if (!playing && !back) {
@@ -217,6 +278,8 @@ int main(void)
                     playing = 1;
                     nes.is_pal = nes_guess_pal(data, roms[selected].label);
                     nes.line_cb = scanline;
+                    restore_nes_progress(data, roms[selected].end - data, !(pressed & START));
+                    next_save = SDL_GetTicks() + 30000;
                     SDL_Log("NES: %s, mapper %d", roms[selected].label, nes.mapper);
                 }
             }
@@ -227,6 +290,10 @@ int main(void)
             nes.pad = (uint8_t)pad;
             nes_frame(&nes, 1);
             queue_sound(audio);
+            if (SDL_TICKS_PASSED(SDL_GetTicks(), next_save)) {
+                save_nes_progress();
+                next_save = SDL_GetTicks() + 30000;
+            }
         } else menu(selected, error);
         present(renderer, texture, rotated);
 
@@ -235,6 +302,7 @@ int main(void)
         if (deadline > now) SDL_Delay((Uint32)((deadline - now) * 1000 / clock));
         else if (now - deadline > clock / 15) deadline = now;
     }
+    if (playing) save_nes_progress();
     if (controller) SDL_GameControllerClose(controller);
     if (audio) SDL_CloseAudioDevice(audio);
     SDL_DestroyTexture(texture);

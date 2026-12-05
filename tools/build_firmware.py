@@ -80,11 +80,106 @@ SYSROOT = os.path.join(ROOT, "sdk/sysroot-armv7")
 PPSSPP_BUILD = os.path.join(ROOT, "emu/build-armv7")
 READELF = "/usr/lib/llvm-18/bin/llvm-readelf"
 STRIP = "/usr/lib/llvm-18/bin/llvm-strip"
+ANDROID_NDK = os.environ.get("ANDROID_NDK_ROOT", "/home/stefano/Android/Sdk/ndk/28.2.13676358")
+ANDROID_NDK_BIN = os.path.join(ANDROID_NDK, "toolchains/llvm/prebuilt/linux-x86_64/bin")
+ANDROID_NDK_SYSROOT = os.path.join(ANDROID_NDK, "toolchains/llvm/prebuilt/linux-x86_64/sysroot")
 
 
 def elf_needed(path):
     out = subprocess.run([READELF, "-d", path], capture_output=True, text=True, check=True).stdout
     return [l.split("[", 1)[1].split("]", 1)[0] for l in out.splitlines() if "(NEEDED)" in l]
+
+
+def install_mtk_gps():
+    """Install the stock MTK GPS HAL/MNL under its Bionic linker and start
+    it from the XMB through the init-compatible mnld socket supervisor."""
+    stock = os.path.join(ROOT, "work/much-system")
+    os.makedirs(os.path.join(STAGE_SYS, "lib/hw"), exist_ok=True)
+    os.makedirs(os.path.join(STAGE_SYS, "xbin"), exist_ok=True)
+    shutil.copy2(os.path.join(stock, "bin/linker"), os.path.join(STAGE_SYS, "bin/linker"))
+
+    for src, dst in [
+        ("xbin/mnld", "xbin/mnld"),
+        ("xbin/libmnlp_mt6592", "xbin/libmnlp_mt6592"),
+        ("lib/hw/gps.default.so", "lib/hw/gps.default.so"),
+    ]:
+        shutil.copy2(os.path.join(stock, src), os.path.join(STAGE_SYS, dst))
+
+    pending = [
+        os.path.join(STAGE_SYS, "xbin/mnld"),
+        os.path.join(STAGE_SYS, "xbin/libmnlp_mt6592"),
+        os.path.join(STAGE_SYS, "lib/hw/gps.default.so"),
+    ]
+    seen = set()
+    while pending:
+        elf = pending.pop()
+        for soname in elf_needed(elf):
+            if soname in seen:
+                continue
+            seen.add(soname)
+            dest = os.path.join(STAGE_SYS, "lib", soname)
+            if os.path.exists(dest):
+                continue
+            src = os.path.join(stock, "lib", soname)
+            if not os.path.isfile(src):
+                raise ValueError(f"Libreria Bionic GPS mancante nel firmware stock: {soname}")
+            shutil.copy2(src, dest)
+            pending.append(dest)
+
+    for name in ("gps.conf", "agps_profiles_conf.xml"):
+        src = os.path.join(stock, "etc", name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(STAGE_SYS, "etc", name))
+
+    runner_src = os.path.join(ROOT, "tools/gps_hal_runner.c")
+    runner_dst = os.path.join(STAGE_SYS, "bin/gps_hal_runner")
+    clang = os.path.join(ANDROID_NDK_BIN, "armv7a-linux-androideabi22-clang")
+    if not os.path.isfile(clang):
+        raise ValueError(f"Android NDK clang mancante: {clang}")
+    subprocess.run([
+        clang, "-mcpu=cortex-a7", "-O2",
+        "-fPIE", "-pie", runner_src, "-ldl", "-pthread", "-o", runner_dst,
+    ], check=True)
+
+    mnld_src = os.path.join(ROOT, "tools/gps_mnld_socket.c")
+    mnld_dst = os.path.join(STAGE_SYS, "bin/gps_mnld_socket")
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -static "
+        f"-fuse-ld=/usr/lib/llvm-15/bin/ld.lld {mnld_src} -o {mnld_dst}"
+    )
+    script_src = os.path.join(ROOT, "tools/gps_start.sh")
+    script_dst = os.path.join(STAGE_SYS, "bin/gps_start.sh")
+    shutil.copy2(script_src, script_dst)
+    os.chmod(script_dst, 0o755)
+
+    # The stock MTK mnld expects these sysfs controls, and the stock GPS HAL
+    # opens /dev/gps. gps_start.sh aliases that node to the 78P01 driver's
+    # /dev/stpgps character device before launching mnld and the HAL runner.
+    module_dir = os.path.join(ROOT, "drivers/mt6592-gps-compat")
+    kernel_src = os.path.join(ROOT, "kernel/src-6.18")
+    kernel_out = os.path.join(ROOT, "kernel/build-6.18")
+    subprocess.run([
+        "make", "-C", kernel_src, f"O={kernel_out}", f"M={module_dir}",
+        "ARCH=arm", "LLVM=/usr/lib/llvm-18/bin/",
+        "LD=/usr/bin/ld.lld-15", "HOSTLD=/usr/bin/ld.lld-15", "modules",
+    ], check=True)
+    module_dst = os.path.join(STAGE_SYS, "lib/modules/mt6592_gps_compat.ko")
+    shutil.copy2(os.path.join(module_dir, "mt6592_gps_compat.ko"), module_dst)
+
+
+def install_mtk_camera():
+    """Build the camera driver as a module so it can be updated over USB."""
+    kernel_src = os.path.join(ROOT, "kernel/src-6.18")
+    kernel_out = os.path.join(ROOT, "kernel/build-6.18")
+    module_dir = os.path.join(kernel_src, "drivers/misc")
+    subprocess.run([
+        "make", "-C", kernel_src, f"O={kernel_out}", f"M={module_dir}",
+        "ARCH=arm", "LLVM=/usr/lib/llvm-18/bin/",
+        "LD=/usr/bin/ld.lld-15", "HOSTLD=/usr/bin/ld.lld-15", "modules",
+    ], check=True)
+    module_dst = os.path.join(STAGE_SYS, "lib/modules/mt6592_cam.ko")
+    shutil.copy2(os.path.join(module_dir, "mt6592_cam.ko"), module_dst)
 
 
 def install_ppsspp():
@@ -223,6 +318,39 @@ def install_webkit_browser():
             subprocess.run([STRIP, "--strip-unneeded", "-o", dst, src], check=True)
             todo += elf_needed(src)
 
+    # WebKit discovers GStreamer plugins at runtime, so ELF dependencies
+    # alone do not bring in the demuxers, software decoders or audio sink.
+    gst_plugins = (
+        "coreelements", "typefindfunctions", "playback", "app", "pbtypes", "mse",
+        "adaptivedemux2", "dash", "hls", "soup", "matroska", "isomp4", "ogg",
+        "videoparsersbad", "audioparsers", "libav", "vpx", "opus", "vorbis",
+        "audioconvert", "audioresample", "videoconvertscale", "autodetect",
+        "volume", "alsa",
+    )
+    gst_dir = "usr/lib/gstreamer-1.0"
+    required = ("libgstlibav.so", "libgstmatroska.so", "libgstisomp4.so")
+    if any(not os.path.isfile(os.path.join(SYSROOT, gst_dir, name)) for name in required):
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"),
+                        "gst-libav", "gst-plugins-good"], check=True)
+    gst_files = [
+        (f"{gst_dir}/libgst{name}.so", f"lib/gstreamer-1.0/libgst{name}.so")
+        for name in gst_plugins
+    ]
+    gst_files.append(("usr/libexec/gstreamer-1.0/gst-plugin-scanner",
+                      "libexec/gstreamer-1.0/gst-plugin-scanner"))
+    for rel, target in gst_files:
+        src = os.path.join(SYSROOT, rel)
+        if not os.path.isfile(src):
+            print(f"  GStreamer: optional component unavailable: {rel}")
+            continue
+        dst = os.path.join(STAGE_SYS, target)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        subprocess.run([STRIP, "--strip-unneeded", "-o", dst, src], check=True)
+        todo.extend(elf_needed(src))
+    for name in required:
+        if not os.path.isfile(os.path.join(libdir, "gstreamer-1.0", name)):
+            raise ValueError(f"GStreamer: missing required media plugin {name}")
+
     # Xorg modules (fbdev + evdev + shadowfb)
     xmod_src = os.path.join(SYSROOT, "usr/lib/xorg/modules")
     xmod_dst = os.path.join(libdir, "xorg/modules")
@@ -277,8 +405,8 @@ def install_webkit_browser():
         if os.path.exists(dst):
             continue
         for d in (os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
-            src = os.path.join(d, name)
-            if os.path.exists(src):
+            src = next((os.path.join(root, name) for root, _, files in os.walk(d) if name in files), None)
+            if src:
                 real = os.path.realpath(src)
                 subprocess.run([STRIP, "--strip-unneeded", "-o", dst, real], check=True)
                 todo += elf_needed(real)
@@ -315,6 +443,7 @@ def install_webkit_browser():
             "#!/bin/sh\n"
             "URL=\"$1\"\n"
             "ROT=\"$2\"\n"
+            "APP=\"$3\"\n"
             "exec >/tmp/browser.log 2>&1\n"
             "mkdir -p /dev/shm /tmp/xdg /tmp/fc-cache /tmp/.X11-unix /persist/apps/browser/data /persist/apps/browser/cache /usr/bin /usr/lib /usr/share /etc/ssl/certs\n"
             "chmod 1777 /dev/shm /tmp/.X11-unix\n"
@@ -325,9 +454,13 @@ def install_webkit_browser():
             "ln -sfn /system/share/icu /usr/share/icu\n"
             "ln -sfn /system/bin/xkbcomp /usr/bin/xkbcomp\n"
             "ln -sfn /system/etc/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt\n"
+            "ln -sfn /system/etc/ca-certificates.crt /etc/ssl/cert.pem\n"
             "export ICU_DATA=/system/share/icu/76.1\n"
             "export XDG_RUNTIME_DIR=/tmp/xdg\n"
             "export LD_LIBRARY_PATH=/system/lib\n"
+            "export GST_PLUGIN_SYSTEM_PATH_1_0=/system/lib/gstreamer-1.0\n"
+            "export GST_PLUGIN_SCANNER=/system/libexec/gstreamer-1.0/gst-plugin-scanner\n"
+            "export GST_REGISTRY=/tmp/gst-registry-armv7.bin\n"
             "export GDK_BACKEND=x11\n"
             "export GDK_GL=disable\n"
             "export LIBGL_ALWAYS_SOFTWARE=1\n"
@@ -336,6 +469,9 @@ def install_webkit_browser():
             "export GIO_USE_TLS=gnutls\n"
             "export GDK_PIXBUF_MODULE_FILE=/system/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache\n"
             "export FONTCONFIG_FILE=/system/etc/fonts/fonts.conf\n"
+            "export NAVIT_LIBDIR=/system/lib/navit\n"
+            "export NAVIT_SHAREDIR=/system/share/navit\n"
+            "export NAVIT_USER_DATADIR=/persist/apps/navit\n"
             "export GSETTINGS_SCHEMA_DIR=/system/share/glib-2.0/schemas\n"
             "export WEBKIT_EXEC_PATH=/system/libexec/webkit2gtk-4.1\n"
             "export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1\n"
@@ -404,7 +540,14 @@ def install_webkit_browser():
             "  sleep 0.1\n"
             "  i=$((i + 1))\n"
             "done\n"
-            "/system/bin/psp_webkit \"$URL\"\n"
+            "if [ \"$APP\" = navit ]; then\n"
+            "  mkdir -p /persist/apps/navit /mnt/internal/MAPS /mnt/sdcard/MAPS\n"
+            "  [ -e /persist/apps/navit/navit_layout_car.xml ] || cp /system/share/navit/navit_layout_car.xml /persist/apps/navit/navit_layout_car.xml\n"
+            "  /system/bin/psp_maps_config /system/share/navit/psp_navit.xml.template /tmp/navit.xml /mnt/internal/MAPS /mnt/sdcard/MAPS\n"
+            "  /system/bin/navit -c /tmp/navit.xml\n"
+            "else\n"
+            "  /system/bin/psp_webkit \"$URL\"\n"
+            "fi\n"
             "kill $XPID 2>/dev/null\n"
             "wait $XPID 2>/dev/null\n"
         )
@@ -416,7 +559,7 @@ def install_wifi_tools():
     tools/make_sysroot.py iw wpa_supplicant) and their shared libraries."""
     bindir = os.path.join(STAGE_SYS, "bin")
     lib = os.path.join(STAGE_SYS, "lib")
-    todo, seen = [], set()
+    todo = []
     for rel in ("usr/sbin/iw", "sbin/wpa_supplicant", "sbin/wpa_cli",
                 "usr/sbin/dropbear", "usr/bin/scp", "bin/busybox-extras",
                 "usr/bin/curl",
@@ -455,6 +598,12 @@ def install_wifi_tools():
             '  </policy>\n'
             '</busconfig>\n'
         )
+    install_system_libraries(todo)
+
+
+def install_system_libraries(todo):
+    lib = os.path.join(STAGE_SYS, "lib")
+    seen = set()
     while todo:
         name = todo.pop()
         if name in seen or name.startswith("libc.musl") or name.startswith("ld-musl"):
@@ -464,8 +613,8 @@ def install_wifi_tools():
         if os.path.exists(dst):
             continue
         for d in (os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
-            src = os.path.join(d, name)
-            if os.path.exists(src):
+            src = next((os.path.join(root, name) for root, _, files in os.walk(d) if name in files), None)
+            if src:
                 real = os.path.realpath(src)
                 subprocess.run([STRIP, "--strip-unneeded", "-o", dst, real], check=True)
                 todo += elf_needed(real)
@@ -473,6 +622,70 @@ def install_wifi_tools():
         else:
             raise ValueError("Libreria armv7 mancante nel sysroot: " + name)
 
+
+def install_samba_server():
+    """Install the optional SMB2/3 file server and its loadable Samba modules."""
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"),
+                    "samba-server", "samba"], check=True)
+    for name in ("smbd", "nmbd"):
+        src = os.path.join(SYSROOT, "usr/sbin", name)
+        dst = os.path.join(STAGE_SYS, "bin", name)
+        subprocess.run([STRIP, "--strip-unneeded", "-o", dst, src], check=True)
+        install_system_libraries(elf_needed(src))
+    src_modules = os.path.join(SYSROOT, "usr/lib/samba")
+    dst_modules = os.path.join(STAGE_SYS, "lib/samba")
+    if os.path.isdir(dst_modules):
+        shutil.rmtree(dst_modules)
+    shutil.copytree(src_modules, dst_modules)
+    for root, _, files in os.walk(dst_modules):
+        for name in files:
+            path = os.path.join(root, name)
+            if name.endswith(".so"):
+                subprocess.run([STRIP, "--strip-unneeded", path], check=True)
+
+
+def install_remote_view():
+    """Install the optional LAN framebuffer viewer/controller (HTTP + JPEG)."""
+    jpeg_header = os.path.join(SYSROOT, "usr/include/jpeglib.h")
+    if not os.path.isfile(jpeg_header):
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"),
+                        "libjpeg-turbo-dev"], check=True)
+    src = os.path.join(ROOT, "tools/psp_remote_view.c")
+    dst = os.path.join(STAGE_SYS, "bin/psp_remote_view")
+    run(f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -fuse-ld=/usr/lib/llvm-15/bin/ld.lld "
+        f"{src} -ljpeg -o {dst}")
+    install_system_libraries(elf_needed(dst))
+    subprocess.run([STRIP, "--strip-unneeded", dst], check=True)
+
+
+
+def install_video_player():
+    """FFmpeg audio/video players. MIDI playback uses FluidSynth with a compact GM soundfont."""
+    if not os.path.exists(os.path.join(SYSROOT, "usr/include/libavformat/avformat.h")):
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"), "ffmpeg-dev"], check=True)
+    if not os.path.exists(os.path.join(SYSROOT, "usr/include/fluidsynth.h")):
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"), "fluidsynth-dev"], check=True)
+    exe = os.path.join(STAGE_SYS, "bin/psp_video")
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -DPSP_VIDEO_FFMPEG "
+        f"--ld-path=/usr/lib/llvm-15/bin/ld.lld -Wl,-rpath,/system/lib "
+        f"{ROOT}/tools/psp_media.c -lavformat -lavcodec -lavutil -lswresample -lswscale -lm -o {exe}"
+    )
+    install_system_libraries(elf_needed(exe))
+    audio_exe = os.path.join(STAGE_SYS, "bin/psp_audio")
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -DPSP_AUDIO_FFMPEG "
+        f"--ld-path=/usr/lib/llvm-15/bin/ld.lld -Wl,-rpath,/system/lib "
+        f"{ROOT}/tools/psp_media.c -lavformat -lavcodec -lavutil -lswresample -lswscale -lfluidsynth -lm -o {audio_exe}"
+    )
+    install_system_libraries(elf_needed(audio_exe))
+    soundfont = os.path.join(SYSROOT, "usr/share/soundfonts/TimGM6mb.sf2")
+    if os.path.isfile(soundfont):
+        os.makedirs(os.path.join(STAGE_SYS, "share/sounds"), exist_ok=True)
+        shutil.copy2(soundfont, os.path.join(STAGE_SYS, "share/sounds/TimGM6mb.sf2"))
 
 def write_android_sparse(raw_path, image_path):
     block_size = 4096
@@ -492,7 +705,7 @@ def write_android_sparse(raw_path, image_path):
 # over USB. Size from the scatter, NOT from Linux: the 6.18 kernel extends p8
 # to the end of the eMMC, over the reserved BMTPOOL (last 0x1500000 bytes).
 USRDATA_BYTES = 0x35EB00000
-USRDATA_DIRS = ["ISO", "PSP", "PSP/GAME", "PSP/SAVEDATA", "MUSIC", "PICTURE", "VIDEO"]
+USRDATA_DIRS = ["ISO", "PS1", "PSP", "PSP/GAME", "PSP/SAVEDATA", "MUSIC", "PICTURE", "VIDEO", "MAPS"]
 
 
 def write_sparse_fat(raw_path, image_path):
@@ -594,6 +807,15 @@ def main():
         f"-Wl,--build-id=none -e _start -I{ROOT}/ui {ROOT}/ui/xmb_fb.c -o {ui_bin}"
     )
 
+    os.makedirs(os.path.join(INITRAMFS, "lib"), exist_ok=True)
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -shared -fPIC "
+        f"-fuse-ld=/usr/lib/llvm-15/bin/ld.lld -I{ROOT}/emu/sdl2-install/include/SDL2 "
+        f"-I{SYSROOT}/usr/include/libdrm {ROOT}/tools/native_display.c "
+        f"-ldrm -o {INITRAMFS}/lib/pspphone-native-display.so"
+    )
+
     install_busybox()
 
     # 2. Build /system staging directory (for ANDROID partition, /dev/mmcblk0p5, 800 MiB max)
@@ -626,9 +848,19 @@ def main():
     )
     shutil.copy2(psp_cam_out, os.path.join(STAGE_SYS, "bin/psp_camera"))
     install_md1_firmware()
+    install_mtk_gps()
+    install_mtk_camera()
     install_ppsspp()
+    subprocess.run([os.path.join(ROOT, "games/ps1/build.sh")], check=True)
+    subprocess.run([os.path.join(ROOT, "games/z1010/build.sh")], check=True)
+    subprocess.run([STRIP, "--strip-unneeded", "-o", os.path.join(STAGE_SYS, "bin/psp_ps1"),
+                    os.path.join(ROOT, "games/ps1/build/psp_ps1")], check=True)
     install_wifi_tools()
     install_webkit_browser()
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools/build_navit.py"), STAGE_SYS], check=True)
+    install_samba_server()
+    install_remote_view()
+    install_video_player()
     ca_src = os.path.join(SYSROOT, "etc/ssl/certs/ca-certificates.crt")
     if os.path.exists(ca_src):
         shutil.copy2(ca_src, os.path.join(STAGE_SYS, "etc/ca-certificates.crt"))
@@ -650,6 +882,10 @@ def main():
     pong = os.path.join(INITRAMFS, "PSP/GAME/PONG78.PBPX")
     if os.path.exists(pong):
         shutil.copy2(pong, os.path.join(STAGE_SYS, "share/games/PONG78.PBPX"))
+    for game in ("TRIS", "DAMA", "SOLITAIRE", "PINBALL", "AOE"):
+        package = os.path.join(ROOT, "games/z1010/build", game + ".PBPX")
+        if os.path.isfile(package):
+            shutil.copy2(package, os.path.join(STAGE_SYS, "share/games", game + ".PBPX"))
     with open(os.path.join(STAGE_SYS, "etc/os-release"), "w") as f:
         f.write('NAME="PSP Phone OS"\nVERSION="1.0 (Linux 6.18.37)"\nDEVICE="MUCH Snail 78P01"\n')
 

@@ -4,13 +4,85 @@
  */
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
+
+#include "../ui/gps_nmea.h"
 
 static WebKitWebView  *g_view;
 static GtkEntry       *g_entry;
 static GtkProgressBar *g_prog;
 static GtkWidget      *g_btn_rel;
 static gboolean        g_loading = FALSE;
+static WebKitGeolocationManager *g_geo_manager;
+static int              g_gps_fd = -1;
+static guint            g_gps_timer;
+static struct gps_nmea  g_gps_nmea;
+
+static gboolean gps_poll(gpointer data) {
+    WebKitGeolocationManager *manager = WEBKIT_GEOLOCATION_MANAGER(data);
+    char bytes[256];
+    ssize_t n;
+    unsigned now = (unsigned)(g_get_monotonic_time() / 1000);
+
+    if (g_gps_fd < 0) return G_SOURCE_CONTINUE;
+    while ((n = read(g_gps_fd, bytes, sizeof(bytes))) > 0) {
+        for (ssize_t i = 0; i < n; ++i)
+            gps_nmea_feed(&g_gps_nmea, bytes[i], now);
+    }
+    if (g_gps_nmea.has_fix && now - g_gps_nmea.last_fix_ms < 5000u) {
+        WebKitGeolocationPosition *position = webkit_geolocation_position_new(
+            g_gps_nmea.latitude, g_gps_nmea.longitude, 10.0);
+        webkit_geolocation_position_set_timestamp(position,
+            (guint64)(g_get_real_time() / 1000));
+        webkit_geolocation_manager_update_position(manager, position);
+        webkit_geolocation_position_free(position);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean on_geolocation_start(WebKitGeolocationManager *manager, gpointer data) {
+    (void)data;
+    g_geo_manager = manager;
+    if (g_gps_fd < 0) g_gps_fd = open("/tmp/psp-gps-nmea", O_RDONLY | O_NONBLOCK);
+    if (g_gps_fd < 0) {
+        webkit_geolocation_manager_failed(manager, "GPS non disponibile");
+        return TRUE;
+    }
+    if (!g_gps_timer) g_gps_timer = g_timeout_add(200, gps_poll, manager);
+    return TRUE; /* This app provides location updates from the MTK GPS HAL. */
+}
+
+static void on_geolocation_stop(WebKitGeolocationManager *manager, gpointer data) {
+    (void)manager; (void)data;
+    if (g_gps_timer) { g_source_remove(g_gps_timer); g_gps_timer = 0; }
+    if (g_gps_fd >= 0) { close(g_gps_fd); g_gps_fd = -1; }
+}
+
+static gboolean on_permission_request(WebKitWebView *view,
+                                      WebKitPermissionRequest *request,
+                                      gpointer data) {
+    (void)data;
+    if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request)) {
+        const char *uri = webkit_web_view_get_uri(view);
+        GError *error = NULL;
+        GUri *parsed = uri ? g_uri_parse(uri, G_URI_FLAGS_NONE, &error) : NULL;
+        const char *host = parsed ? g_uri_get_host(parsed) : NULL;
+        gboolean maps_host = host &&
+            (g_strcmp0(host, "google.com") == 0 ||
+             g_strcmp0(host, "maps.google.com") == 0 ||
+             g_str_has_suffix(host, ".google.com") ||
+             g_strcmp0(host, "google.it") == 0 ||
+             g_str_has_suffix(host, ".google.it"));
+        if (maps_host) webkit_permission_request_allow(request);
+        else webkit_permission_request_deny(request);
+        if (parsed) g_uri_unref(parsed);
+        if (error) g_error_free(error);
+        return TRUE;
+    }
+    return FALSE;
+}
 
 static void load_user_url(const char *raw) {
     if (!raw || !raw[0]) return;
@@ -31,8 +103,178 @@ static void load_user_url(const char *raw) {
     }
 }
 
+static GtkWidget *g_keyboard;
+static GtkWidget *g_key_labels[4][10];
+static gboolean g_upper, g_symbols, g_address_target;
+
+static const char *const key_rows[2][4] = {
+    {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm,."},
+    {"!@#$%^&*()", "-_+=[]{}:/", "\\|;'\"<>?", "~`.,€"},
+};
+
+static void keyboard_update(void) {
+    for (unsigned r = 0; r < 4; ++r) {
+        const char *p = key_rows[g_symbols][r];
+        for (unsigned c = 0; c < 10; ++c) {
+            GtkWidget *button = g_key_labels[r][c];
+            if (!*p) { gtk_widget_hide(button); continue; }
+            gunichar ch = g_utf8_get_char(p);
+            if (g_upper && !g_symbols) ch = g_unichar_toupper(ch);
+            char label[8] = {0};
+            g_unichar_to_utf8(ch, label);
+            gtk_button_set_label(GTK_BUTTON(button), label);
+            gtk_widget_show(button);
+            p = g_utf8_next_char(p);
+        }
+    }
+}
+
+static void keyboard_event(guint keyval) {
+    GtkWidget *target = g_address_target ? GTK_WIDGET(g_entry) : GTK_WIDGET(g_view);
+    GdkWindow *window = gtk_widget_get_window(target);
+    if (!window) return;
+    GdkKeymapKey *codes = NULL;
+    gint count = 0;
+    gdk_keymap_get_entries_for_keyval(gdk_keymap_get_for_display(gtk_widget_get_display(target)),
+                                     keyval, &codes, &count);
+    for (int type = GDK_KEY_PRESS; type <= GDK_KEY_RELEASE; ++type) {
+        GdkEvent *event = gdk_event_new(type);
+        event->key.window = g_object_ref(window);
+        event->key.send_event = TRUE;
+        event->key.keyval = keyval;
+        event->key.string = g_strdup("");
+        if (count) {
+            event->key.hardware_keycode = codes[0].keycode;
+            event->key.group = codes[0].group;
+            if (codes[0].level == 1) event->key.state = GDK_SHIFT_MASK;
+        }
+        GdkSeat *seat = gdk_display_get_default_seat(gtk_widget_get_display(target));
+        if (seat) gdk_event_set_device(event, gdk_seat_get_keyboard(seat));
+        gtk_widget_event(target, event);
+        gdk_event_free(event);
+    }
+    g_free(codes);
+}
+
+static void keyboard_key(GtkButton *button, gpointer data) {
+    guint keyval = GPOINTER_TO_UINT(data);
+    if (!keyval) keyval = gdk_unicode_to_keyval(g_utf8_get_char(gtk_button_get_label(button)));
+    if (g_address_target) {
+        if (keyval == GDK_KEY_Return) {
+            gtk_widget_hide(g_keyboard);
+            load_user_url(gtk_entry_get_text(g_entry));
+        } else {
+            GtkEditable *edit = GTK_EDITABLE(g_entry);
+            gint start, end;
+            if (gtk_editable_get_selection_bounds(edit, &start, &end)) {
+                gtk_editable_delete_text(edit, start, end);
+                gtk_editable_set_position(edit, start);
+                if (keyval == GDK_KEY_BackSpace) return;
+            }
+            gint pos = gtk_editable_get_position(edit);
+            if (keyval == GDK_KEY_BackSpace) {
+                if (pos > 0) gtk_editable_delete_text(edit, pos - 1, pos);
+            } else {
+                char text[8] = {0};
+                gint len = g_unichar_to_utf8(gdk_keyval_to_unicode(keyval), text);
+                gtk_editable_insert_text(edit, text, len, &pos);
+                gtk_editable_set_position(edit, pos);
+            }
+        }
+    } else {
+        keyboard_event(keyval);
+    }
+}
+
+static void keyboard_action(GtkButton *button, gpointer data) {
+    (void)button;
+    switch (GPOINTER_TO_INT(data)) {
+    case 0: g_upper = !g_upper; break;
+    case 1: g_symbols = !g_symbols; break;
+    default: gtk_widget_hide(g_keyboard); return;
+    }
+    keyboard_update();
+}
+
+static GtkWidget *keyboard_button(GtkWidget *row, const char *label, GCallback callback, gpointer data) {
+    GtkWidget *button = gtk_button_new_with_label(label);
+    gtk_style_context_add_class(gtk_widget_get_style_context(button), "osk-key");
+    gtk_widget_set_can_focus(button, FALSE);
+    gtk_box_pack_start(GTK_BOX(row), button, TRUE, TRUE, 0);
+    g_signal_connect(button, "clicked", callback, data);
+    return button;
+}
+
+static GtkWidget *keyboard_create(void) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 5);
+    for (unsigned r = 0; r < 4; ++r) {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+        gtk_box_set_homogeneous(GTK_BOX(row), TRUE);
+        gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+        for (unsigned c = 0; c < 10; ++c)
+            g_key_labels[r][c] = keyboard_button(row, "", G_CALLBACK(keyboard_key), NULL);
+    }
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    keyboard_button(row, "MAIUSC", G_CALLBACK(keyboard_action), GINT_TO_POINTER(0));
+    keyboard_button(row, "#+=", G_CALLBACK(keyboard_action), GINT_TO_POINTER(1));
+    keyboard_button(row, "SPAZIO", G_CALLBACK(keyboard_key), GUINT_TO_POINTER(GDK_KEY_space));
+    keyboard_button(row, "CANC", G_CALLBACK(keyboard_key), GUINT_TO_POINTER(GDK_KEY_BackSpace));
+    keyboard_button(row, "INVIO", G_CALLBACK(keyboard_key), GUINT_TO_POINTER(GDK_KEY_Return));
+    keyboard_button(row, "CHIUDI", G_CALLBACK(keyboard_action), GINT_TO_POINTER(2));
+    return box;
+}
+
+static void keyboard_show(gboolean address) {
+    g_address_target = address;
+    keyboard_update();
+    gtk_widget_show(g_keyboard);
+}
+
+static gboolean on_address_tap(GtkWidget *widget, GdkEventButton *event, gpointer data) {
+    (void)widget; (void)event; (void)data;
+    keyboard_show(TRUE);
+    return FALSE;
+}
+
+static void on_editable_changed(WebKitUserContentManager *content, WebKitJavascriptResult *result, gpointer data) {
+    (void)content; (void)data;
+    JSCValue *value = webkit_javascript_result_get_js_value(result);
+    if (jsc_value_is_boolean(value) && jsc_value_to_boolean(value)) {
+        if (gtk_widget_has_focus(GTK_WIDGET(g_view))) keyboard_show(FALSE);
+    } else if (!g_address_target) {
+        gtk_widget_hide(g_keyboard);
+    }
+}
+
+static void keyboard_watch_fields(WebKitUserContentManager *content) {
+    const char *world = "psp-keyboard";
+    static const char script[] =
+        "(() => {"
+        "const editable = e => e && !e.disabled && !e.readOnly && "
+        "(e.isContentEditable || e.tagName === 'TEXTAREA' || "
+        "(e.tagName === 'INPUT' && /^(text|search|email|url|tel|password|number)$/.test(e.type)));"
+        "const notify = e => window.webkit.messageHandlers.pspEditable.postMessage(!!editable(e));"
+        "document.addEventListener('focusin', e => notify(e.composedPath()[0]), true);"
+        "document.addEventListener('click', e => notify(e.composedPath()[0]), true);"
+        "document.addEventListener('focusout', () => setTimeout(() => {"
+        "if (!editable(document.activeElement) && document.activeElement?.tagName !== 'IFRAME') notify(null);"
+        "}, 0), true);"
+        "})();";
+    g_signal_connect(content, "script-message-received::pspEditable", G_CALLBACK(on_editable_changed), NULL);
+    if (!webkit_user_content_manager_register_script_message_handler_in_world(content, "pspEditable", world))
+        return;
+    WebKitUserScript *watch = webkit_user_script_new_for_world(
+        script, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+        world, NULL, NULL);
+    webkit_user_content_manager_add_script(content, watch);
+    webkit_user_script_unref(watch);
+}
+
 static void on_entry_activate(GtkEntry *e, gpointer ud) {
     (void)ud;
+    gtk_widget_hide(g_keyboard);
     load_user_url(gtk_entry_get_text(e));
 }
 
@@ -50,6 +292,13 @@ static void on_reload(GtkButton *b, gpointer ud) {
     (void)b; (void)ud;
     if (g_loading) webkit_web_view_stop_loading(g_view);
     else webkit_web_view_reload(g_view);
+}
+
+static void on_zoom(GtkButton *button, gpointer data) {
+    (void)button;
+    int direction = GPOINTER_TO_INT(data);
+    double zoom = webkit_web_view_get_zoom_level(g_view);
+    webkit_web_view_set_zoom_level(g_view, CLAMP(zoom + direction * 0.125, 0.75, 2.5));
 }
 
 static void on_close(GtkButton *b, gpointer ud) {
@@ -73,6 +322,7 @@ static void on_load_changed(WebKitWebView *v, WebKitLoadEvent ev, gpointer ud) {
     if (uri && g_entry && !g_str_has_prefix(uri, "about:"))
         gtk_entry_set_text(g_entry, uri);
     if (ev == WEBKIT_LOAD_STARTED) {
+        gtk_widget_hide(g_keyboard);
         g_loading = TRUE;
         if (g_btn_rel) gtk_button_set_label(GTK_BUTTON(g_btn_rel), "STOP");
         if (g_prog) {
@@ -98,7 +348,7 @@ static gboolean on_load_failed(WebKitWebView *v, WebKitLoadEvent ev,
             uri ? uri : "(null)", err ? err->code : -1, err ? err->message : "(none)");
     fflush(stderr);
     if (err && err->code == WEBKIT_NETWORK_ERROR_CANCELLED) return TRUE;
-    gchar *html = g_strdup_printf(
+    gchar *html = g_markup_printf_escaped(
         "<html><body style='background:#0d1726;color:#eaf2ff;font-family:sans-serif;padding:32px'>"
         "<h2 style='color:#ff6b6b'>Impossibile caricare la pagina</h2>"
         "<p style='color:#9ec5fe;word-break:break-all'>%s</p>"
@@ -107,7 +357,7 @@ static gboolean on_load_failed(WebKitWebView *v, WebKitLoadEvent ev,
         "o <b>HOME</b> / <b>ESCI</b> per tornare alla XMB.</p>"
         "</body></html>",
         uri ? uri : "", err ? err->message : "Errore di rete");
-    webkit_web_view_load_html(v, html, uri);
+    webkit_web_view_load_alternate_html(v, html, uri, NULL);
     g_free(html);
     return TRUE;
 }
@@ -157,9 +407,10 @@ int main(int argc, char **argv) {
         "window, box { background-color: #0e1828; color: #eef6ff; }"
         "button { background: #1a2d4c; color: #eef6ff; border: 1px solid #4fa8e8; "
         "         border-radius: 6px; padding: 6px 14px; font-weight: bold; font-size: 16px; }"
+        "button.osk-key { padding: 5px 3px; font-size: 15px; }"
         "button.exit-btn { background: #7a1f2b; border-color: #ff6b7a; }"
         "entry { background: #142238; color: #ffffff; border: 1px solid #4fa8e8; "
-        "        border-radius: 6px; padding: 6px 10px; font-size: 15px; }"
+        "        border-radius: 6px; padding: 6px 10px; font-size: 19px; }"
         "progressbar trough { min-height: 6px; background: #102036; border: none; }"
         "progressbar progress { min-height: 6px; background: #38b6ff; border: none; }",
         -1, NULL);
@@ -173,10 +424,15 @@ int main(int argc, char **argv) {
     GtkWidget *btn_back = gtk_button_new_with_label("<");
     GtkWidget *btn_fwd  = gtk_button_new_with_label(">");
     g_btn_rel           = gtk_button_new_with_label("R");
+    GtkWidget *btn_zoom_out = gtk_button_new_with_label("−");
+    GtkWidget *btn_zoom_in = gtk_button_new_with_label("+");
+    g_signal_connect(btn_zoom_out, "clicked", G_CALLBACK(on_zoom), GINT_TO_POINTER(-1));
+    g_signal_connect(btn_zoom_in, "clicked", G_CALLBACK(on_zoom), GINT_TO_POINTER(1));
     GtkWidget *btn_exit = gtk_button_new_with_label("ESCI");
     gtk_style_context_add_class(gtk_widget_get_style_context(btn_exit), "exit-btn");
     GtkWidget *entry    = gtk_entry_new();
     g_entry = GTK_ENTRY(entry);
+    g_signal_connect(entry, "button-release-event", G_CALLBACK(on_address_tap), NULL);
 
     GtkWidget *prog = gtk_progress_bar_new();
     g_prog = GTK_PROGRESS_BAR(prog);
@@ -192,6 +448,8 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(bar), btn_fwd,   FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), g_btn_rel, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), entry,     TRUE,  TRUE,  0);
+    gtk_box_pack_start(GTK_BOX(bar), btn_zoom_out, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar), btn_zoom_in, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), btn_exit,  FALSE, FALSE, 0);
 
     WebKitWebsiteDataManager *dm = webkit_website_data_manager_new(
@@ -202,6 +460,12 @@ int main(int argc, char **argv) {
     webkit_web_context_set_tls_errors_policy(ctx, WEBKIT_TLS_ERRORS_POLICY_IGNORE);
 
     g_view = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(ctx));
+    g_signal_connect(g_view, "permission-request", G_CALLBACK(on_permission_request), NULL);
+    g_geo_manager = webkit_web_context_get_geolocation_manager(ctx);
+    g_signal_connect(g_geo_manager, "start", G_CALLBACK(on_geolocation_start), NULL);
+    g_signal_connect(g_geo_manager, "stop", G_CALLBACK(on_geolocation_stop), NULL);
+    keyboard_watch_fields(webkit_web_view_get_user_content_manager(g_view));
+    webkit_web_view_set_zoom_level(g_view, 1.25);
     WebKitSettings *s = webkit_web_view_get_settings(g_view);
     webkit_settings_set_enable_javascript(s, TRUE);
     webkit_settings_set_auto_load_images(s, TRUE);
@@ -222,8 +486,11 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(vbox), bar,               FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), prog,              FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), GTK_WIDGET(g_view), TRUE, TRUE, 0);
+    g_keyboard = keyboard_create();
+    gtk_box_pack_end(GTK_BOX(vbox), g_keyboard, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(win), vbox);
     gtk_widget_show_all(win);
+    gtk_widget_hide(g_keyboard);
 
     const char *start_url = (argc > 1 && argv[1][0]) ? argv[1] : "https://www.google.com/";
     gtk_entry_set_text(g_entry, start_url);

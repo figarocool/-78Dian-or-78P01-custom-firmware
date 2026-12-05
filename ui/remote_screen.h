@@ -12,7 +12,7 @@ static int  p_rem_layer = 0;   /* 0 abc, 1 ABC, 2 symbols (reuses p_wkbd) */
 static int  p_rem_key = 11;
 static char p_rem_ebuf[33];
 
-#define P_REM_ROWS 4
+#define P_REM_ROWS 6
 
 static void p_rem_open_edit(int field) {
     p_rem_field = field;
@@ -27,23 +27,29 @@ static void p_rem_activate(int row) {
     else if (row == 1) remote_ftp_toggle();
     else if (row == 2) p_rem_open_edit(0);
     else if (row == 3) p_rem_open_edit(1);
+    else if (row == 4) remote_samba_toggle();
+    else if (row == 5) remote_view_toggle();
 }
 
 static void p_render_remote(int tick) {
     const phone_theme_t *th = &p_themes[p_theme_idx];
-    p_draw_chrome("SERVER SSH & FTP", "CAMBIA", "INDIETRO", tick);
+    p_draw_chrome("SERVER DI RETE", "CAMBIA", "INDIETRO", tick);
 
     const char *labels[P_REM_ROWS] = {
         "SERVER SSH / SCP (PORTA 22)",
         "SERVER FTP (PORTA 21)",
         "USERNAME ACCESSO",
-        "PASSWORD ACCESSO"
+        "PASSWORD ACCESSO",
+        "SAMBA WINDOWS / LINUX (445)",
+        "SCHERMO + COMANDI DAL PC (8080)"
     };
     const char *vals[P_REM_ROWS] = {
         remote_ssh_pid > 0 ? "ATTIVO" : (remote_ssh_en ? "AVVIO..." : "DISATTIVO"),
         remote_ftp_pid > 0 ? "ATTIVO (/MNT/INTERNAL)" : (remote_ftp_en ? "AVVIO..." : "DISATTIVO"),
         remote_user,
-        remote_pass
+        remote_pass,
+        remote_smbd_pid > 0 && remote_nmbd_pid > 0 ? "ATTIVO: MEMORYSTICK + MICROSD" : (remote_samba_en ? "AVVIO..." : "DISATTIVO"),
+        remote_view_pid > 0 ? "ATTIVO: APRI http://IP-CONSOLE:8080" : (remote_view_en ? "AVVIO..." : "DISATTIVO")
     };
     for (int i = 0; i < P_REM_ROWS; i++) {
         int y = 150 + i * 116;
@@ -70,8 +76,9 @@ static void p_render_remote(int tick) {
     draw_text(frame_buf, 40, y,       l1, 2, th->txt_r, th->txt_g, th->txt_b, 255);
     draw_text(frame_buf, 40, y + 48,  l2, 2, th->acc_r, th->acc_g, th->acc_b, 245);
     draw_text(frame_buf, 40, y + 92,  l3, 2, th->acc_r, th->acc_g, th->acc_b, 245);
-    draw_text(frame_buf, 40, y + 150, "CON SSH PUOI GESTIRE LA CONSOLE E", 2, th->txt_r, th->txt_g, th->txt_b, 210);
-    draw_text(frame_buf, 40, y + 186, "TRASFERIRE APP VIA SCP O FTP.", 2, th->txt_r, th->txt_g, th->txt_b, 210);
+    draw_text(frame_buf, 40, y + 150, "SSH: COMANDI E TRASFERIMENTO SCP / FTP", 2, th->txt_r, th->txt_g, th->txt_b, 210);
+    draw_text(frame_buf, 40, y + 186, "VIDEO E CONTROLLER PC: APRI IP:8080", 2, th->txt_r, th->txt_g, th->txt_b, 210);
+    draw_text(frame_buf, 40, y + 230, "SMB: \\\\PSPPHONE O SMB://PSPPHONE", 2, th->txt_r, th->txt_g, th->txt_b, 210);
 }
 
 static void p_remote_touch(int tx, int ty) {

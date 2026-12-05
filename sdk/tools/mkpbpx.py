@@ -26,7 +26,7 @@ def main():
     ap.add_argument("--cover", type=Path, help="PNG background (up to 480x272)")
     ap.add_argument("--preview", type=Path, help="Short MPEG-1 program stream")
     ap.add_argument("--game-menu-chord", action="store_true",
-                    help="Let the native app handle Select + Start")
+                    help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     media = []
@@ -58,15 +58,14 @@ def main():
 
     title_b = args.title.encode("ascii", errors="replace")[:31].ljust(32, b"\x00")
     author_b = args.author.encode("ascii", errors="replace")[:23].ljust(24, b"\x00")
-    extension = struct.pack("<4sI", b"PBC1", 1) if args.game_menu_chord else b""
     hdr = struct.pack("<4sI32s24sII", b"PBPX", 1, title_b, author_b,
-                      72 + len(extension), len(elf_bytes))
+                      72, len(elf_bytes))
     assert len(hdr) == 72
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(hdr + extension + elf_bytes + trailer)
-    print(f"Created {out} ({len(hdr) + len(extension) + len(elf_bytes) + len(trailer)} bytes): title={args.title!r}, elf={len(elf_bytes)} bytes")
+    out.write_bytes(hdr + elf_bytes + trailer)
+    print(f"Created {out} ({len(hdr) + len(elf_bytes) + len(trailer)} bytes): title={args.title!r}, elf={len(elf_bytes)} bytes")
 
 if __name__ == "__main__":
     main()

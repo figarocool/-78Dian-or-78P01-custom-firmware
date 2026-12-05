@@ -64,7 +64,7 @@ static const gs_button_t gs_buttons[] = {
 static const int gs_axis_codes[HW_STICK_AXES] = { GS_ABS_X, GS_ABS_Y, GS_ABS_RX, GS_ABS_RY };
 
 static int gs_pressed(int pin) {
-    return gpio_base && (uint8_t)gpio_read_raw(pin) != idle_gpio[pin];
+    return (gpio_base && (uint8_t)gpio_read_raw(pin) != idle_gpio[pin]) || remote_view_key_down(pin);
 }
 
 typedef struct {
@@ -227,10 +227,12 @@ static int gs_call_pending(char *num, int cap) {
     return 1;
 }
 
-/* Freeze the game and take the screen back. PPSSPP holds DRM master: it is asked
- * (SIGUSR1) to drop it and stop itself; fbdev is then put back on the display. */
-static int gs_freeze(long pid, int drm, int fbfd, int *status) {
-    if (drm) {
+/* PPSSPP and SDL games release DRM master before stopping. Framebuffer games
+ * can stop directly. */
+#define GS_NATIVE_DISPLAY "/tmp/pspphone-native-display"
+
+static int gs_freeze(long pid, int psp_game, int *status) {
+    if (psp_game || sc3(33, (long)GS_NATIVE_DISPLAY, 0, 0) == 0) {
         sc3(37, pid, 10 /* SIGUSR1 */, 0);
         int stopped = 0;
         for (int t = 0; t < 100 && !stopped; t++) {
@@ -239,7 +241,6 @@ static int gs_freeze(long pid, int drm, int fbfd, int *status) {
             else sleep_ms(10);
         }
         if (!stopped) sc3(37, pid, 19 /* SIGSTOP */, 0);
-        fb_take_display(fbfd);
     } else {
         sc3(37, pid, 19 /* SIGSTOP */, 0);
     }
@@ -365,7 +366,27 @@ static int gs_has_savestate(const char *ms, const char *disc_id) {
     return found;
 }
 
+static void gs_write_ppsspp_speed_mode(void) {
+    static const char *const values[PPSSPP_SPEED_STEPS] = {
+        "0\n", "75\n", "90\n", "120\n"
+    };
+    int mode = opt_ppsspp_speed;
+    if (mode < 0 || mode >= PPSSPP_SPEED_STEPS) mode = 0;
+    write_file_str("/tmp/pspphone-ppsspp-speed", values[mode]);
+}
+
+static void gs_write_ppsspp_frameskip_mode(void) {
+    static const char *const values[PPSSPP_FRAMESKIP_STEPS] = {
+        "0\n", "1\n", "2\n", "3\n"
+    };
+    int mode = opt_ppsspp_frameskip;
+    if (mode < 0 || mode >= PPSSPP_FRAMESKIP_STEPS) mode = 0;
+    write_file_str("/tmp/pspphone-ppsspp-frameskip", values[mode]);
+}
+
 static void gs_write_ppsspp_config(const char *ms, int auto_load) {
+    gs_write_ppsspp_speed_mode();
+    gs_write_ppsspp_frameskip_mode();
     char dir[96], path[128];
     str_cat_path(dir, sizeof(dir), ms, "PSP/SYSTEM");
     gs_mkdir_p(dir);
@@ -419,7 +440,8 @@ static void gs_write_ppsspp_config(const char *ms, int auto_load) {
     write_file_str("/tmp/ppsspp-78p01.ini", ini);
 }
 
-static void vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game);
+enum { VSH_RESTART = 1, VSH_SHUTDOWN, VSH_QUIT_GAME };
+static int vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game);
 static void pgm_load_game_meta(const char *path);
 static char pgm_disc_id[16];
 static void kpoc_draw(int fd, uint16_t *fb, unsigned now, const char *msg);
@@ -438,7 +460,8 @@ static void gs_wpa_pause(int pause) {
     if (pid > 1) sc3(37, pid, pause ? 19 /* SIGSTOP */ : 18 /* SIGCONT */, 0);
 }
 
-static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game, int game_menu_chord) {
+static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *content, int psp) {
+    const char *game = psp ? content : (const char *)0;
     mt6592_set_cpu_clk(opt_cpu_game);
     mt6592_set_gpu_clk(opt_gpu_clk);
     if (game) gs_wpa_pause(1);
@@ -461,11 +484,12 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game
     for (int i = 0; msenv[i]; i++) if (msenv[i] == '=' && msenv[i + 1] == '/' && msenv[i + 2] == '/') {
         for (int j = i + 1; msenv[j]; j++) msenv[j] = msenv[j + 1]; break; }
 
+    sc1(10, (long)GS_NATIVE_DISPLAY);
     long pid = sc1(2, 0); /* fork */
     if (pid == 0) {
         const char *ppsspp_argv[] = { exe, "--fullscreen", "--pause-menu-exit",
                                       "--appendconfig=/tmp/ppsspp-78p01.ini", game, (const char *)0 };
-        const char *native_argv[] = { exe, (const char *)0 };
+        const char *native_argv[] = { exe, content, (const char *)0 };
         const char *envp[] = {
             "HOME=/persist",
             "PSPPHONE_KIOSK=1",
@@ -478,6 +502,7 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game
             "SDL_AUDIODRIVER=alsa",
             /* default -> plug -> card 0 device 0 (AFE DL1); see tools/build_firmware.py */
             "ALSA_CONFIG_PATH=/system/share/alsa/pspphone.conf",
+            game ? (const char *)0 : "LD_PRELOAD=/lib/pspphone-native-display.so",
             (const char *)0
         };
         sc3(11, (long)exe, (long)(game ? ppsspp_argv : native_argv), (long)envp); /* execve */
@@ -485,7 +510,6 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game
     }
     if (pid < 0) { launch_msg = "AVVIO GIOCO NON RIUSCITO"; return; }
 
-    int drm = game != (const char *)0; /* PPSSPP draws through DRM, SDK games through fb0 */
     int ufd = game ? gs_pad_create() : -1; /* SDK games read the GPIO themselves */
     for (int i = 0; i < GS_NBUTTONS; i++) gs_state[i] = 0;
     for (int i = 0; i < HW_STICK_AXES; ++i) gs_axes[i] = 128;
@@ -495,7 +519,12 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game
     for (;;) {
         if (sc4(114, pid, (long)&status, 1 /* WNOHANG */, 0) == pid) break;
         if ((++tick & 63) == 0) wdt_disarm_and_kick();
-        if ((tick & 15) == 0) md_poll(now_ms());
+        if ((tick & 15) == 0) {
+            unsigned now = now_ms();
+            md_poll(now);
+            wifi_poll(now);
+            wifi_autoload_poll(now);
+        }
         /* Emergency low-battery auto-save (~4% / <3.48V while not charging):
          * save exact PPSSPP RAM state to disk, sync, and power off cleanly! */
         if ((tick & 255) == 0) {
@@ -510,42 +539,43 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game
                 sc1(36, 0); /* sync */
                 fb_take_display(fbfd);
                 hw_set_backlight_level(hw_bls_level);
-                kpoc_draw(fbfd, fb, now_ms(), "BATTERIA AL MINIMO - PARTITA SALVATA!");
+                kpoc_draw(fbfd, fb, now_ms(), "BATTERIA AL MINIMO - SPEGNIMENTO");
                 sleep_ms(2500);
                 kpoc_power_off();
             }
         }
         int home = gs_pressed(GS_PIN_HOME);
-        int vsh = !game_menu_chord && gs_pressed(PSP_PIN_SELECT) && gs_pressed(PSP_PIN_START);
+        int vsh = gs_pressed(PSP_PIN_SELECT) && gs_pressed(PSP_PIN_START);
         int call = (tick & 15) == 0 && gs_call_pending(num, sizeof(num));
-        if (vsh && !vsh_prev) {
+        if (call || (home && !home_prev) || (vsh && !vsh_prev)) {
             gs_pad_sync(ufd, 1);
-            if (!gs_freeze(pid, drm, fbfd, &status)) break;
+            if (!gs_freeze(pid, game != (const char *)0, &status)) break;
             const uint16_t *bg = (const uint16_t *)0;
-            if (!drm && fb) { for (int i = 0; i < PW * PH; i++) shot[i] = fb[i]; bg = shot; }
-            vsh_menu_run(fbfd, fb, bg, 1);
-            if (bg) for (int i = 0; i < PW * PH; i++) fb[i] = shot[i];
-            gs_resume(pid);
-            vsh = 1;
-        } else if ((home && !home_prev) || call) {
-            gs_pad_sync(ufd, 1);
-            if (!gs_freeze(pid, drm, fbfd, &status)) break; /* game exited meanwhile */
-            /* SDK games draw in fb0: keep their frame behind the dialog. */
-            const uint16_t *bg = (const uint16_t *)0;
-            if (!drm && fb) { for (int i = 0; i < PW * PH; i++) shot[i] = fb[i]; bg = shot; }
-            int quit = call ? gs_call_flow(fbfd, fb, bg, num)
-                            : gs_dialog(fbfd, fb, bg, "VUOI USCIRE DAL GIOCO?",
-                                        game ? "SALVA STATO AUTOMATICAMENTE PRIMA DI USCIRE" : (const char *)0,
-                                        game ? "SALVA E ESCI" : "SI", "CONTINUA", 1) == 0;
-            if (quit) {
-                if (game && !call) {
-                    /* Resume briefly to let PPSSPP write slot 0 savestate, then exit cleanly! */
-                    gs_resume(pid);
-                    sleep_ms(80);
-                    gs_trigger_savestate(ufd);
-                }
+            if (!game && fb) {
+                for (int i = 0; i < PW * PH; i++) shot[i] = fb[i];
+                bg = shot;
+            }
+            fb_take_display(fbfd);
+            int power_action = 0;
+            int quit = 0;
+            if (call) {
+                quit = gs_call_flow(fbfd, fb, bg, num);
+            } else if (home && !home_prev) {
+                quit = gs_dialog(fbfd, fb, bg, "VUOI USCIRE DAL GIOCO?",
+                                 (const char *)0, "SI", "NO", 1) == 0;
+            } else {
+                power_action = vsh_menu_run(fbfd, fb, bg, 1);
+            }
+            if ((power_action == VSH_RESTART || power_action == VSH_SHUTDOWN) && game) {
+                gs_resume(pid);
+                sleep_ms(80); /* wait for SDL and input to resume */
+                gs_trigger_savestate(ufd);
+            }
+            if (quit || power_action) {
                 gs_end(pid, &status);
                 sc1(36, 0); /* sync */
+                if (power_action == VSH_RESTART) do_reboot();
+                if (power_action == VSH_SHUTDOWN) kpoc_power_off();
                 break;
             }
             if (bg) for (int i = 0; i < PW * PH; i++) fb[i] = shot[i];
@@ -560,7 +590,7 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *game
     gs_pad_destroy(ufd);
     if (game) gs_wpa_pause(0);
     mt6592_set_cpu_clk(opt_cpu_xmb);
-    launch_msg = "";
+    launch_msg = !psp && content && status == (1 << 8) ? "IMPOSSIBILE AVVIARE IL GIOCO PS1" : "";
 }
 
 #endif

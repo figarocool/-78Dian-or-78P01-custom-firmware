@@ -49,7 +49,7 @@ in verticale) e l'emulatore **PPSSPP** integrato.
 | Audio (driver ALSA ricostruito dallo stock) | provato in QEMU in simulazione; da verificare sul telefono |
 | Ricarica a telefono spento (KPOC), spegnimento, riavvio | provati in QEMU con PMIC simulato |
 | Chiamata in arrivo durante il gioco | interfaccia pronta; manca il modem |
-| Modem (chiamate, SMS) | firmware MD1 caricato e verificato in memoria; avvio della radio non ancora fatto |
+| Modem (chiamate, SMS) | interfaccia e controllo AT presenti; funzionamento radio da verificare sul telefono |
 | Wi-Fi | driver MediaTek portato a 6.18 (`drivers/mt6592-wlan-618`); da verificare |
 | Microfono, auricolare, rilevamento cuffie | non fatti |
 
@@ -106,6 +106,37 @@ LK stock ──ATAG (cmdline, boot mode)──► Linux 6.18.37 (zImage + DTB ac
   HOME e chiamate.
 - Immagine PSP ruotata dalla GPU per il pannello verticale; tasti touch,
   menu di pausa e salvataggi gestiti dal firmware.
+
+### Player video
+
+Apri i video dalla categoria **Video** della XMB o dal gestore file.
+Il player usa FFmpeg per aprire AVI (incluso DivX 3) e MKV, oltre a MP4, MOV,
+WebM, MPEG, VOB, TS, WMV, FLV, 3GP e altri contenitori. Ho verificato la
+decodifica ARM di un AVI DivX 3 e di un MKV H.264. La decodifica è software:
+la Mali-450 non è usata come decoder video; risoluzioni e codec pesanti possono
+quindi andare a scatti. La compilazione del firmware installa
+`ffmpeg-dev` nel sysroot ARMv7 e copia le librerie necessarie in `/system`.
+
+Quando riapri un video, puoi riprenderlo o ricominciare. I file locali con
+ricerca temporale salvano la posizione ogni 5 secondi, all’uscita e quando
+il firmware rileva la batteria al minimo. Dopo uno spegnimento improvviso
+si riparte dall’ultimo punto scritto. A fine visione la posizione viene
+rimossa. I filmati di anteprima degli homebrew usano il lettore MPEG-1.
+
+### Player audio
+
+Il player in **Musica** usa i decoder FFmpeg inclusi in `/system` per MP3,
+WAV/PCM, FLAC, Ogg Vorbis, Opus, AAC/M4A, ALAC, WMA, AIFF, APE, WavPack,
+TTA, AC-3, DTS, AMR e altri codec audio disponibili nel firmware. Per i file
+MIDI standard (`.mid`, `.midi`, `.kar` e `.rmi`) usa FluidSynth e la soundfont
+General MIDI TimGM. I formati MIDI standard 0 e 1 sono supportati; il MIDI
+tipo 2 non è supportato da FluidSynth.
+
+### PlayStation 1
+
+La XMB elenca i giochi PS1 insieme a quelli PSP in **Gioco → Memory Stick**
+o **Gioco → Scheda microSD**. Copia le immagini in `PSP/GAME/`; vengono
+riconosciuti anche i giochi già copiati in `PS1/`. Vedi [formati, comandi e salvataggi](games/ps1/README.md).
 
 ### Audio (`drivers/audio-reverse/MT6592_78P01_AUDIO.md`)
 Sequenze ricostruite dal kernel 3.4.39 stock e da `libaudio.primary.default.so`
@@ -184,6 +215,41 @@ Dall'avvio il telefono espone un unico gadget USB composito **78P01 PSP Phone**
 - **CD `PSPDIAG`** con il report di *Diagnostica USB*.
 
 La rete USB (ECM) è disattivata finché il gadget composito occupa il controller.
+
+## Controllo remoto Wi-Fi
+
+Da **Impostazioni → Rete** attiva **Schermo + comandi PC**. Dal PC sulla
+stessa rete apri `http://IP-DELLA-CONSOLE:8080`: la pagina mostra lo schermo
+live, invia i clic del mouse come tocchi sul display e offre i comandi PSP da
+mouse o tastiera. Puoi navigare XMB e modalità telefono; durante i giochi usa
+croce e tasti virtuali. Dalla rubrica remota si possono inserire contatti e
+avviare la procedura di chiamata; la chiamata cellulare effettiva dipende dal
+modem, che resta da verificare sul dispositivo. Il servizio resta disattivato
+finché non lo abiliti nelle impostazioni.
+
+## Arresto della carica al 100%
+
+Quando il livello letto dal firmware raggiunge il 100%, disabilita sia il bit
+CE del FAN5405 sia il pin hardware GPIO19; riattiva la carica quando il livello
+scende al 96%. La schermata Ricarica mostra lo stato del blocco. Il nuovo
+percorso è incluso nelle immagini appena generate, ma va ancora verificato
+leggendo corrente e registri sul telefono collegato al caricatore.
+
+## Mappe offline e sicurezza
+
+Il navigatore Navit usa mappe OSM `.bin` esterne al firmware. Scarica le regioni
+italiane con `python3 tools/download_navit_maps.py "$HOME/Scaricati/PSPPhone-MAPS"`
+e copia i file nella cartella `MAPS` della memoria interna o della microSD; i
+passi sono in [ui/maps/README.md](ui/maps/README.md). Il bundle completo Italia
+non è incluso nelle immagini firmware.
+
+Da Impostazioni → SIM/GPRS → **Sicurezza / Antifurto** si configura il PIN di
+accesso, il blocco all'avvio, il numero fidato e l'avviso al cambio SIM. Se la
+SIM ha il proprio numero leggibile via `AT+CNUM`, l'avviso lo include; alcuni
+operatori non lo memorizzano sulla SIM. L'avviso include l'IMSI e prova a
+mandare la posizione GPS con un secondo SMS quando il fix arriva. Il PIN
+protegge l'interfaccia del firmware: non cifra la memoria e non è una protezione
+contro chi può riflashare o avviare un sistema diverso sul dispositivo.
 
 ## Test
 

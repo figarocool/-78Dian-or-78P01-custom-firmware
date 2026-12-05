@@ -9,9 +9,9 @@
 #ifndef VSH_MENU_H
 #define VSH_MENU_H
 
-#define VSH_ROWS 8
+#define VSH_ROWS 11
 
-static void vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game) {
+static int vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game) {
     int sel = in_game ? 1 : 0;
     static const int pins[] = { 114, 82, 83, 81, 167, 92, PSP_PIN_SELECT, GS_PIN_HOME };
     uint8_t prev[8];
@@ -29,7 +29,7 @@ static void vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game
         }
 
         int bw = (w < 680) ? (w - 40) : 620;
-        int bh = 420;
+        int bh = 540;
         int bx = (w - bw) / 2;
         int by = (h - bh) / 2;
 
@@ -56,9 +56,12 @@ static void vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game
             "CPU CLOCK GAME",
             "GPU CLOCK MALI450",
             "MOSTRA FPS IN GIOCO",
+            "VELOCITA GIOCO PPSSPP",
+            "FRAMESKIP PPSSPP",
             "LUMINOSITA SCHERMO",
             "RIAVVIA CONSOLE",
             "SPEGNI CONSOLE",
+            "ESCI DAL GIOCO",
             "CHIUDI VSH MENU"
         };
         char bls_s[16];
@@ -69,9 +72,12 @@ static void vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game
             cpu_clk_str[opt_cpu_game % CPU_CLK_STEPS],
             gpu_clk_str[opt_gpu_clk % GPU_CLK_STEPS],
             fps_mode_str[opt_fps_mode % 3],
+            ppsspp_speed_str[opt_ppsspp_speed % PPSSPP_SPEED_STEPS],
+            ppsspp_frameskip_str[opt_ppsspp_frameskip % PPSSPP_FRAMESKIP_STEPS],
             bls_s,
             "PREMI X",
             "PREMI X",
+            in_game ? "PREMI X" : "SOLO IN GIOCO",
             "O / SELECT"
         };
 
@@ -125,19 +131,32 @@ static void vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game
                 opt_fps_mode = (opt_fps_mode + 3 + dir) % 3;
                 cfg_save(); audio_play_xmb_click();
             } else if (sel == 4) {
+                opt_ppsspp_speed = (opt_ppsspp_speed + PPSSPP_SPEED_STEPS + dir) % PPSSPP_SPEED_STEPS;
+                gs_write_ppsspp_speed_mode();
+                cfg_save(); audio_play_xmb_click();
+            } else if (sel == 5) {
+                opt_ppsspp_frameskip = (opt_ppsspp_frameskip + PPSSPP_FRAMESKIP_STEPS + dir) % PPSSPP_FRAMESKIP_STEPS;
+                gs_write_ppsspp_frameskip_mode();
+                cfg_save(); audio_play_xmb_click();
+            } else if (sel == 6) {
                 hw_set_backlight_level((hw_bls_level + 5 + dir) % 5);
                 cfg_save(); audio_play_xmb_click();
-            } else if (sel == 5 && hit == 167) {
+            } else if (sel == 7 && hit == 167) {
+                if (in_game) return VSH_RESTART;
                 sc1(36, 0);
                 sc4(88, 0xfee1dead, 672274793, 0x01234567, 0);
-            } else if (sel == 6 && hit == 167) {
+            } else if (sel == 8 && hit == 167) {
+                if (in_game) return VSH_SHUTDOWN;
                 sc1(36, 0);
                 sc4(88, 0xfee1dead, 672274793, 0x4321fedc /* POWER_OFF */, 0);
-            } else if (sel == 7 && hit == 167) {
+            } else if (sel == 9 && hit == 167 && in_game) {
+                return VSH_QUIT_GAME;
+            } else if (sel == 10 && hit == 167) {
                 audio_play_xmb_back(); break;
             }
         }
     }
+    return 0;
 }
 
 #endif

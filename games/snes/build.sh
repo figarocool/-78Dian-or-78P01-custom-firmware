@@ -21,4 +21,4 @@ make -s -C "$source_dir" -j "$(nproc)" platform=unix STATIC_LINKING=1 \
     -I "$sdl/include/SDL2" -I "$root/ui" -I "$source_dir/libretro-common/include" \
     -I "$PWD" ../common/libretro_frontend.c "$out/libsnes9x.a" -L "$sdl/lib" -lSDL2 -lm -Wl,-rpath,/system/lib -o "$out/snes"
 python3 "$root/sdk/tools/mkpbpx.py" "$out/snes" "$out/SNES.PBPX" \
-    --title SNES --author "Snes9x team" --game-menu-chord
+    --title SNES --author "Snes9x team"

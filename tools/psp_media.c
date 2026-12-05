@@ -298,12 +298,56 @@ static int has_ext_ci(const char *s, const char *ext) {
     return strcasecmp(s + ls - le, ext) == 0;
 }
 
+static int media_natural_cmp(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+            unsigned long av = 0, bv = 0;
+            while (*a == '0') ++a; while (*b == '0') ++b;
+            while (*a >= '0' && *a <= '9') av = av * 10 + (unsigned)(*a++ - '0');
+            while (*b >= '0' && *b <= '9') bv = bv * 10 + (unsigned)(*b++ - '0');
+            if (av != bv) return av < bv ? -1 : 1;
+            continue;
+        }
+        int ac = (unsigned char)*a++, bc = (unsigned char)*b++;
+        if (ac >= 'A' && ac <= 'Z') ac += 32;
+        if (bc >= 'A' && bc <= 'Z') bc += 32;
+        if (ac != bc) return ac < bc ? -1 : 1;
+    }
+    return *a ? 1 : (*b ? -1 : 0);
+}
+
+static unsigned char *media_album_cover;
+static int media_cover_w, media_cover_h;
+static void media_load_album_cover(const char *dir) {
+    if (media_album_cover) { stbi_image_free(media_album_cover); media_album_cover = NULL; }
+    static const char *const names[] = { "cover.jpg", "Cover.jpg", "folder.jpg", "front.jpg", "cover.png" };
+    char path[640];
+    for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        media_album_cover = stbi_load(path, &media_cover_w, &media_cover_h, NULL, 3);
+        if (media_album_cover && media_cover_w > 0 && media_cover_h > 0) return;
+        if (media_album_cover) stbi_image_free(media_album_cover);
+        media_album_cover = NULL;
+    }
+}
+
+static void media_draw_album_cover(void) {
+    if (!media_album_cover || media_cover_w <= 0 || media_cover_h <= 0) return;
+    const int size=150, x0=LW-220, y0=95;
+    fill_rect(x0-3,y0-3,size+6,size+6,220,230,240,220);
+    for(int y=0;y<size;y++) for(int x=0;x<size;x++) {
+        const unsigned char *p=media_album_cover+((size_t)(y*media_cover_h/size)*media_cover_w+x*media_cover_w/size)*3;
+        frame_buf[(y0+y)*LW+x0+x]=rgb565(p[0],p[1],p[2]);
+    }
+}
+
 static int run_music_player(const char *start_path) {
     /* Build playlist from parent directory */
     char dir[512];
     strncpy(dir, start_path, sizeof(dir) - 1); dir[sizeof(dir) - 1] = 0;
     char *sl = strrchr(dir, '/');
     if (sl) *sl = 0; else strcpy(dir, ".");
+    media_load_album_cover(dir);
 
     char playlist[64][512];
     int pl_cnt = 0, cur_idx = 0;
@@ -320,6 +364,17 @@ static int run_music_player(const char *start_path) {
         }
         closedir(d);
     }
+    for (int i = 1; i < pl_cnt; ++i) {
+        char item[512]; snprintf(item, sizeof(item), "%s", playlist[i]);
+        int j = i;
+        while (j > 0 && media_natural_cmp(strrchr(playlist[j-1], '/') ? strrchr(playlist[j-1], '/') + 1 : playlist[j-1],
+                                          strrchr(item, '/') ? strrchr(item, '/') + 1 : item) > 0) {
+            snprintf(playlist[j], sizeof(playlist[j]), "%s", playlist[j-1]); --j;
+        }
+        snprintf(playlist[j], sizeof(playlist[j]), "%s", item);
+    }
+    cur_idx = 0;
+    for (int i = 0; i < pl_cnt; ++i) if (!strcmp(playlist[i], start_path)) { cur_idx = i; break; }
     if (pl_cnt == 0) { strncpy(playlist[0], start_path, 511); pl_cnt = 1; cur_idx = 0; }
 
     int paused = 0, repeat_mode = 2; /* 0=OFF, 1=UNO, 2=TUTTI */
@@ -549,6 +604,7 @@ reload_track:
             draw_text(LW - 420, bar_y + 24, rinfo, 2, 165, 235, 255, 235);
 
             /* Official PSP Floating Control Bar */
+            media_draw_album_cover();
             if (osd_show) {
                 fill_rect(40, 588, LW - 80, 88, 12, 22, 44, 215);
                 draw_border(40, 588, LW - 80, 88, 2, 110, 200, 255, 225);
@@ -567,6 +623,7 @@ reload_track:
         }
     }
     if (file_buf) free(file_buf);
+    if (media_album_cover) { stbi_image_free(media_album_cover); media_album_cover = NULL; }
     if (alsa_fd >= 0) { close(alsa_fd); alsa_fd = -1; }
     return 0;
 }
@@ -868,6 +925,13 @@ static int run_photo_viewer(const char *path) {
     return 0;
 }
 
+#ifdef PSP_VIDEO_FFMPEG
+#include "psp_video_av.h"
+#endif
+#ifdef PSP_AUDIO_FFMPEG
+#include "psp_audio_av.h"
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 3) return 1;
     fb_fd = open("/dev/fb0", O_RDWR);
@@ -876,8 +940,22 @@ int main(int argc, char **argv) {
     if (fb_mem == MAP_FAILED) { fb_mem = NULL; close(fb_fd); return 1; }
     gpio_init();
     int rc = 0;
-    if (strcmp(argv[1], "--music") == 0) rc = run_music_player(argv[2]);
-    else if (strcmp(argv[1], "--video") == 0) rc = run_video_player(argv[2], 0);
+    if (strcmp(argv[1], "--music") == 0) {
+#ifdef PSP_AUDIO_FFMPEG
+        /* Keep the established MP3 visualizer/EQ controls; route WAV and all
+         * additional formats through the general decoder and MIDI synth. */
+        rc = has_ext_ci(argv[2], ".mp3") ? run_music_player(argv[2]) : run_av_music_player(argv[2]);
+#else
+        rc = run_music_player(argv[2]);
+#endif
+    }
+    else if (strcmp(argv[1], "--video") == 0) {
+#ifdef PSP_VIDEO_FFMPEG
+        rc = run_av_video(argv[2]);
+#else
+        rc = run_video_player(argv[2], 0);
+#endif
+    }
     else if (strcmp(argv[1], "--preview") == 0) rc = run_video_player(argv[2], 1);
     else if (strcmp(argv[1], "--photo") == 0) rc = run_photo_viewer(argv[2]);
     munmap(fb_mem, PW * PH * 2);

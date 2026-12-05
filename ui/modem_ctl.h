@@ -45,6 +45,7 @@ static char md_operator[32] = "";
 static char md_imei[24] = "";
 static char md_imsi[2][20] = { "", "" };
 static int  md_expect_cimi = -1;
+static int  md_imsi_changed_event = -1;
 static int  md_in_call = 0;
 static int  md_ringing = 0;
 static int  md_call_answered = 0;
@@ -64,6 +65,17 @@ static int  md_rx_len = 0;
 static int  md_init_step = 0;
 static int  md_cpin_sim = -1;
 static unsigned md_next_poll_ms = 0;
+/* Asynchronous SMS send state. The modem parser owns the AT channel, so the
+ * alert sender is advanced from md_process_line/md_poll rather than blocking
+ * PID 1 while the modem prompts for the message body. */
+static int md_sms_state;
+static unsigned md_sms_deadline_ms;
+static char md_sms_number[32];
+static char md_sms_body[161];
+static char md_sms_status[24] = "PRONTO";
+static int md_cnum_query;
+static unsigned md_cnum_deadline_ms;
+static char md_cnum_number[32];
 
 static void md_strcpy(char *d, const char *s, int cap) {
     int i = 0;
@@ -93,6 +105,45 @@ static int md_send_at(const char *cmd) {
     if (cmd[n]) return 0;
     line[n++] = '\r';
     return sc3(4, md_tty_fd, (long)line, n) == n;
+}
+
+static int md_sms_send(const char *number, const char *body, unsigned now) {
+    int n = 0, b = 0;
+    if (md_sms_state || !number || !body || md_tty_fd < 0 || md_init_step < 23 ||
+        md_in_call || md_ringing || md_sim_state[md_active_sim] != SIM_ST_READY)
+        return 0;
+    if (number[0] == '+') n++;
+    for (int i = n; number[i]; ++i) {
+        if (number[i] < '0' || number[i] > '9' || i >= (int)sizeof(md_sms_number) - 1) return 0;
+        n++;
+    }
+    if (n < 5 || n >= (int)sizeof(md_sms_number)) return 0;
+    for (; body[b]; ++b)
+        if (b >= 150 || (unsigned char)body[b] < 32 || (unsigned char)body[b] > 126) return 0;
+    if (!b) return 0;
+    md_strcpy(md_sms_number, number, sizeof(md_sms_number));
+    md_strcpy(md_sms_body, body, sizeof(md_sms_body));
+    if (!md_send_at("AT+CMGF=1")) return 0;
+    md_sms_state = 1;
+    md_sms_deadline_ms = now + 8000u;
+    md_strcpy(md_sms_status, "INVIO SMS...", sizeof(md_sms_status));
+    return 1;
+}
+
+static int md_cnum_request(unsigned now) {
+    if (md_cnum_query || md_sms_state || md_tty_fd < 0 || md_init_step < 23 ||
+        md_sim_state[md_active_sim] != SIM_ST_READY) return 0;
+    md_cnum_number[0] = 0;
+    if (!md_send_at("AT+CNUM")) return 0;
+    md_cnum_query = 1;
+    md_cnum_deadline_ms = now + 8000u;
+    return 1;
+}
+
+static void md_sms_finish(const char *status) {
+    md_sms_state = 0;
+    md_sms_deadline_ms = 0;
+    md_strcpy(md_sms_status, status, sizeof(md_sms_status));
 }
 
 static void md_query_sim(void) {
@@ -276,7 +327,46 @@ static void md_hangup(void) {
 
 static void md_process_line(const char *line) {
     if (!line[0]) return;
-    if (md_starts(line, "+CPIN:")) {
+    if (md_cnum_query && md_starts(line, "+CNUM:")) {
+        const char *p = line;
+        while (*p && *p != ',') ++p;
+        while (*p && *p != '"') ++p;
+        if (*p == '"') {
+            ++p;
+            int i = 0;
+            while (*p && *p != '"' && i < (int)sizeof(md_cnum_number) - 1) {
+                if ((*p >= '0' && *p <= '9') || (*p == '+' && i == 0)) md_cnum_number[i++] = *p;
+                ++p;
+            }
+            md_cnum_number[i] = 0;
+        }
+    } else if (md_cnum_query && md_starts(line, "OK")) {
+        md_cnum_query = 2;
+        md_cnum_deadline_ms = 0;
+    } else if (md_cnum_query && md_starts(line, "ERROR")) {
+        md_cnum_query = 2;
+        md_cnum_deadline_ms = 0;
+    } else if (md_sms_state && (md_starts(line, "ERROR") || md_starts(line, "+CMS ERROR:"))) {
+        md_sms_finish("ERRORE SMS");
+    } else if (md_sms_state == 1 && md_starts(line, "OK")) {
+        char cmd[64];
+        int i = 0;
+        const char *p = "AT+CMGS=\"";
+        while (*p && i < (int)sizeof(cmd) - 1) cmd[i++] = *p++;
+        p = md_sms_number;
+        while (*p && i < (int)sizeof(cmd) - 2) cmd[i++] = *p++;
+        if (i < (int)sizeof(cmd) - 2) cmd[i++] = '"';
+        cmd[i] = 0;
+        if (md_send_at(cmd)) { md_sms_state = 2; md_sms_deadline_ms = now_ms() + 12000u; }
+        else md_sms_finish("ERRORE SMS");
+    } else if (md_sms_state == 3 && md_starts(line, "+CMGS:")) {
+        md_sms_state = 4;
+        md_sms_deadline_ms = now_ms() + 12000u;
+    } else if (md_sms_state == 4 && md_starts(line, "OK")) {
+        md_sms_finish("SMS INVIATO");
+    } else if (md_sms_state) {
+        /* Don't let an in-flight CMGS transaction consume SIM/network lines. */
+    } else if (md_starts(line, "+CPIN:")) {
         int s = md_cpin_sim >= 0 ? md_cpin_sim : md_active_sim;
         md_cpin_sim = -1;
         if (md_contains(line, "READY")) {
@@ -388,7 +478,10 @@ static void md_process_line(const char *line) {
         while (line[d] >= '0' && line[d] <= '9') d++;
         if (d >= 14 && d <= 16) {
             if (md_expect_cimi >= 0 && md_expect_cimi <= 1) {
-                md_strcpy(md_imsi[md_expect_cimi], line, sizeof(md_imsi[0]));
+                int slot = md_expect_cimi;
+                if (md_imsi[slot][0] && !md_starts(md_imsi[slot], line))
+                    md_imsi_changed_event = slot;
+                md_strcpy(md_imsi[slot], line, sizeof(md_imsi[0]));
                 md_expect_cimi = -1;
             } else {
                 md_strcpy(md_imei, line, sizeof(md_imei));
@@ -466,6 +559,18 @@ static void md_poll(unsigned now) {
     if (n > 0) {
         for (long i = 0; i < n; i++) {
             char c = rbuf[i];
+            if (md_sms_state == 2 && c == '>') {
+                char msg[164];
+                int k = 0;
+                while (md_sms_body[k] && k < 150) { msg[k] = md_sms_body[k]; ++k; }
+                msg[k++] = 26; /* Ctrl-Z submits the SMS body. */
+                if (sc3(4, md_tty_fd, (long)msg, k) == k) {
+                    md_sms_state = 3;
+                    md_sms_deadline_ms = now + 30000u;
+                } else md_sms_finish("ERRORE SMS");
+                md_rx_len = 0;
+                continue;
+            }
             if (c == '\r' || c == '\n') {
                 if (md_rx_len > 0) {
                     md_rx_line[md_rx_len] = 0;
@@ -477,6 +582,13 @@ static void md_poll(unsigned now) {
             }
         }
     }
+
+    if (md_cnum_query == 1 && (int)(now - md_cnum_deadline_ms) >= 0) {
+        md_cnum_query = 2;
+        md_cnum_deadline_ms = 0;
+    }
+    if (md_sms_state && (int)(now - md_sms_deadline_ms) >= 0)
+        md_sms_finish("TIMEOUT SMS");
 
     /* Exact stock Android RIL init sequence captured from live 78P01 on vodafone IT EDGE */
     md_next_poll_ms = now + 800u;
@@ -550,13 +662,17 @@ static void md_poll(unsigned now) {
             md_next_poll_ms = now + 150u;
             return;
         }
+        if (md_sms_state || md_cnum_query == 1) {
+            md_next_poll_ms = now + 250u;
+            return;
+        }
         if (next_at_ms && (int)(now - next_at_ms) < 0) {
             md_next_poll_ms = now + 250u;
             return;
         }
         md_cpin_sim = -1;
         md_expect_cimi = -1;
-        unsigned phase = poll_phase++ % 4;
+        unsigned phase = poll_phase++ % 5;
         if (md_gprs_on && md_gprs_step == 1) {
             md_gprs_step = 2;
             md_send_at("AT+CGACT=1,1");
@@ -564,7 +680,7 @@ static void md_poll(unsigned now) {
             md_send_at("AT+CGPADDR=1");
         } else if (phase == 0 || phase == 2) md_send_at("AT+CSQ");
         else if (phase == 1) md_send_at("AT+COPS?");
-        else if (!md_imsi[md_active_sim][0] && md_sim_state[md_active_sim] == SIM_ST_READY) {
+        else if (phase == 3 && md_sim_state[md_active_sim] == SIM_ST_READY) {
             md_expect_cimi = md_active_sim;
             md_send_at("AT+CIMI");
         } else {

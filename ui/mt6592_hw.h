@@ -150,7 +150,10 @@ static void hw_poll_battery(void) {
     int ocv_mv = battery_sample_mv;
     int screen_on = (hw_bls_cur_duty < 0 || hw_bls_cur_duty > 150);
     if (chg_state == 2) {
-        ocv_mv = 4180;
+        /* Use the live cell voltage while the charger reports termination.
+         * A fixed 4.18 V estimate kept the gauge pinned at 100% forever and
+         * prevented the FAN5405 from restarting after normal battery drain. */
+        ocv_mv = battery_sample_mv + (screen_on ? 40 : 15);
     } else if (chg_state == 1) {
         int isense_mv = hw_read_battery_adc(6, 0x0716, 7200);
         int i_tot_ma = (isense_mv > battery_sample_mv)
@@ -173,15 +176,18 @@ static void hw_poll_battery(void) {
     } else if (chg_state == 1) {
         if (est > hw_bat_pct) hw_bat_pct += 1;
     } else if (chg_state == 2) {
-        if (hw_bat_pct < 100) hw_bat_pct += 1;
+        if (est > hw_bat_pct && hw_bat_pct < 100) hw_bat_pct += 1;
+        else if (est + 1 < hw_bat_pct) hw_bat_pct -= 1;
     } else {
         if (est < hw_bat_pct) hw_bat_pct -= 1;
     }
+    if (hw_bat_pct >= 100) chg_full_latch = 1;
+    else if (hw_bat_pct <= 96) chg_full_latch = 0;
     /* Stock MT6322 Red Charging LED on ISINK1 (verified from live Android dump:
      * 0x0338=0x0F00, 0x0352=0x0004, 0x0356=0x0002) */
     if (pwrap_mmio) {
         static int last_chg_led = -1;
-        int want = (chg_state == 1) ? 1 : 0;
+        int want = (chg_state == 1 && !chg_full_latch) ? 1 : 0;
         if (want != last_chg_led) {
             last_chg_led = want;
             if (want) {

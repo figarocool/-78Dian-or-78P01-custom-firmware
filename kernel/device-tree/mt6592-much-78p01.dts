@@ -145,7 +145,7 @@
 		clock-frequency = <100000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	i2c2: i2c@11009000 {
@@ -159,7 +159,7 @@
 		clock-frequency = <100000>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	msdc_clk: dummy200m {
