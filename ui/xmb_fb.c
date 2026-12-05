@@ -2604,6 +2604,14 @@ static void fan5405_keep_charging(unsigned now) {
     static unsigned last_measure;
     static int last_full_latch = -1;
     if (!last_measure || now - last_measure >= 3000) { last_measure = now ? now : 1; charge_measure(); }
+    /* FAN5405 status 2 means charge complete. The battery gauge is rounded,
+     * so keep charging inhibited after 100% until it has fallen to 96%; this
+     * prevents repeated start/stop cycles around the displayed 100% value. */
+    if (chg_full_latch) {
+        if (hw_bat_pct >= 0 && hw_bat_pct <= 96) chg_full_latch = 0;
+    } else if (chg_state == 2 || hw_bat_pct >= 100) {
+        chg_full_latch = 1;
+    }
     if (last_full_latch != chg_full_latch) { last_full_latch = chg_full_latch; chg_reapply = 1; }
     int pc = usb_host_configured();
     if (pc != chg_last_pc) chg_reapply = 1;      /* plugged into PC <-> wall charger */
