@@ -40,6 +40,51 @@ def pad(data, align=2048):
     rem = len(data) % align
     return data if rem == 0 else data + b"\x00" * (align - rem)
 
+def rebuild_appended_dtb():
+    """Compile the 78P01 DTB and replace the stale appended DTB in zImage-dtb.
+
+    The kernel build tree's zImage-dtb can predate edits to our out-of-tree DTS.
+    Rebuild it on every firmware build so enabled I2C controllers and other
+    board changes actually reach BOOTIMG.
+    """
+    kernel_src = os.path.join(ROOT, "kernel/src-6.18")
+    kernel_out = os.path.join(ROOT, "kernel/build-6.18")
+    dts = os.path.join(ROOT, "kernel/device-tree/mt6592-much-78p01.dts")
+    dtb = os.path.join(kernel_out, "mt6592-much-78p01.dtb")
+    zimage_dtb = os.path.join(kernel_out, "zImage-dtb")
+    dtc = os.path.join(kernel_out, "scripts/dtc/dtc")
+    if not all(os.path.isfile(p) for p in (dts, dtb, zimage_dtb, dtc)):
+        raise ValueError("Kernel zImage-dtb, dtc o DTS 78P01 mancante")
+
+    with tempfile.TemporaryDirectory(prefix="78p01-dtb-") as temp:
+        preprocessed = os.path.join(temp, "mt6592-much-78p01.pp.dts")
+        with open(preprocessed, "wb") as out:
+            subprocess.run([
+                "cpp", "-nostdinc",
+                "-I" + os.path.join(kernel_src, "include"),
+                "-I" + os.path.join(kernel_src, "arch/arm/boot/dts"),
+                "-I" + os.path.join(kernel_src, "arch/arm/boot/dts/mediatek"),
+                "-I" + os.path.join(kernel_src, "arch/arm/boot/dts/include"),
+                "-undef", "-D__DTS__", "-x", "assembler-with-cpp", dts,
+            ], stdout=out, check=True)
+        subprocess.run([dtc, "-I", "dts", "-O", "dtb", "-o", dtb, preprocessed], check=True)
+
+    with open(zimage_dtb, "rb") as f:
+        image = f.read()
+    marker = b"\xd0\x0d\xfe\xed"
+    offset = image.rfind(marker)
+    if offset <= 0 or len(image) - offset < 8:
+        raise ValueError("DTB appeso a zImage-dtb non trovato")
+    old_size = struct.unpack_from(">I", image, offset + 4)[0]
+    if old_size < 40 or offset + old_size > len(image) or image[offset + old_size:].strip(b"\0"):
+        raise ValueError("DTB appeso a zImage-dtb non valido")
+    with open(dtb, "rb") as f:
+        new_dtb = f.read()
+    with open(zimage_dtb, "wb") as f:
+        f.write(image[:offset])
+        f.write(new_dtb)
+    print(f"Rebuilt 78P01 DTB ({len(new_dtb)} bytes); I2C1/I2C2 enabled")
+
 def stock_md1_layout(lk):
     # The 78P01 LK DFO table stores a 32-byte name and a little-endian u32.
     entry = struct.Struct("<32sI")
@@ -930,6 +975,7 @@ def main():
     ramdisk_gz = gzip.compress(cpio, compresslevel=9)
     ramdisk_mtk = mtk_hdr("ROOTFS", len(ramdisk_gz)) + ramdisk_gz
 
+    rebuild_appended_dtb()
     with open(os.path.join(ROOT, "kernel/build-6.18/zImage-dtb"), "rb") as f:
         zimg = f.read()
     kernel_mtk = mtk_hdr("KERNEL", len(zimg)) + zimg

@@ -177,7 +177,9 @@ ffmpeg, genisoimage, `mkfs.ext4`.
         LD=/usr/bin/ld.lld-15 HOSTLD=/usr/bin/ld.lld-15 olddefconfig zImage
    ```
    DTB: `cpp` + `dtc` di `kernel/device-tree/mt6592-much-78p01.dts`, poi
-   `cat zImage dtb > kernel/build-6.18/zImage-dtb`.
+   `cat zImage dtb > kernel/build-6.18/zImage-dtb`. `build_firmware.py`
+   ricompila e riaccoda automaticamente il DTB aggiornato prima di creare
+   BOOTIMG, così le modifiche al device tree non restano fuori dall'immagine.
 3. **Sysroot armv7 + PPSSPP**: `python3 tools/make_sysroot.py && emu/build.sh`.
 4. **Immagini**: `python3 tools/build_firmware.py` → `release/boot-pspphone.img`,
    `system-pspphone.img`, `persist-pspphone.img` e `PSPPhone-update.PUP78`.
