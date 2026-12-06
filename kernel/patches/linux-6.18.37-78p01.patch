@@ -200,7 +200,7 @@
 +obj-m += mt6592_cam.o
 --- /dev/null
 +++ b/drivers/misc/mt6592_cam.c
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,868 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * mt6592_cam.c - Open-source Linux 6.18 MT6592 Camera Driver for MUCH Snail 78P01
@@ -281,6 +281,7 @@
 +static void __iomem *cam_spm;
 +static void __iomem *cam_topck;
 +static struct i2c_adapter *cam_i2c_adap;
++static bool cam_i2c_gpio3;
 +static void __iomem *cam_mipi;
 +static void __iomem *cam_inf;
 +
@@ -330,6 +331,103 @@
 +	writel(bit, cam_gpio + (val ? 0x0404u : 0x0408u) + bank * 0x10u);
 +}
 +
++/* Tinno's stock board registers camera SCCB as a software I2C bus 3 on
++ * GPIO118/119 (see stock mt_devs.c). Linux 6.18's DT port had no GPIO
++ * provider for this legacy controller, so drive those two pins directly. */
++#define CAM_SCCB_SDA 118
++#define CAM_SCCB_SCL 119
++
++static void cam_sccb_line(int pin, bool release)
++{
++	u32 bank = pin >> 4;
++	u16 bit = 1u << (pin & 15);
++	if (!cam_gpio)
++		return;
++	cam_gpio_mode(pin, 0);
++	if (release) {
++		writel(bit, cam_gpio + 0x0404u + bank * 0x10u);
++		writel(bit, cam_gpio + 0x0008u + bank * 0x10u); /* DIR_CLR: open-drain release */
++	} else {
++		writel(bit, cam_gpio + 0x0408u + bank * 0x10u);
++		writel(bit, cam_gpio + 0x0004u + bank * 0x10u); /* DIR_SET: drive low */
++	}
++}
++
++static bool cam_sccb_read_line(int pin)
++{
++	u32 bank = pin >> 4;
++	u16 bit = 1u << (pin & 15);
++	return cam_gpio && (readl(cam_gpio + 0x0500u + bank * 0x10u) & bit);
++}
++
++static void cam_sccb_start(void)
++{
++	cam_sccb_line(CAM_SCCB_SDA, true); cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
++	cam_sccb_line(CAM_SCCB_SDA, false); udelay(4); cam_sccb_line(CAM_SCCB_SCL, false); udelay(4);
++}
++
++static void cam_sccb_stop(void)
++{
++	cam_sccb_line(CAM_SCCB_SDA, false); cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
++	cam_sccb_line(CAM_SCCB_SDA, true); udelay(4);
++}
++
++static int cam_sccb_write_byte(u8 value)
++{
++	int bit;
++	for (bit = 7; bit >= 0; --bit) {
++		cam_sccb_line(CAM_SCCB_SDA, !(value & BIT(bit)));
++		udelay(3); cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
++		cam_sccb_line(CAM_SCCB_SCL, false); udelay(3);
++	}
++	cam_sccb_line(CAM_SCCB_SDA, true); udelay(3);
++	cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
++	bit = cam_sccb_read_line(CAM_SCCB_SDA) ? -ENXIO : 0;
++	cam_sccb_line(CAM_SCCB_SCL, false); udelay(3);
++	return bit;
++}
++
++static u8 cam_sccb_read_byte(bool nack)
++{
++	u8 value = 0;
++	int bit;
++	cam_sccb_line(CAM_SCCB_SDA, true);
++	for (bit = 7; bit >= 0; --bit) {
++		cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
++		if (cam_sccb_read_line(CAM_SCCB_SDA)) value |= BIT(bit);
++		cam_sccb_line(CAM_SCCB_SCL, false); udelay(3);
++	}
++	cam_sccb_line(CAM_SCCB_SDA, nack); udelay(3);
++	cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
++	cam_sccb_line(CAM_SCCB_SCL, false); cam_sccb_line(CAM_SCCB_SDA, true); udelay(3);
++	return value;
++}
++
++static int cam_sccb_write(u8 addr, const u8 *buf, int len)
++{
++	int i, ret;
++	cam_sccb_start();
++	ret = cam_sccb_write_byte(addr << 1);
++	for (i = 0; !ret && i < len; ++i) ret = cam_sccb_write_byte(buf[i]);
++	cam_sccb_stop();
++	return ret;
++}
++
++static int cam_sccb_write_read(u8 addr, const u8 *tx, int txlen, u8 *rx, int rxlen)
++{
++	int i, ret = 0;
++	cam_sccb_start();
++	ret = cam_sccb_write_byte(addr << 1);
++	for (i = 0; !ret && i < txlen; ++i) ret = cam_sccb_write_byte(tx[i]);
++	if (!ret && rxlen) {
++		cam_sccb_start();
++		ret = cam_sccb_write_byte((addr << 1) | 1);
++		for (i = 0; !ret && i < rxlen; ++i) rx[i] = cam_sccb_read_byte(i == rxlen - 1);
++	}
++	cam_sccb_stop();
++	return ret;
++}
++
 +/* Use the Linux MTK adapter so its clocks, reset, timing and open-drain mode
 + * are configured for every transfer. */
 +static int cam_i2c_write(u8 addr, const u8 *buf, int len)
@@ -341,6 +439,8 @@
 +	};
 +	int ret;
 +
++	if (cam_i2c_gpio3)
++		return cam_sccb_write(addr, buf, len);
 +	if (!cam_i2c_adap)
 +		return -ENODEV;
 +	ret = i2c_transfer(cam_i2c_adap, &msg, 1);
@@ -356,6 +456,8 @@
 +	};
 +	int ret;
 +
++	if (cam_i2c_gpio3)
++		return cam_sccb_write_read(addr, tx, txlen, rx, rxlen);
 +	if (!cam_i2c_adap)
 +		return -ENODEV;
 +	ret = i2c_transfer(cam_i2c_adap, msgs, ARRAY_SIZE(msgs));
@@ -391,10 +493,16 @@
 +		struct i2c_adapter *adap = i2c_get_adapter(bus);
 +		size_t a;
 +
-+		if (!adap)
++		if (!adap && bus != 3)
 +			continue;
 +		cam_i2c_adap = adap;
-+		{
++		cam_i2c_gpio3 = bus == 3;
++		if (cam_i2c_gpio3)
++			pr_info("mt6592-cam: SCCB GPIO mode=%08x pullen=%08x pullsel=%08x dir=%08x dout=%08x din=%08x\n",
++				readl(cam_gpio + 0x0770u), readl(cam_gpio + 0x0170u),
++				readl(cam_gpio + 0x0270u), readl(cam_gpio + 0x0070u),
++				readl(cam_gpio + 0x0470u), readl(cam_gpio + 0x0570u));
++		if (adap) {
 +			u8 actuator_id = 0;
 +			struct i2c_msg msg = {
 +				.addr = 0x0c, .flags = I2C_M_RD,
@@ -404,7 +512,7 @@
 +			pr_info("mt6592-cam: I2C-%d DW9714 read ret=%d value=%02x\n",
 +				bus, actuator_ret, actuator_id);
 +		}
-+		if (!front) {
++		if (!front && adap) {
 +			u8 sensor_byte = 0;
 +			struct i2c_msg msg = {
 +				.addr = OV8858_I2C_ADDR, .flags = I2C_M_RD,
@@ -448,8 +556,10 @@
 +					bus, rear_addrs[a], ret, hi, lo);
 +			}
 +		}
-+		i2c_put_adapter(adap);
++		if (adap)
++			i2c_put_adapter(adap);
 +		cam_i2c_adap = NULL;
++		cam_i2c_gpio3 = false;
 +	}
 +	return -ENODEV;
 +}
@@ -503,9 +613,10 @@
 +		v &= ~BIT(31); /* PDN=0: enable MUX_CAMTG output */
 +		writel(v, cam_topck + 0x0050u);
 +	}
-+	/* Stock ISP_MCLK1_EN(true) writes ISP_ADDR + 0x4300, i.e. CAMINF
-+	 * + 0x4300 = 0x15004300, bit 29. 0x15008300 is in SENINF and is
-+	 * not the MCLK1 enable register. The sensor needs
++	/* Stock camera_isp.c defines ISP_ADDR as CAMINF_BASE + 0x4000;
++	 * ISP_MCLK1_EN(true) writes ISP_ADDR + 0x4300 = CAMINF + 0x8300
++	 * (physical 0x15008300), bit 29. This gate is adjacent to the
++	 * SENINF_TG1_SEN_CK register at CAMINF + 0x8304. The sensor needs
 +	 * its 24 MHz reference before it will answer on SCCB/I2C. TG1's
 +	 * sensor-clock divider is a separate register: ISP clock / (CLKCNT+1).
 +	 * Stock SensorHal selects CLKCNT=1 and CLKFL=1 for the 24 MHz sensor
@@ -513,7 +624,7 @@
 +	 * sensor; enabling MCLK1 alone only opens the output gate. */
 +	if (cam_inf) {
 +		writel(0x00010001u, cam_inf + 0x8304u); /* SENINF_TG1_SEN_CK */
-+		writel(readl(cam_inf + 0x4300u) | BIT(29), cam_inf + 0x4300u);
++		writel(readl(cam_inf + 0x8300u) | BIT(29), cam_inf + 0x8300u);
 +	}
 +	/* Ungate CG_IMAGE clocks (0x15000008 CLR = SMI_LARB2 + CAM_SMI + CAM_CAM + SEN_TG + SEN_CAM) */
 +	if (cam_inf) {
@@ -556,6 +667,15 @@
 +		cam_gpio_mode(p, 2);
 +	for (p = 153; p <= 156; p++)
 +		cam_gpio_mode(p, 2);
++	cam_gpio_mode(CAM_SCCB_SDA, 0);
++	cam_gpio_mode(CAM_SCCB_SCL, 0);
++	/* Stock mt_devs.c enables internal pull-ups on the software SCCB pair. */
++	writel(BIT(CAM_SCCB_SDA & 15), cam_gpio + 0x0104u + (CAM_SCCB_SDA >> 4) * 0x10u);
++	writel(BIT(CAM_SCCB_SCL & 15), cam_gpio + 0x0104u + (CAM_SCCB_SCL >> 4) * 0x10u);
++	writel(BIT(CAM_SCCB_SDA & 15), cam_gpio + 0x0204u + (CAM_SCCB_SDA >> 4) * 0x10u);
++	writel(BIT(CAM_SCCB_SCL & 15), cam_gpio + 0x0204u + (CAM_SCCB_SCL >> 4) * 0x10u);
++	cam_sccb_line(CAM_SCCB_SDA, true);
++	cam_sccb_line(CAM_SCCB_SCL, true);
 +	msleep(10);
 +
 +	if (front) {
@@ -666,7 +786,7 @@
 +	cam_isp_power_on();
 +	cam_sensor_power_on(front);
 +	pr_info("mt6592-cam: CLK_CFG_1=%08x MCLK1=%08x TG1_SEN_CK=%08x GPIO0_DIR=%08x GPIO0_DOUT=%08x GPIO1_DIR=%08x GPIO1_DOUT=%08x\n",
-+		readl(cam_topck + 0x0050u), readl(cam_inf + 0x4300u),
++		readl(cam_topck + 0x0050u), readl(cam_inf + 0x8300u),
 +		readl(cam_inf + 0x8304u),
 +		readl(cam_gpio + 0x0000u), readl(cam_gpio + 0x0400u),
 +		readl(cam_gpio + 0x0010u),
@@ -949,7 +1069,6 @@
 +
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("MT6592 open-source OV8858 + SENINF + CAM_ISP camera driver");
-
 --- /dev/null
 +++ b/drivers/misc/mt6592_md1.c
 @@ -0,0 +1,1494 @@
