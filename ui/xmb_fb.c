@@ -87,8 +87,55 @@ static void sleep_ms(int ms) {
     long ts[2] = { ms / 1000, (ms % 1000) * 1000000L };
     sc3(162, (long)ts, 0, 0);
 }
+static int usb_active;
+static const char *launch_msg;
+static char driver_update_status[128];
+static void show_driver_update_status(void) {
+    int fd = (int)sc3(5, (long)"/persist/driver-update/status", 0, 0);
+    if (fd < 0) { launch_msg = "PACCHETTO IN /PSP/UPDATE/DRIVERS"; return; }
+    long n = sc3(3, fd, (long)driver_update_status, sizeof(driver_update_status) - 1);
+    sc1(6, fd);
+    if (n <= 0) { launch_msg = "AGGIORNAMENTO DRIVER NON RIUSCITO"; return; }
+    driver_update_status[n] = 0;
+    while (n > 0 && (driver_update_status[n - 1] == '\n' || driver_update_status[n - 1] == '\r'))
+        driver_update_status[--n] = 0;
+    launch_msg = driver_update_status;
+}
+static void recover_driver_update(void) {
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        static char *const argv[] = { "sh", "/system/bin/driver_update.sh", "recover", 0 };
+        static char *const envp[] = { "PATH=/bin:/sbin:/system/bin", "HOME=/", 0 };
+        sc3(11, (long)"/bin/busybox", (long)argv, (long)envp);
+        sc1(1, 127);
+    }
+    if (pid > 0) {
+        int status = -1;
+        sc4(114, pid, (long)&status, 0, 0);
+        show_driver_update_status();
+    }
+}
 static void do_reboot(void) {
     sc4(88, 0xfee1deadL, 672274793L, 0x01234567L, 0);
+}
+
+/* Apply a hash-checked driver package from the Memory Stick. The updater
+ * validates and backs up every module before touching the read-only system. */
+static void start_driver_update(void) {
+    if (usb_active) { launch_msg = "SCOLLEGA USB PRIMA DI AGGIORNARE"; return; }
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        static char *const argv[] = { "sh", "/system/bin/driver_update.sh", "install",
+                                      "/mnt/internal/PSP/UPDATE/DRIVERS", 0 };
+        static char *const envp[] = { "PATH=/bin:/sbin:/system/bin", "HOME=/", 0 };
+        sc3(11, (long)"/bin/busybox", (long)argv, (long)envp);
+        sc1(1, 127);
+    }
+    if (pid > 0) {
+        int status = -1;
+        sc4(114, pid, (long)&status, 0, 0);
+        show_driver_update_status();
+    } else launch_msg = "ERRORE AVVIO AGGIORNAMENTO";
 }
 
 static volatile uint8_t *gpio_base = (volatile uint8_t *)0;
@@ -1871,15 +1918,16 @@ static void render_submenu_panel(void) {
         draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
     } else if (cur_cat == 0 && cur_item == 3) {
         /* Impostazioni del sistema */
-        const char *opts[3] = {
+        const char *opts[4] = {
             orient_mode ? "ROTAZIONE: AUTO (SENSORE)" : "ROTAZIONE: MANUALE",
             "NOME SISTEMA: PSP PHONE",
+            "AGGIORNA DRIVER DA MEMORY STICK",
             "RIAVVIA ORA"
         };
-        for (int i = 0; i < 3; i++) {
-            int y = py + 96 + i * 74;
-            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 10, pw - 40, 52, th->hi_r, th->hi_g, th->hi_b, 120);
-            draw_text(frame_buf, px + 36, y + 6, opts[i], 3, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 195);
+        for (int i = 0; i < 4; i++) {
+            int y = py + 78 + i * 62;
+            if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 8, pw - 40, 48, th->hi_r, th->hi_g, th->hi_b, 120);
+            draw_text(frame_buf, px + 36, y + 4, opts[i], 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 195);
         }
         draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA/ESEGUI   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
     } else if (cur_cat == 0 && cur_item == 4) {
@@ -2258,7 +2306,8 @@ static void handle_submenu_confirm(void) {
         else if (sub_sel == 5) cycle_orient_mode();
     } else if (cur_cat == 0 && cur_item == 3) {
         if (sub_sel == 0) { cycle_orient_mode(); if (is_portrait) sub_open = 0; }
-        else if (sub_sel == 2) do_reboot();
+        else if (sub_sel == 2) start_driver_update();
+        else if (sub_sel == 3) do_reboot();
     } else if (cur_cat == 0 && cur_item == 4) {
         if (sub_sel == 0) { ntp_toggle(); cfg_save(); }
         else if (sub_sel == 1) clk_hour = (clk_hour + 1) % 24;
@@ -2366,7 +2415,7 @@ static int submenu_max_items(void) {
     if (cur_cat == 0 && cur_item == 1) return NUM_THEMES;
     if (cur_cat == 0 && cur_item == 12) return XMB_ADVANCED_COUNT;
     if (cur_cat == 0 && cur_item == 2) return 6;
-    if (cur_cat == 0 && cur_item == 3) return 3;
+    if (cur_cat == 0 && cur_item == 3) return 4;
     if (cur_cat == 0 && cur_item == 4) return 5;
     if (cur_cat == 0 && cur_item == 5) return 6;
     if (cur_cat == 0 && cur_item == 6) return 4;
@@ -2817,6 +2866,7 @@ void _start(void) {
         kpoc_run(fd, fb);   /* never returns: reboot or power off */
     }
     mount_storage();
+    recover_driver_update();
     cfg_load();
     sec_load();
     mt6592_set_cpu_clk(opt_cpu_xmb);
@@ -3000,7 +3050,7 @@ void _start(void) {
                         if (cur_cat == 0) {
                             if (cur_item == 1) { first = 174; step = 58; }
                             else if (cur_item == 2) { first = 178; step = 62; }
-                            else if (cur_item == 3) { first = 192; step = 74; }
+                            else if (cur_item == 3) { first = 174; step = 62; }
                             else if (cur_item == 4) { first = 180; step = 62; }
                             else if (cur_item == 5) { first = 178; step = 43; }
                             else if (cur_item == 6) { first = 180; step = 64; }

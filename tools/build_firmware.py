@@ -850,6 +850,9 @@ def main():
     install_md1_firmware()
     install_mtk_gps()
     install_mtk_camera()
+    shutil.copy2(os.path.join(ROOT, "tools/driver_update.sh"),
+                 os.path.join(STAGE_SYS, "bin/driver_update.sh"))
+    os.chmod(os.path.join(STAGE_SYS, "bin/driver_update.sh"), 0o755)
     install_ppsspp()
     subprocess.run([os.path.join(ROOT, "games/ps1/build.sh")], check=True)
     subprocess.run([os.path.join(ROOT, "games/z1010/build.sh")], check=True)
@@ -874,6 +877,7 @@ def main():
     wlan_ko = os.path.join(ROOT, "drivers/mt6592-wlan-618/wlan_mt.ko")
     if os.path.exists(wlan_ko):
         shutil.copy2(wlan_ko, os.path.join(STAGE_SYS, "lib/modules/wlan_mt.ko"))
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_driver_update.py")], check=True)
     for fw in ["WIFI_RAM_CODE_MT6582", "WMT_SOC.cfg",
                "mt6572_82_patch_e1_0_hdr.bin", "mt6572_82_patch_e1_1_hdr.bin"]:  # CONNSYS ROM patches (WMT)
         src = os.path.join(ROOT, "work/much-system/etc/firmware", fw)

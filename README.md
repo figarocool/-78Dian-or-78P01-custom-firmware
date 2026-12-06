@@ -16,6 +16,7 @@ in verticale) e l'emulatore **PPSSPP** integrato.
 - [Architettura](#architettura)
 - [Cosa è stato fatto](#cosa-è-stato-fatto)
 - [Compilare](#compilare)
+- [Aggiornare i driver](#aggiornare-i-driver)
 - [Flashare](#flashare)
 - [Test](#test)
 - [Struttura del repository](#struttura-del-repository)
@@ -179,6 +180,22 @@ ffmpeg, genisoimage, `mkfs.ext4`.
 3. **Sysroot armv7 + PPSSPP**: `python3 tools/make_sysroot.py && emu/build.sh`.
 4. **Immagini**: `python3 tools/build_firmware.py` → `release/boot-pspphone.img`,
    `system-pspphone.img`, `persist-pspphone.img`.
+
+## Aggiornare i driver
+
+La build crea anche `release/driver-update/DRIVERS`, un pacchetto separato per
+i moduli camera, GPS e Wi-Fi. Copia l'intera cartella `DRIVERS` nella Memory
+Stick, dentro `PSP/UPDATE/`, poi dal menu XMB apri **Impostazioni →
+Impostazioni del sistema → Aggiorna driver da Memory Stick**. Il pacchetto
+viene verificato per kernel e SHA-256; i moduli precedenti sono salvati in
+`/persist/driver-update/previous`. Al termine il telefono si riavvia. Se
+l'alimentazione si interrompe durante la sostituzione, il successivo avvio
+ripristina i moduli salvati.
+
+Questa procedura aggiorna i moduli `.ko` in `/system/lib/modules` senza
+riflashare le immagini complete. Il telefono deve già avere il firmware che
+include `driver_update.sh`; per aggiornare il kernel o la versione principale
+del firmware serve ancora la procedura di flash.
 
 ## Flashare
 
