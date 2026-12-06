@@ -180,6 +180,10 @@ def install_mtk_camera():
     ], check=True)
     module_dst = os.path.join(STAGE_SYS, "lib/modules/mt6592_cam.ko")
     shutil.copy2(os.path.join(module_dir, "mt6592_cam.ko"), module_dst)
+    # CCCI/MD1 is a module too: firmware, daemon and modem driver can now be
+    # refreshed together from the driver update package without a kernel flash.
+    md1_dst = os.path.join(STAGE_SYS, "lib/modules/mt6592_md1.ko")
+    shutil.copy2(os.path.join(module_dir, "mt6592_md1.ko"), md1_dst)
 
 
 def install_ppsspp():
@@ -817,6 +821,9 @@ def main():
     )
 
     install_busybox()
+    updater = os.path.join(INITRAMFS, "bin/psp-update")
+    shutil.copy2(os.path.join(ROOT, "tools/psp_update.sh"), updater)
+    os.chmod(updater, 0o755)
 
     # 2. Build /system staging directory (for ANDROID partition, /dev/mmcblk0p5, 800 MiB max)
     if os.path.exists(STAGE_SYS): shutil.rmtree(STAGE_SYS)
@@ -940,6 +947,7 @@ def main():
     boot_img = os.path.join(RELEASE, "boot-pspphone.img")
     with open(boot_img, "wb") as f:
         f.write(boot_bytes)
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_firmware_update.py")], check=True)
     # Keep work/boot-linux618-test.img synced
     shutil.copy2(boot_img, os.path.join(ROOT, "work/boot-linux618-test.img"))
 

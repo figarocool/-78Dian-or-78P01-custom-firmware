@@ -17,6 +17,7 @@ in verticale) e l'emulatore **PPSSPP** integrato.
 - [Cosa è stato fatto](#cosa-è-stato-fatto)
 - [Compilare](#compilare)
 - [Aggiornare i driver](#aggiornare-i-driver)
+- [Aggiornare il firmware](#aggiornare-il-firmware)
 - [Flashare](#flashare)
 - [Test](#test)
 - [Struttura del repository](#struttura-del-repository)
@@ -179,12 +180,13 @@ ffmpeg, genisoimage, `mkfs.ext4`.
    `cat zImage dtb > kernel/build-6.18/zImage-dtb`.
 3. **Sysroot armv7 + PPSSPP**: `python3 tools/make_sysroot.py && emu/build.sh`.
 4. **Immagini**: `python3 tools/build_firmware.py` → `release/boot-pspphone.img`,
-   `system-pspphone.img`, `persist-pspphone.img`.
+   `system-pspphone.img`, `persist-pspphone.img` e `PSPPhone-update.PUP78`.
 
 ## Aggiornare i driver
 
 La build crea anche `release/driver-update/DRIVERS`, un pacchetto separato per
-i moduli camera, GPS e Wi-Fi. Copia l'intera cartella `DRIVERS` nella Memory
+i moduli camera, GPS, Wi-Fi e modem/SIM MT6592 (CCCI/MD1, firmware radio e
+daemon NVRAM). Copia l'intera cartella `DRIVERS` nella Memory
 Stick, dentro `PSP/UPDATE/`, poi dal menu XMB apri **Impostazioni →
 Impostazioni del sistema → Aggiorna driver da Memory Stick**. Il pacchetto
 viene verificato per kernel e SHA-256; i moduli precedenti sono salvati in
@@ -195,7 +197,34 @@ ripristina i moduli salvati.
 Questa procedura aggiorna i moduli `.ko` in `/system/lib/modules` senza
 riflashare le immagini complete. Il telefono deve già avere il firmware che
 include `driver_update.sh`; per aggiornare il kernel o la versione principale
-del firmware serve ancora la procedura di flash.
+del firmware usa il pacchetto PUP78 descritto sotto.
+
+## Aggiornare il firmware
+
+La build produce `release/PSPPhone-update.PUP78`, un file PSP Phone con header
+proprietario, hash del payload e manifest per il modello 78P01. Comprende solo
+BOOTIMG e ANDROID: lascia intatti APP (`/persist`), USRDATA, NVRAM e modem
+stock. Puoi controllarlo senza installarlo con `psp-update verify
+/mnt/internal/PSP/UPDATE/PSPPhone-update.PUP78` dalla shell USB.
+
+Copia il file in `PSP/UPDATE/PSPPhone-update.PUP78`, disattiva USB Storage e
+poi scegli **Impostazioni → Impostazioni del sistema → Aggiorna firmware PSP
+Phone** nell’XMB. Dalla shell USB si può avviare lo stesso aggiornamento con
+`psp-update install /mnt/internal/PSP/UPDATE/PSPPhone-update.PUP78`. Per usare
+il comando, la Memory Stick deve essere montata e non esposta al PC come disco.
+L’installer verifica modello, kernel, formato e hash, crea una copia di
+rollback di BOOTIMG e della porzione di ANDROID che sovrascrive, aggiorna prima
+ANDROID e poi BOOTIMG, rilegge i dati per verificarli e riavvia. I dati utente
+e le impostazioni restano nelle loro partizioni.
+
+Se il sistema rileva un’interruzione prima del completamento, il journal fa
+ripristinare il backup all’avvio prima di montare `/system`. La partizione
+BOOTIMG si trova in un’area raw e viene scritta per ultima; un’interruzione
+proprio durante quella scrittura può richiedere SP Flash Tool per ripristinare
+il boot. Conserva quindi una copia del file PUP78 sul PC e non interrompere
+l’alimentazione durante l’aggiornamento. Questo installer va prima incluso
+con un aggiornamento via SP Flash Tool; i successivi aggiornamenti si fanno
+dal PUP78.
 
 ## Flashare
 

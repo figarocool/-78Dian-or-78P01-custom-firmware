@@ -7,18 +7,25 @@ import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ALLOW = ("mt6592_cam.ko", "mt6592_gps_compat.ko", "wlan_mt.ko")
+FILES = {
+    "mt6592_cam.ko": "lib/modules/mt6592_cam.ko",
+    "mt6592_gps_compat.ko": "lib/modules/mt6592_gps_compat.ko",
+    "mt6592_md1.ko": "lib/modules/mt6592_md1.ko",
+    "wlan_mt.ko": "lib/modules/wlan_mt.ko",
+    "modem_1_wg_n.img": "lib/firmware/modem_1_wg_n.img",
+    "md1_fsd": "bin/md1_fsd",
+}
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output", type=Path, default=ROOT / "release/driver-update/DRIVERS")
     a = p.parse_args()
-    srcdir = ROOT / "work/stage-system/lib/modules"
+    srcdir = ROOT / "work/stage-system"
     kernel = (ROOT / "kernel/build-6.18/include/config/kernel.release").read_text().strip()
     a.output.mkdir(parents=True, exist_ok=True)
     entries = []
-    for name in ALLOW:
-        src = srcdir / name
+    for name, relative in FILES.items():
+        src = srcdir / relative
         if not src.is_file():
             continue
         shutil.copy2(src, a.output / name)

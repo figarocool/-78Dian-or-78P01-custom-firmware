@@ -196,7 +196,7 @@
  obj-y				+= amd-sbi/
  obj-$(CONFIG_MISC_RP1)		+= rp1/
 +obj-y += mt6592_platform_subsys.o
-+obj-y += mt6592_md1.o
++obj-m += mt6592_md1.o
 +obj-m += mt6592_cam.o
 --- /dev/null
 +++ b/drivers/misc/mt6592_cam.c

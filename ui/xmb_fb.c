@@ -88,8 +88,12 @@ static void sleep_ms(int ms) {
     sc3(162, (long)ts, 0, 0);
 }
 static int usb_active;
+static int emmc_mounted;
+static int system_mounted;
 static const char *launch_msg;
 static char driver_update_status[128];
+static char firmware_update_status[128];
+static long firmware_update_pid = -1;
 static void show_driver_update_status(void) {
     int fd = (int)sc3(5, (long)"/persist/driver-update/status", 0, 0);
     if (fd < 0) { launch_msg = "PACCHETTO IN /PSP/UPDATE/DRIVERS"; return; }
@@ -102,6 +106,7 @@ static void show_driver_update_status(void) {
     launch_msg = driver_update_status;
 }
 static void recover_driver_update(void) {
+    if (!system_mounted) return;
     long pid = sc1(2, 0);
     if (pid == 0) {
         static char *const argv[] = { "sh", "/system/bin/driver_update.sh", "recover", 0 };
@@ -113,6 +118,41 @@ static void recover_driver_update(void) {
         int status = -1;
         sc4(114, pid, (long)&status, 0, 0);
         show_driver_update_status();
+    }
+}
+static void start_firmware_update(void) {
+    if (usb_active || !emmc_mounted) { launch_msg = "ESPelli USB E MONTA LA MEMORY STICK"; return; }
+    if (firmware_update_pid > 0) { launch_msg = "AGGIORNAMENTO FIRMWARE GIA IN CORSO"; return; }
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        static char *const argv[] = { "psp-update", "install",
+                                      "/mnt/internal/PSP/UPDATE/PSPPhone-update.PUP78", 0 };
+        static char *const envp[] = { "PATH=/bin:/sbin", "HOME=/", 0 };
+        sc3(11, (long)"/bin/psp-update", (long)argv, (long)envp);
+        sc1(1, 127);
+    }
+    if (pid > 0) {
+        firmware_update_pid = pid;
+        launch_msg = "AGGIORNAMENTO AVVIATO: NON SPEGNERE IL TELEFONO";
+    } else launch_msg = "ERRORE AVVIO AGGIORNAMENTO FIRMWARE";
+}
+static void poll_firmware_update(void) {
+    if (firmware_update_pid <= 0) return;
+    int fd = (int)sc3(5, (long)"/persist/firmware-update/status", 0, 0);
+    if (fd >= 0) {
+        long n = sc3(3, fd, (long)firmware_update_status, sizeof(firmware_update_status) - 1);
+        sc1(6, fd);
+        if (n > 0) {
+            firmware_update_status[n] = 0;
+            while (n > 0 && (firmware_update_status[n - 1] == '\n' || firmware_update_status[n - 1] == '\r'))
+                firmware_update_status[--n] = 0;
+            launch_msg = firmware_update_status;
+        }
+    }
+    int status = 0;
+    if (sc4(114, firmware_update_pid, (long)&status, 1, 0) == firmware_update_pid) {
+        firmware_update_pid = -1;
+        if (status != 0 && (!launch_msg || !launch_msg[0])) launch_msg = "AGGIORNAMENTO FIRMWARE FALLITO";
     }
 }
 static void do_reboot(void) {
@@ -601,6 +641,34 @@ static const char *launch_msg = "";
 
 static int system_mounted = 0;
 static int persist_mounted = 0;
+static int firmware_recovery_checked = 0;
+
+static int firmware_update_recover_before_system(void) {
+    if (firmware_recovery_checked) return 1;
+    if (!persist_mounted) {
+        launch_msg = "PARTIZIONE PERSIST NON MONTATA";
+        return 0;
+    }
+    if (sc3(33, (long)"/persist/firmware-update/txn", 0, 0) != 0) {
+        firmware_recovery_checked = 1;
+        return 1;
+    }
+    if (!emmc_mounted) { launch_msg = "MEMORY STICK NECESSARIA PER IL RECUPERO"; return 0; }
+    long pid = sc1(2, 0);
+    if (pid == 0) {
+        static char *const argv[] = { "psp-update", "recover", 0 };
+        static char *const envp[] = { "PATH=/bin:/sbin", "HOME=/", 0 };
+        sc3(11, (long)"/bin/psp-update", (long)argv, (long)envp);
+        sc1(1, 127);
+    }
+    if (pid < 0) { launch_msg = "ERRORE AVVIO RECUPERO FIRMWARE"; return 0; }
+    int status = -1;
+    sc4(114, pid, (long)&status, 0, 0);
+    if (status != 0) { launch_msg = "RECUPERO FIRMWARE FALLITO: COLLEGA USB"; return 0; }
+    launch_msg = "AGGIORNAMENTO INTERROTTO: SISTEMA RIPRISTINATO";
+    firmware_recovery_checked = 1;
+    return 1;
+}
 
 static void mount_storage(void) {
     sc3(39, (long)"/tmp", 0777, 0);
@@ -612,13 +680,6 @@ static void mount_storage(void) {
     sc3(39, (long)"/mnt/internal", 0755, 0);
     sc3(39, (long)"/mnt/sdcard", 0755, 0);
 
-    if (!system_mounted) {
-        if (sc5(21, (long)"/dev/mmcblk0p5", (long)"/system", (long)"ext4", 1 /* MS_RDONLY */, 0) == 0) {
-            system_mounted = 1;
-            write_file_str("/sys/class/misc/mt6592_ccci/firmware_stage", "1");
-            /* Wi-Fi driver: loaded later by wifi_autoload(), after USB debug is up. */
-        }
-    }
     if (!persist_mounted) {
         if (sc5(21, (long)"/dev/mmcblk0p6", (long)"/persist", (long)"ext4", 0, 0) == 0)
             persist_mounted = 1;
@@ -646,6 +707,13 @@ static void mount_storage(void) {
                 sc3(39, (long)dirs[i], 0777, 0);
                 sc3(15, (long)dirs[i], 0777, 0); /* chmod: mkdir is masked by umask */
             }
+        }
+    }
+    if (firmware_update_recover_before_system() && !system_mounted) {
+        if (sc5(21, (long)"/dev/mmcblk0p5", (long)"/system", (long)"ext4", 1 /* MS_RDONLY */, 0) == 0) {
+            system_mounted = 1;
+            write_file_str("/sys/class/misc/mt6592_ccci/firmware_stage", "1");
+            /* Wi-Fi driver: loaded later by wifi_autoload(), after USB debug is up. */
         }
     }
     if (!sd_mounted) {
@@ -1918,14 +1986,15 @@ static void render_submenu_panel(void) {
         draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
     } else if (cur_cat == 0 && cur_item == 3) {
         /* Impostazioni del sistema */
-        const char *opts[4] = {
+        const char *opts[5] = {
             orient_mode ? "ROTAZIONE: AUTO (SENSORE)" : "ROTAZIONE: MANUALE",
             "NOME SISTEMA: PSP PHONE",
             "AGGIORNA DRIVER DA MEMORY STICK",
+            "AGGIORNA FIRMWARE PSP PHONE",
             "RIAVVIA ORA"
         };
-        for (int i = 0; i < 4; i++) {
-            int y = py + 78 + i * 62;
+        for (int i = 0; i < 5; i++) {
+            int y = py + 70 + i * 54;
             if (i == sub_sel) fill_rect(frame_buf, px + 20, y - 8, pw - 40, 48, th->hi_r, th->hi_g, th->hi_b, 120);
             draw_text(frame_buf, px + 36, y + 4, opts[i], 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, i == sub_sel ? 255 : 195);
         }
@@ -2307,7 +2376,13 @@ static void handle_submenu_confirm(void) {
     } else if (cur_cat == 0 && cur_item == 3) {
         if (sub_sel == 0) { cycle_orient_mode(); if (is_portrait) sub_open = 0; }
         else if (sub_sel == 2) start_driver_update();
-        else if (sub_sel == 3) do_reboot();
+        else if (sub_sel == 3) {
+            if (gs_dialog(g_fbfd, g_fb, (const uint16_t *)0,
+                          "AGGIORNARE IL FIRMWARE?", "Fai prima una copia dei dati",
+                          "SI, AGGIORNA", "ANNULLA", 0) == 0)
+                start_firmware_update();
+        }
+        else if (sub_sel == 4) do_reboot();
     } else if (cur_cat == 0 && cur_item == 4) {
         if (sub_sel == 0) { ntp_toggle(); cfg_save(); }
         else if (sub_sel == 1) clk_hour = (clk_hour + 1) % 24;
@@ -2415,7 +2490,7 @@ static int submenu_max_items(void) {
     if (cur_cat == 0 && cur_item == 1) return NUM_THEMES;
     if (cur_cat == 0 && cur_item == 12) return XMB_ADVANCED_COUNT;
     if (cur_cat == 0 && cur_item == 2) return 6;
-    if (cur_cat == 0 && cur_item == 3) return 4;
+    if (cur_cat == 0 && cur_item == 3) return 5;
     if (cur_cat == 0 && cur_item == 4) return 5;
     if (cur_cat == 0 && cur_item == 5) return 6;
     if (cur_cat == 0 && cur_item == 6) return 4;
@@ -2649,7 +2724,6 @@ static void battery_fixer_run(void) {
 }
 
 static void fan5405_keep_charging(unsigned now) {
-    if (!i2c1_mmio) return;
     static unsigned last_measure;
     static int last_full_latch = -1;
     if (!last_measure || now - last_measure >= 3000) { last_measure = now ? now : 1; charge_measure(); }
@@ -2675,6 +2749,10 @@ static void fan5405_keep_charging(unsigned now) {
      * after the displayed gauge has reached 100%. */
     if (inhibit) fan5405_disable_pin();
     else fan5405_enable_pin();
+    /* GPIO19 remains a hardware stop even if the I2C controller could not be
+     * mapped. Never skip the 100% cutoff just because register programming
+     * is unavailable; leave the last FAN5405 configuration untouched. */
+    if (!i2c1_mmio) { chg_reapply = 1; return; }
     /* Input limit: from a PC as chosen in IMPOSTAZIONI > BATTERIA > RICARICA
      * (default 800 mA; the FAN5405 lowers the current by itself if the port
      * voltage sags, VSP = CON5). Wall charger: no input limit. */
@@ -2916,6 +2994,7 @@ void _start(void) {
             wifi_autoload_poll(now_ms());
             ntp_poll(now_ms());
             remote_poll();
+            poll_firmware_update();
             md_poll(now_ms());
             sec_poll(now_ms());
             bt_poll();
@@ -3050,7 +3129,7 @@ void _start(void) {
                         if (cur_cat == 0) {
                             if (cur_item == 1) { first = 174; step = 58; }
                             else if (cur_item == 2) { first = 178; step = 62; }
-                            else if (cur_item == 3) { first = 174; step = 62; }
+                            else if (cur_item == 3) { first = 166; step = 54; }
                             else if (cur_item == 4) { first = 180; step = 62; }
                             else if (cur_item == 5) { first = 178; step = 43; }
                             else if (cur_item == 6) { first = 180; step = 64; }

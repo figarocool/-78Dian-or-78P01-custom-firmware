@@ -8,6 +8,8 @@
 /tools/spflash/
 # Immagini generate (contengono firmware radio/Wi-Fi proprietari)
 /release/*.img
+/release/*.PUP78
+/release/driver-update/
 # Binari stock (moduli, librerie, firmware periferiche)
 /drivers/hw/
 /drivers/vendor/

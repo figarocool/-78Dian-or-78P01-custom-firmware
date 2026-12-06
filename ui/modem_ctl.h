@@ -155,6 +155,21 @@ static void md_call_audio(int on) {
 }
 
 static void md_boot_start(void) {
+    /* The CCCI/MD1 driver is modular so its radio/SIM path can be updated
+     * independently from the kernel image. Load it before starting md1_fsd. */
+    if (sc3(33, (long)"/sys/class/misc/mt6592_md1/status", 0, 0) != 0) {
+        long modpid = sc1(2, 0);
+        if (modpid == 0) {
+            const char *argv[] = { "/bin/insmod", "/system/lib/modules/mt6592_md1.ko", (const char *)0 };
+            const char *envp[] = { "PATH=/bin:/sbin:/system/bin", (const char *)0 };
+            sc3(11, (long)argv[0], (long)argv, (long)envp);
+            sc1(248, 127);
+        }
+        if (modpid > 0) {
+            int status = -1;
+            sc4(114, modpid, (long)&status, 0, 0);
+        }
+    }
     if (md_fsd_pid <= 0) {
         long pid = sc1(2, 0);
         if (pid == 0) {
