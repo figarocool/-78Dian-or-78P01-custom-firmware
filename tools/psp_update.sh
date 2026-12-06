@@ -68,8 +68,17 @@ rollback)
         "$BB" killall "$proc" >/dev/null 2>&1 || true
     done
     sleep 1
+i=0
+while grep -q ' /system ' /proc/mounts && [ "$i" -lt 15 ]; do
+    # The XMB itself and daemons such as Wi-Fi/modem can have executables or
+    # libraries mapped from /system. Some are restarted by init, so keep
+    # stopping holders until the mount is actually released.
+    "$BB" fuser -km /system >/dev/null 2>&1 || true
+    sleep 1
     "$BB" umount /system >/dev/null 2>&1 || true
-    grep -q ' /system ' /proc/mounts && fail 'SYSTEM ANCORA IN USO: IMPOSSIBILE RIPRISTINARE'
+    i=$((i + 1))
+done
+grep -q ' /system ' /proc/mounts && fail 'SYSTEM ANCORA IN USO: IMPOSSIBILE RIPRISTINARE'
     printf '%s\n' "$backup" > "$TXN" || fail 'IMPOSSIBILE SALVARE IL JOURNAL DI RECUPERO'
     sync
     restore_from "$backup" || fail 'RIPRISTINO FALLITO: USA SP FLASH TOOL'
@@ -139,7 +148,7 @@ raw_hash=$(sed -n 's/^ANDROID_RAW_SHA256 //p' manifest.txt)
 raw_manifest_size=$(sed -n 's/^ANDROID_RAW_BYTES //p' manifest.txt)
 [ "$raw_manifest_size" = "$raw_size" ] || fail 'DIMENSIONE EXT4 NEL MANIFEST NON COERENTE'
 [ -n "$raw_hash" ] && [ "${#raw_hash}" -eq 64 ] || fail 'SHA256 EXT4 ASSENTE'
-cd / || fail 'ERRORE DIRECTORY'
+cd "$STAGE/unpacked" || fail 'PACCHETTO AGGIORNAMENTO NON DISPONIBILE'
 if [ "$MODE" = verify ]; then
     status 'PUP78 VERIFICATO: PSP PHONE 78P01, BOOTIMG E ANDROID OK'
     exit 0
@@ -192,8 +201,14 @@ expected_boot_hash=$(awk '$2=="boot-pspphone.img" {print $1}' manifest.sha256)
 [ "$written_boot_hash" = "$expected_boot_hash" ] || {
     restore_live_system "$backup" || fail 'VERIFICA BOOTIMG FALLITA: RECUPERO AL PROSSIMO AVVIO'; fail 'VERIFICA BOOTIMG FALLITA: FIRMWARE RIPRISTINATO'
 }
+if rm -rf "$backup"; then
+    final_status='FIRMWARE AGGIORNATO E VERIFICATO; BACKUP ELIMINATO; RIAVVIO'
+else
+    final_status='FIRMWARE AGGIORNATO E VERIFICATO; BACKUP DA ELIMINARE; RIAVVIO'
+fi
 rm -f "$TXN"
+rm -f /persist/wifi/off
 sync
-status 'FIRMWARE AGGIORNATO E VERIFICATO; RIAVVIO'
+status "$final_status"
 "$BB" reboot -f
 exit 0
