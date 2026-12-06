@@ -10,6 +10,7 @@
 /release/*.img
 /release/*.PUP78
 /release/driver-update/
+/release/BOOTIMG-ONLY/
 # Binari stock (moduli, librerie, firmware periferiche)
 /drivers/hw/
 /drivers/vendor/

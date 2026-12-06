@@ -7,7 +7,7 @@ STATE=/persist/firmware-update
 UPDATE_ROOT=/mnt/internal/PSP/UPDATE
 TXN=$STATE/txn
 STATUS=$STATE/status
-BOOT_OFFSET_SECTORS=121344       # scatter 0x01da0000 / 512
+BOOT_OFFSET_SECTORS=60672        # scatter 0x01da0000 / 512
 BOOT_REGION_BYTES=10485760       # 10 MiB BOOTIMG slot, before RECOVERY
 SYSTEM_CAPACITY_BYTES=838860800  # mmcblk0p5 / ANDROID from scatter
 mkdir -p "$STATE" || exit 1
