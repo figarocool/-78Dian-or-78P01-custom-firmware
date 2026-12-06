@@ -94,6 +94,9 @@ static const char *launch_msg;
 static char driver_update_status[128];
 static char firmware_update_status[128];
 static long firmware_update_pid = -1;
+static int firmware_update_progress;
+static int firmware_update_active;
+static int firmware_update_landscape_ready(void);
 static void show_driver_update_status(void) {
     int fd = (int)sc3(5, (long)"/persist/driver-update/status", 0, 0);
     if (fd < 0) { launch_msg = "PACCHETTO IN /PSP/UPDATE/DRIVERS"; return; }
@@ -121,6 +124,7 @@ static void recover_driver_update(void) {
     }
 }
 static void start_firmware_update(void) {
+    if (!firmware_update_landscape_ready()) { launch_msg = "PASSA A XMB ORIZZONTALE PER AGGIORNARE"; return; }
     if (usb_active || !emmc_mounted) { launch_msg = "ESPelli USB E MONTA LA MEMORY STICK"; return; }
     if (firmware_update_pid > 0) { launch_msg = "AGGIORNAMENTO FIRMWARE GIA IN CORSO"; return; }
     long pid = sc1(2, 0);
@@ -133,11 +137,25 @@ static void start_firmware_update(void) {
     }
     if (pid > 0) {
         firmware_update_pid = pid;
+        firmware_update_active = 1;
+        firmware_update_progress = 0;
         launch_msg = "AGGIORNAMENTO AVVIATO: NON SPEGNERE IL TELEFONO";
     } else launch_msg = "ERRORE AVVIO AGGIORNAMENTO FIRMWARE";
 }
 static void poll_firmware_update(void) {
     if (firmware_update_pid <= 0) return;
+    int pfd = (int)sc3(5, (long)"/persist/firmware-update/progress", 0, 0);
+    if (pfd >= 0) {
+        char pbuf[8];
+        long pn = sc3(3, pfd, (long)pbuf, sizeof(pbuf) - 1);
+        sc1(6, pfd);
+        if (pn > 0) {
+            int value = 0;
+            for (long i = 0; i < pn && pbuf[i] >= '0' && pbuf[i] <= '9'; i++)
+                value = value * 10 + pbuf[i] - '0';
+            if (value >= 0 && value <= 100) firmware_update_progress = value;
+        }
+    }
     int fd = (int)sc3(5, (long)"/persist/firmware-update/status", 0, 0);
     if (fd >= 0) {
         long n = sc3(3, fd, (long)firmware_update_status, sizeof(firmware_update_status) - 1);
@@ -152,6 +170,7 @@ static void poll_firmware_update(void) {
     int status = 0;
     if (sc4(114, firmware_update_pid, (long)&status, 1, 0) == firmware_update_pid) {
         firmware_update_pid = -1;
+        firmware_update_active = 0;
         if (status != 0 && (!launch_msg || !launch_msg[0])) launch_msg = "AGGIORNAMENTO FIRMWARE FALLITO";
     }
 }
@@ -236,6 +255,7 @@ static uint16_t bg_port[PW * PH];
 static uint16_t frame_buf[PW * PH];
 
 static int is_portrait = 1; /* Default at boot: PSP Phone mode! */
+static int firmware_update_landscape_ready(void) { return !is_portrait; }
 static int orient_mode = 0; /* 0=MANUALE (default, no auto-switch), 1=AUTO (SENSORE) */
 static int mpu_ok = 0;
 static int touch_ok = 0;
@@ -1699,6 +1719,29 @@ static void blit_fb(int fd, uint16_t *fb) {
             p += w; rem -= w;
         }
     }
+}
+
+static void draw_firmware_update_overlay(int fd, uint16_t *fb) {
+    if (!firmware_update_active) return;
+    fill_rect(frame_buf, 0, 0, LW, LH, 5, 15, 32, 255);
+    fill_rect(frame_buf, 320, 220, 640, 280, 15, 35, 66, 255);
+    draw_border(frame_buf, 320, 220, 640, 280, 5, 62, 157, 231, 255);
+    draw_text(frame_buf, 390, 260, "FIRMWARE UPDATE", 3, 235, 247, 255, 255);
+    draw_text(frame_buf, 450, 310, "DO NOT POWER OFF", 2, 235, 247, 255, 255);
+    fill_rect(frame_buf, 370, 370, 540, 34, 2, 8, 18, 255);
+    fill_rect(frame_buf, 370, 370, 540 * firmware_update_progress / 100, 34, 36, 143, 232, 255);
+    fill_rect(frame_buf, 370, 370, 540, 3, 235, 247, 255, 255);
+    fill_rect(frame_buf, 370, 401, 540, 3, 62, 157, 231, 255);
+    char pct[5];
+    int v = firmware_update_progress;
+    pct[0] = (char)('0' + v / 100);
+    pct[1] = (char)('0' + (v / 10) % 10);
+    pct[2] = (char)('0' + v % 10);
+    pct[3] = 0;
+    draw_text(frame_buf, 570, 415, pct, 9, 235, 247, 255, 255);
+    fill_rect(frame_buf, 750, 463, 8, 8, 235, 247, 255, 255);
+    fill_rect(frame_buf, 750, 478, 8, 8, 235, 247, 255, 255);
+    blit_fb(fd, fb);
 }
 
 #include "mt6592_audio.h"
@@ -3327,6 +3370,7 @@ void _start(void) {
         else if (is_portrait) render_psp_phone_portrait(fd, fb, tick);
         else if (p_screen == PS_BROWSER) { p_render_browser(tick); blit_fb(fd, fb); }
         else render_xmb_landscape(fd, fb, tick);
+        draw_firmware_update_overlay(fd, fb);
 
         tick = (tick + 2) & 255;
         for (int slice = 0; slice < 3; slice++) { sleep_ms(11); mt6592_audio_pump(); }

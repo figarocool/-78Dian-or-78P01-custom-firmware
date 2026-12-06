@@ -7,12 +7,20 @@ STATE=/persist/firmware-update
 UPDATE_ROOT=/mnt/internal/PSP/UPDATE
 TXN=$STATE/txn
 STATUS=$STATE/status
+PROGRESS=$STATE/progress
 BOOT_OFFSET_SECTORS=60672        # scatter 0x01da0000 / 512
 BOOT_REGION_BYTES=10485760       # 10 MiB BOOTIMG slot, before RECOVERY
 SYSTEM_CAPACITY_BYTES=838860800  # mmcblk0p5 / ANDROID from scatter
 mkdir -p "$STATE" || exit 1
 status() { printf '%s\n' "$1" > "$STATUS"; sync; printf '%s\n' "$1"; }
-fail() { status "$1"; exit 1; }
+set_progress() { printf '%s\n' "$1" > "$PROGRESS"; }
+fail() {
+    # If XMB stopped Wi-Fi for this update, restore it if installation aborts.
+    : > "$STATE/renderer-stop"
+    if [ -f "$STATE/restore-wifi" ]; then rm -f /persist/wifi/off; fi
+    status "$1"
+    exit 1
+}
 get_header_value() { sed -n "s/^$1=//p" "$2" | head -n 1 | tr -d '\r'; }
 sha_file() { "$BB" sha256sum "$1" | cut -d ' ' -f 1; }
 is_78p01() {
@@ -98,6 +106,11 @@ help|-h|--help)
 esac
 MODE=$1
 PKG=${2:-$UPDATE_ROOT/PSPPhone-update.PUP78}
+if [ "$MODE" = install ]; then
+    rm -f "$STATE/renderer-stop"
+    set_progress 1
+    status 'VERIFICA PUP78 IN CORSO'
+fi
 [ -f "$PKG" ] || fail 'FILE PUP78 NON TROVATO'
 [ "$(id -u)" = 0 ] || fail 'SERVONO I PERMESSI ROOT'
 is_78p01 || fail 'DISPOSITIVO NON COMPATIBILE: ATTESO MUCH SNAIL 78P01'
@@ -116,6 +129,7 @@ case "$payload_expected:$payload_hash" in *[!0-9a-f:]*) fail 'HEADER PUP78 NON V
 payload_actual=$(wc -c < "$STAGE/payload.tgz" | tr -d ' ')
 [ "$payload_actual" = "$payload_expected" ] || fail 'DIMENSIONE PAYLOAD PUP78 NON CORRISPONDE'
 [ "$(sha_file "$STAGE/payload.tgz")" = "$payload_hash" ] || fail 'SHA256 PAYLOAD PUP78 ERRATO'
+set_progress 5
 "$BB" tar -tzf "$STAGE/payload.tgz" > "$STAGE/list" 2>/dev/null || fail 'ARCHIVIO PUP78 DANNEGGIATO'
 while IFS= read -r member; do
     case "$member" in manifest.txt|manifest.sha256|boot-pspphone.img|system-pspphone.img) ;;
@@ -133,6 +147,7 @@ case "$target_kernel" in ''|*[!0-9.]*|.*|*.) fail 'VERSIONE KERNEL TARGET NON VA
 case "$target_kernel" in *.*.*) ;; *) fail 'VERSIONE KERNEL TARGET NON VALIDA';; esac
 [ "$(sed -n '6p' manifest.txt)" = 'ANDROID_ENCODING SPARSE_SINGLE_RAW_CHUNK' ] || fail 'FORMATO IMMAGINE ANDROID NON SUPPORTATO'
 "$BB" sha256sum -c manifest.sha256 || fail 'SHA256 IMMAGINI NON CORRETTO'
+set_progress 12
 boot_size=$(wc -c < boot-pspphone.img | tr -d ' ')
 sparse_size=$(wc -c < system-pspphone.img | tr -d ' ')
 [ "$boot_size" -gt 0 ] && [ "$boot_size" -le "$BOOT_REGION_BYTES" ] || fail 'BOOTIMG FUORI DAI LIMITI DELLA PARTIZIONE'
@@ -164,38 +179,81 @@ rm -rf "$UPDATE_ROOT"/ROLLBACK-*
 mkdir -p "$backup" || fail 'IMPOSSIBILE PREPARARE IL BACKUP'
 status 'BACKUP DEL SISTEMA IN CORSO'
 blocks=$((raw_size / 4096))
-"$BB" dd if=/dev/mmcblk0p5 of="$backup/system.raw.img" bs=4096 count="$blocks" || fail 'BACKUP ANDROID FALLITO'
+chunk_bytes=$((32 * 1024 * 1024))
+offset=0
+while [ "$offset" -lt "$raw_size" ]; do
+    count=$chunk_bytes
+    remain=$((raw_size - offset))
+    [ "$remain" -ge "$count" ] || count=$remain
+    "$BB" dd if=/dev/mmcblk0p5 of="$backup/system.raw.img" bs=4M \
+        iflag=skip_bytes,count_bytes skip="$offset" count="$count" \
+        oflag=seek_bytes seek="$offset" conv=notrunc,fsync || fail 'BACKUP ANDROID FALLITO'
+    offset=$((offset + count))
+    set_progress $((12 + offset * 10 / raw_size))
+done
 "$BB" dd if=/dev/mmcblk0 of="$backup/boot.raw.img" bs=512 skip="$BOOT_OFFSET_SECTORS" count=$((BOOT_REGION_BYTES / 512)) || fail 'BACKUP BOOTIMG FALLITO'
 printf 'DEVICE MUCH_SNAIL_78P01\nSYSTEM_RAW_BYTES %s\n' "$raw_size" > "$backup/manifest.txt"
 (cd "$backup" && sha256sum system.raw.img boot.raw.img > manifest.sha256) || fail 'MANIFEST BACKUP FALLITO'
 sync
 printf '%s\n' "$backup" > "$TXN" || fail 'IMPOSSIBILE SALVARE IL JOURNAL DI RECUPERO'
 sync
-status 'AGGIORNAMENTO: CHIUSURA SERVIZI E SCRITTURA SYSTEM'
+set_progress 24
+status 'CHIUSURA SERVIZI; PREPARAZIONE SCRITTURA'
 # The installer runs from initramfs; terminate services whose binaries/libraries
 # live in /system before unmounting it. USB shell and PID 1 remain available.
 for proc in psp_remote_view wpa_supplicant udhcpc dropbear ftpd smbd nmbd md1_fsd mnld gps_hal_runner; do
     "$BB" killall "$proc" >/dev/null 2>&1 || true
 done
 sleep 1
-"$BB" umount /system >/dev/null 2>&1 || true
-if grep -q ' /system ' /proc/mounts; then
+attempt=0
+while grep -q ' /system ' /proc/mounts && [ "$attempt" -lt 20 ]; do
+    # Stop every remaining mapper of /system, including the USB shell helper
+    # forked from XMB, then retry in case init respawned a daemon.
+    "$BB" fuser -km /system >/dev/null 2>&1 || true
+    sleep 1
+    "$BB" umount /system >/dev/null 2>&1 || true
+    attempt=$((attempt + 1))
+done
+grep -q ' /system ' /proc/mounts && {
     rm -f "$TXN"; sync; fail 'SYSTEM ANCORA IN USO: AGGIORNAMENTO ANNULLATO'
-fi
-"$BB" dd if=system-pspphone.img of=/dev/mmcblk0p5 bs=4M iflag=skip_bytes skip=40 conv=fsync || {
-    restore_live_system "$backup" || fail 'SCRITTURA ANDROID FALLITA: RECUPERO AL PROSSIMO AVVIO'; fail 'SCRITTURA ANDROID FALLITA: FIRMWARE RIPRISTINATO'
 }
+set_progress 25
+status 'SCRITTURA ANDROID IN CORSO'
+# This renderer is in initramfs, so it remains alive after the XMB and
+# /system have been unmounted. It paints progress directly to /dev/fb0.
+if [ -x /bin/psp-update-progress ]; then
+    /bin/psp-update-progress >/dev/null 2>&1 &
+fi
+offset=0
+while [ "$offset" -lt "$raw_size" ]; do
+    count=$chunk_bytes
+    remain=$((raw_size - offset))
+    [ "$remain" -ge "$count" ] || count=$remain
+    "$BB" dd if=system-pspphone.img of=/dev/mmcblk0p5 bs=4M \
+        iflag=skip_bytes,count_bytes skip=$((40 + offset)) count="$count" \
+        oflag=seek_bytes seek="$offset" conv=notrunc,fsync || {
+            restore_live_system "$backup" || fail 'SCRITTURA ANDROID FALLITA: RECUPERO AL PROSSIMO AVVIO'
+            fail 'SCRITTURA ANDROID FALLITA: FIRMWARE RIPRISTINATO'
+        }
+    offset=$((offset + count))
+    set_progress $((25 + offset * 55 / raw_size))
+done
 sync
-status 'ANDROID SCRITTO; AGGIORNAMENTO DEL BOOT'
+set_progress 82
+status 'ANDROID SCRITTO; AGGIORNAMENTO BOOT'
 "$BB" dd if=boot-pspphone.img of=/dev/mmcblk0 bs=512 seek="$BOOT_OFFSET_SECTORS" conv=notrunc,fsync || {
     restore_live_system "$backup" || fail 'SCRITTURA BOOTIMG FALLITA: RECUPERO AL PROSSIMO AVVIO'; fail 'SCRITTURA BOOTIMG FALLITA: FIRMWARE RIPRISTINATO'
 }
 sync
 # Verify the actual bytes on the eMMC before clearing the recovery journal.
+set_progress 88
+status 'VERIFICA ANDROID SCRITTO'
 written_raw_hash=$("$BB" dd if=/dev/mmcblk0p5 bs=4096 count="$blocks" 2>/dev/null | "$BB" sha256sum | cut -d ' ' -f 1)
 [ "$written_raw_hash" = "$raw_hash" ] || {
     restore_live_system "$backup" || fail 'VERIFICA ANDROID FALLITA: RECUPERO AL PROSSIMO AVVIO'; fail 'VERIFICA ANDROID FALLITA: FIRMWARE RIPRISTINATO'
 }
+set_progress 96
+status 'VERIFICA BOOTIMG SCRITTO'
 written_boot_hash=$("$BB" dd if=/dev/mmcblk0 bs=1M iflag=skip_bytes,count_bytes skip=$((BOOT_OFFSET_SECTORS * 512)) count="$boot_size" 2>/dev/null | "$BB" sha256sum | cut -d ' ' -f 1)
 expected_boot_hash=$(awk '$2=="boot-pspphone.img" {print $1}' manifest.sha256)
 [ "$written_boot_hash" = "$expected_boot_hash" ] || {
@@ -207,7 +265,10 @@ else
     final_status='FIRMWARE AGGIORNATO E VERIFICATO; BACKUP DA ELIMINARE; RIAVVIO'
 fi
 rm -f "$TXN"
-rm -f /persist/wifi/off
+if [ -f "$STATE/restore-wifi" ]; then
+    rm -f /persist/wifi/off "$STATE/restore-wifi"
+fi
+set_progress 100
 sync
 status "$final_status"
 "$BB" reboot -f

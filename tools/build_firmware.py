@@ -869,6 +869,12 @@ def main():
     updater = os.path.join(INITRAMFS, "bin/psp-update")
     shutil.copy2(os.path.join(ROOT, "tools/psp_update.sh"), updater)
     os.chmod(updater, 0o755)
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=arm-linux-gnueabihf -mcpu=cortex-a7 -O2 "
+        f"-ffreestanding -fno-builtin -nostdlib -static -fuse-ld=/usr/lib/llvm-15/bin/ld.lld "
+        f"-Wl,--build-id=none -e _start {ROOT}/tools/psp_update_progress.c "
+        f"-o {INITRAMFS}/bin/psp-update-progress"
+    )
 
     # 2. Build /system staging directory (for ANDROID partition, /dev/mmcblk0p5, 800 MiB max)
     if os.path.exists(STAGE_SYS): shutil.rmtree(STAGE_SYS)
