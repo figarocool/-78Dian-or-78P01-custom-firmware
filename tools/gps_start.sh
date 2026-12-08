@@ -21,21 +21,22 @@ while [ ! -e /dev/stpgps ] && [ "$tries" -lt 30 ]; do
 done
 [ -e /dev/stpgps ] || exit 20
 
-# The stock 78P01 HAL opens /dev/gps. Our replacement kernel module exposes
-# the receiver as a misc device at /dev/stpgps (major 10, minor 266), so a
-# major-191 node would point at no driver. Alias the stock name to the real
-# device node instead.
-if [ "$(readlink /dev/gps 2>/dev/null || true)" != "/dev/stpgps" ]; then
+# The stock HAL and libmnlp both open /dev/gps, the mt3326 power-control
+# node, while libmnlp alone owns the single-open receiver /dev/stpgps.
+# Aliasing /dev/gps to /dev/stpgps made the HAL's open fail with EBUSY.
+# mt6592_gps_compat.ko provides /dev/gps plus the sysfs controls mnld writes.
+if [ -L /dev/gps ] || { [ -e /dev/gps ] && [ ! -c /dev/gps ]; }; then
     rm -f /dev/gps
-    /bin/ln -s /dev/stpgps /dev/gps
 fi
-
-# Stock MTK mnld writes these class attributes before it opens the receiver.
-# This firmware's GPS kernel driver uses /dev/stpgps and does not provide them.
 if [ ! -e /sys/class/gpsdrv/gps/status ]; then
     /bin/insmod /system/lib/modules/mt6592_gps_compat.ko
 fi
 [ -e /sys/class/gpsdrv/gps/status ] || exit 22
+if [ ! -c /dev/gps ] && [ -r /sys/class/misc/gps/dev ]; then
+    devnum=$(cat /sys/class/misc/gps/dev)
+    mknod /dev/gps c "${devnum%%:*}" "${devnum##*:}"
+fi
+[ -c /dev/gps ] || exit 23
 
 if [ ! -S /dev/socket/mnld ] || ! grep -Fq '/dev/socket/mnld' /proc/net/unix; then
     # A previous crash may leave a stale socket node behind. /proc/net/unix
@@ -50,4 +51,8 @@ while { [ ! -S /dev/socket/mnld ] || ! grep -Fq '/dev/socket/mnld' /proc/net/uni
 done
 [ -S /dev/socket/mnld ] && grep -Fq '/dev/socket/mnld' /proc/net/unix || exit 21
 
-exec /system/bin/gps_hal_runner
+# The stock HAL waits for Android's init.svc.mnld property, which only the
+# preload shim can answer on this firmware (mnld was started above).
+# Keep HAL diagnostics off the framebuffer console.
+export LD_PRELOAD=/system/lib/libpsp_gpsprops.so
+exec /system/bin/gps_hal_runner 2>/tmp/gps_hal.log

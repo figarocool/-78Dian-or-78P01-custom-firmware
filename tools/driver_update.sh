@@ -11,7 +11,7 @@ write_status() { printf '%s\n' "$1" > "$STATUS"; sync; }
 remount_ro() { "$BB" mount -o remount,ro /system >/dev/null 2>&1 || true; }
 path_for() {
     case "$1" in
-        mt6592_cam.ko|mt6592_gps_compat.ko|mt6592_md1.ko|wlan_mt.ko) printf 'lib/modules/%s' "$1";;
+        mt6592_cam.ko|mt6592_gps_compat.ko|mt6592_vcodec.ko|mt6592_md1.ko|wlan_mt.ko) printf 'lib/modules/%s' "$1";;
         modem_1_wg_n.img) printf 'lib/firmware/%s' "$1";;
         md1_fsd) printf 'bin/%s' "$1";;
         *) return 1;;
@@ -20,7 +20,7 @@ path_for() {
 restore_transaction() {
     [ -f "$STATE/txn" ] || return 0
     "$BB" mount -o remount,rw /system || return 1
-    for name in mt6592_cam.ko mt6592_gps_compat.ko mt6592_md1.ko wlan_mt.ko modem_1_wg_n.img md1_fsd; do
+    for name in mt6592_cam.ko mt6592_gps_compat.ko mt6592_vcodec.ko mt6592_md1.ko wlan_mt.ko modem_1_wg_n.img md1_fsd; do
         rel=$(path_for "$name") || continue
         if [ -f "$BACKUP/$rel" ]; then
             mkdir -p "$SYSTEM/${rel%/*}" || { remount_ro; return 1; }

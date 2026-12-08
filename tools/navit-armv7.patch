@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index ba17b94..eff7a3a 100755
+index ba17b94c..eff7a3af 100755
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -269,7 +269,7 @@ find_package(SDL_image)
@@ -12,7 +12,7 @@ index ba17b94..eff7a3a 100755
  find_package(PNG)
  find_package(Python2 COMPONENTS Interpreter Development)
 diff --git a/navit/debug.c b/navit/debug.c
-index ff76ca4..545332a 100644
+index ff76ca4e..545332af 100644
 --- a/navit/debug.c
 +++ b/navit/debug.c
 @@ -47,7 +47,7 @@
@@ -43,7 +43,7 @@ index ff76ca4..545332a 100644
  #    endif
  
 diff --git a/navit/file.c b/navit/file.c
-index 6c883cd..d71c1a1 100644
+index 6c883cd3..d71c1a1e 100644
 --- a/navit/file.c
 +++ b/navit/file.c
 @@ -374,7 +374,7 @@ static void file_process_headers(struct file *file, unsigned char *headers) {
@@ -56,7 +56,7 @@ index 6c883cd..d71c1a1 100644
  #else
          file->size = atoll(cl);
 diff --git a/navit/graphics/gtk_drawing_area/graphics_gtk_drawing_area.c b/navit/graphics/gtk_drawing_area/graphics_gtk_drawing_area.c
-index 3d1ab36..0faa0e2 100644
+index 3d1ab362..17b19664 100644
 --- a/navit/graphics/gtk_drawing_area/graphics_gtk_drawing_area.c
 +++ b/navit/graphics/gtk_drawing_area/graphics_gtk_drawing_area.c
 @@ -35,6 +35,7 @@
@@ -67,8 +67,81 @@ index 3d1ab36..0faa0e2 100644
  #include <locale.h> /* For WIN32 */
  #include <math.h>
  #include <signal.h>
+@@ -674,6 +675,31 @@ static gint expose(GtkWidget *widget, GdkEventExpose *event, gpointer user_data)
+     return FALSE;
+ }
+ 
++#if GTK_CHECK_VERSION(3, 0, 0)
++/* GTK3 removed "expose_event": without a "draw" handler the window stays
++ * blank. Paint the same backing surface and overlays from the GTK3 signal. */
++static gboolean draw_gtk3(GtkWidget *widget, cairo_t *cairo, gpointer user_data) {
++    struct graphics_priv *gra = user_data;
++    struct graphics_priv *overlay;
++    GdkRectangle area = {0, 0, gtk_widget_get_allocated_width(widget), gtk_widget_get_allocated_height(widget)};
++
++    gra->visible = 1;
++    if (!gra->cairo)
++        configure(widget, NULL, user_data);
++    if (!gra->cairo)
++        return FALSE;
++    if ((gra->p.x || gra->p.y) && gra->background_gc) {
++        set_drawing_color(cairo, gra->background_gc->c);
++        cairo_paint(cairo);
++    }
++    cairo_set_source_surface(cairo, cairo_get_target(gra->cairo), gra->p.x, gra->p.y);
++    cairo_paint(cairo);
++    for (overlay = gra->overlays; overlay; overlay = overlay->next)
++        overlay_draw(gra, overlay, &area, cairo);
++    return FALSE;
++}
++#endif
++
+ static int tv_delta(struct timeval *old, struct timeval *new) {
+     if (new->tv_sec - old->tv_sec >= INT_MAX / 1000)
+         return INT_MAX;
+@@ -921,6 +947,13 @@ static void get_data_window(struct graphics_priv *this, unsigned int xid) {
+         this->win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+     else
+         this->win = gtk_plug_new(xid);
++    if (this->win_w <= 0 || this->win_h <= 0) {
++        GdkScreen *screen = gtk_widget_get_screen(this->win);
++        this->win_w = screen ? gdk_screen_get_width(screen) : 792;
++        this->win_h = screen ? gdk_screen_get_height(screen) : 547;
++        gtk_window_set_decorated(GTK_WINDOW(this->win), FALSE);
++        gtk_window_move(GTK_WINDOW(this->win), 0, 0);
++    }
+     gtk_window_set_default_size(GTK_WINDOW(this->win), this->win_w, this->win_h);
+     dbg(lvl_debug, "h= %i, w= %i", this->win_h, this->win_w);
+     gtk_window_set_title(GTK_WINDOW(this->win), this->window_title);
+@@ -1122,10 +1155,12 @@ static struct graphics_priv *graphics_gtk_drawing_area_new(struct navit *nav, st
+     struct graphics_priv *this = graphics_gtk_drawing_area_new_helper(meth);
+     this->nav = nav;
+     this->widget = draw;
+-    this->win_w = 792;
++    /* 0 = use the whole X screen. The PSP Phone has no window manager, so a
++     * fixed default size leaves a small window in the corner of the panel. */
++    this->win_w = 0;
+     if ((attr = attr_search(attrs, attr_w)))
+         this->win_w = attr->u.num;
+-    this->win_h = 547;
++    this->win_h = 0;
+     if ((attr = attr_search(attrs, attr_h)))
+         this->win_h = attr->u.num;
+     this->timeout = 100;
+@@ -1141,7 +1176,11 @@ static struct graphics_priv *graphics_gtk_drawing_area_new(struct navit *nav, st
+     this->cbl = cbl;
+     gtk_widget_set_events(draw, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK
+                                     | GDK_KEY_PRESS_MASK);
++#if GTK_CHECK_VERSION(3, 0, 0)
++    g_signal_connect(G_OBJECT(draw), "draw", G_CALLBACK(draw_gtk3), this);
++#else
+     g_signal_connect(G_OBJECT(draw), "expose_event", G_CALLBACK(expose), this);
++#endif
+     g_signal_connect(G_OBJECT(draw), "configure_event", G_CALLBACK(configure), this);
+     g_signal_connect(G_OBJECT(draw), "button_press_event", G_CALLBACK(button_press), this);
+     g_signal_connect(G_OBJECT(draw), "button_release_event", G_CALLBACK(button_release), this);
 diff --git a/navit/gui/gtk/destination.c b/navit/gui/gtk/destination.c
-index 006e6a9..5dd471f 100644
+index 006e6a92..5dd471f9 100644
 --- a/navit/gui/gtk/destination.c
 +++ b/navit/gui/gtk/destination.c
 @@ -30,6 +30,7 @@
@@ -80,7 +153,7 @@ index 006e6a9..5dd471f 100644
  #include <string.h>
  #include <unistd.h>
 diff --git a/navit/gui/gtk/gui_gtk_poi.c b/navit/gui/gtk/gui_gtk_poi.c
-index 8ee1b12..222b614 100644
+index 8ee1b127..222b614e 100644
 --- a/navit/gui/gtk/gui_gtk_poi.c
 +++ b/navit/gui/gtk/gui_gtk_poi.c
 @@ -33,6 +33,7 @@
@@ -92,7 +165,7 @@ index 8ee1b12..222b614 100644
  
  #include "navigation.h" /* for FEET_PER_METER and other conversion factors. */
 diff --git a/navit/gui/gtk/gui_gtk_window.c b/navit/gui/gtk/gui_gtk_window.c
-index f6ca056..12d2112 100644
+index f6ca0560..12d21128 100644
 --- a/navit/gui/gtk/gui_gtk_window.c
 +++ b/navit/gui/gtk/gui_gtk_window.c
 @@ -47,6 +47,7 @@
@@ -104,7 +177,7 @@ index f6ca056..12d2112 100644
  #ifdef USE_HILDON
  #    include "hildon/hildon-defines.h"
 diff --git a/navit/gui/internal/gui_internal.c b/navit/gui/internal/gui_internal.c
-index 19b5ba8..21d5efc 100644
+index 19b5ba89..21d5efcb 100644
 --- a/navit/gui/internal/gui_internal.c
 +++ b/navit/gui/internal/gui_internal.c
 @@ -753,13 +753,13 @@ static void gui_internal_cmd_view_attribute_details(struct gui_priv *this, struc
@@ -125,7 +198,7 @@ index 19b5ba8..21d5efc 100644
              default:
                  break;
 diff --git a/navit/gui/internal/gui_internal_gesture.c b/navit/gui/internal/gui_internal_gesture.c
-index 9b8d5a5..8eee1f7 100644
+index 9b8d5a51..8eee1f76 100644
 --- a/navit/gui/internal/gui_internal_gesture.c
 +++ b/navit/gui/internal/gui_internal_gesture.c
 @@ -4,6 +4,7 @@

@@ -17,6 +17,9 @@ import tarfile, sys, struct, shutil, subprocess, gzip, hashlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RELEASE = os.path.join(ROOT, "release")
 STAGE_SYS = os.path.join(ROOT, "work/stage-system")
+# Mesa rebuilt for the phone (emu/build.sh: NEON, lima fixes in
+# emu/patches/mesa-78p01.patch). Wins over the Alpine copy in the sysroot.
+MESA_LIB = os.path.join(ROOT, "emu/mesa/install/usr/lib")
 STAGE_PER = os.path.join(ROOT, "work/stage-persist")
 INITRAMFS = os.path.join(ROOT, "work/initramfs-linux618")
 
@@ -186,6 +189,14 @@ def install_mtk_gps():
         "-fPIE", "-pie", runner_src, "-ldl", "-pthread", "-o", runner_dst,
     ], check=True)
 
+    # LD_PRELOAD shim: answers init.svc.mnld for the HAL (no Android property
+    # service here) and routes MediaTek xlog to stderr when PSP_GPS_XLOG=1.
+    subprocess.run([
+        clang, "-mcpu=cortex-a7", "-O2", "-fPIC", "-shared", "-nostdlib++",
+        os.path.join(ROOT, "tools/gps_props_preload.c"),
+        "-o", os.path.join(STAGE_SYS, "lib/libpsp_gpsprops.so"),
+    ], check=True)
+
     mnld_src = os.path.join(ROOT, "tools/gps_mnld_socket.c")
     mnld_dst = os.path.join(STAGE_SYS, "bin/gps_mnld_socket")
     run(
@@ -229,6 +240,53 @@ def install_mtk_camera():
     # refreshed together from the driver update package without a kernel flash.
     md1_dst = os.path.join(STAGE_SYS, "lib/modules/mt6592_md1.ko")
     shutil.copy2(os.path.join(module_dir, "mt6592_md1.ko"), md1_dst)
+    # VDEC/M4U/SMI hardware video decoder: out-of-tree module, not loaded at
+    # boot; whoever needs /dev/Vcodec inserts it on demand.
+    vcodec_dir = os.path.join(ROOT, "drivers/mt6592-vcodec")
+    subprocess.run([
+        "make", "-C", kernel_src, f"O={kernel_out}", f"M={vcodec_dir}",
+        "ARCH=arm", "LLVM=/usr/lib/llvm-18/bin/",
+        "LD=/usr/bin/ld.lld-15", "HOSTLD=/usr/bin/ld.lld-15", "modules",
+    ], check=True)
+    shutil.copy2(os.path.join(vcodec_dir, "mt6592_vcodec.ko"),
+                 os.path.join(STAGE_SYS, "lib/modules/mt6592_vcodec.ko"))
+    install_mtk_vdec()
+
+
+def install_mtk_vdec():
+    """Hardware video decoding for the player: the stock MTK libvcodecdrv
+    (Bionic) driven by psp_vdec_helper, which the musl player starts with
+    LD_LIBRARY_PATH=/system/lib/vdec:/system/lib. The decoder's libraries
+    stay in lib/vdec so names like libz/libutils never shadow musl ones;
+    Bionic core libraries already installed for the GPS are shared."""
+    import filecmp
+    stock = os.path.join(ROOT, "work/much-system")
+    vdec_lib = os.path.join(STAGE_SYS, "lib/vdec")
+    os.makedirs(vdec_lib, exist_ok=True)
+    if not os.path.isfile(os.path.join(STAGE_SYS, "bin/linker")):
+        shutil.copy2(os.path.join(stock, "bin/linker"), os.path.join(STAGE_SYS, "bin/linker"))
+    pending = ["libvcodecdrv.so", "libvcodec_utility.so"]   # dlopen()ed by the helper
+    seen = set()
+    while pending:
+        soname = pending.pop()
+        if soname in seen:
+            continue
+        seen.add(soname)
+        src = os.path.join(stock, "lib", soname)
+        if not os.path.isfile(src):
+            raise ValueError(f"Libreria Bionic VDEC mancante nel firmware stock: {soname}")
+        shared = os.path.join(STAGE_SYS, "lib", soname)
+        if not (os.path.isfile(shared) and filecmp.cmp(src, shared, shallow=False)):
+            shutil.copy2(src, os.path.join(vdec_lib, soname))
+        pending.extend(elf_needed(src))
+    clang = os.path.join(ANDROID_NDK_BIN, "armv7a-linux-androideabi22-clang")
+    if not os.path.isfile(clang):
+        raise ValueError(f"Android NDK clang mancante: {clang}")
+    subprocess.run([
+        clang, "-mcpu=cortex-a7", "-mfpu=neon", "-O2", "-fPIE", "-pie",
+        os.path.join(ROOT, "tools/psp_vdec_helper.c"), "-ldl",
+        "-o", os.path.join(STAGE_SYS, "bin/psp_vdec_helper"),
+    ], check=True)
 
 
 def install_ppsspp():
@@ -253,7 +311,7 @@ def install_ppsspp():
         seen.add(name)
         # Our own SDL2 build (emu/build.sh) wins over Alpine's: Alpine's crashes at
         # start without udev, and ours carries only kmsdrm/GLES/evdev/ALSA.
-        for d in (os.path.join(ROOT, "emu/sdl2-install/lib"), os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
+        for d in (os.path.join(ROOT, "emu/sdl2-install/lib"), MESA_LIB, os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
             src = os.path.join(d, name)
             if os.path.exists(src):
                 break
@@ -272,6 +330,11 @@ def install_ppsspp():
     # alsa-lib: only what the phone has. Games/apps get "default" = plug (rate,
     # format and channel conversion) on card 0 device 0 = AFE DL1; the firmware
     # UI uses device 1 (DL2) directly. The hardware mixes both.
+    # Bluetooth headphones: while an A2DP device is connected the firmware
+    # writes /tmp/bt-audio.conf (mt6592_bt.h), which turns "default" into the
+    # bluez-alsa PCM. A missing file is ignored (errors false).
+    BT_AUDIO_HOOK = ("@hooks [\n\t{\n\t\tfunc load\n\t\tfiles [ \"/tmp/bt-audio.conf\" ]\n"
+                     "\t\terrors false\n\t}\n]\n")
     alsa = os.path.join(STAGE_SYS, "share/alsa")
     os.makedirs(alsa, exist_ok=True)
     with open(os.path.join(alsa, "pspphone.conf"), "w") as f:
@@ -285,7 +348,25 @@ def install_ppsspp():
             "ctl.hw {\n\t@args [ CARD ]\n\t@args.CARD { type string default \"0\" }\n"
             "\ttype hw\n\tcard $CARD\n}\n"
             "pcm.!default {\n\ttype plug\n\tslave.pcm \"hw:0,0\"\n}\n"
-            "ctl.!default {\n\ttype hw\n\tcard 0\n}\n")
+            "ctl.!default {\n\ttype hw\n\tcard 0\n}\n"
+            + BT_AUDIO_HOOK)
+    # Web browser: "default" is the bare AFE DL1 (44.1 kHz S16 stereo only), so
+    # GStreamer resamples the page audio itself (YouTube is 48 kHz Opus). Through
+    # "plug" the resampled period sizes break the AFE's 32-byte steps and
+    # hw_params fails (silent video); dmix would avoid it but needs SysV IPC.
+    with open(os.path.join(alsa, "pspphone-web.conf"), "w") as f:
+        f.write(
+            "# PSP Phone browser: card 0 device 0 without plug (see build_firmware.py)\n"
+            "pcm.hw {\n\t@args [ CARD DEV SUBDEV ]\n"
+            "\t@args.CARD { type string default \"0\" }\n"
+            "\t@args.DEV { type integer default 0 }\n"
+            "\t@args.SUBDEV { type integer default -1 }\n"
+            "\ttype hw\n\tcard $CARD\n\tdevice $DEV\n\tsubdevice $SUBDEV\n}\n"
+            "ctl.hw {\n\t@args [ CARD ]\n\t@args.CARD { type string default \"0\" }\n"
+            "\ttype hw\n\tcard $CARD\n}\n"
+            "pcm.!default {\n\ttype hw\n\tcard 0\n\tdevice 0\n}\n"
+            "ctl.!default {\n\ttype hw\n\tcard 0\n}\n"
+            + BT_AUDIO_HOOK)
     shutil.copy2(os.path.realpath(os.path.join(SYSROOT, "lib/ld-musl-armhf.so.1")),
                  os.path.join(lib, "ld-musl-armhf.so.1"))
     # Built-in PSP boot and gameboot WAV sounds
@@ -295,12 +376,149 @@ def install_ppsspp():
         src_wav = os.path.join(ROOT, "assets/sounds", fn)
         if os.path.exists(src_wav):
             shutil.copy2(src_wav, os.path.join(snd_dst, fn))
+    install_ringtones(os.path.join(snd_dst, "ringtones"))
+    install_speech_params(os.path.join(snd_dst, "speech"))
+    install_apns(os.path.join(STAGE_SYS, "share/pspphone/apns.txt"))
     os.symlink("ld-musl-armhf.so.1", os.path.join(lib, "libc.musl-armv7.so.1"))
     link = os.path.join(INITRAMFS, "lib/ld-musl-armhf.so.1")
     os.makedirs(os.path.dirname(link), exist_ok=True)
     if os.path.lexists(link):
         os.remove(link)
     os.symlink("/system/lib/ld-musl-armhf.so.1", link)
+
+
+# Modem speech enhancement parameters (NB 1444 bytes, WB 2416 bytes): the stock
+# NVRAM defaults from libcustom_nvram.so, sent to MD1 by ui/modem_ctl.h at each
+# modem boot as stock SpeechDriverLAD does. Extracted here, not stored in git.
+SPEECH_PARAMS = [("speech_custom_default", 1444, "nb.bin"),
+                 ("wb_speech_custom_default", 2416, "wb.bin")]
+
+
+def install_apns(dst):
+    """mccmnc -> internet APN for any SIM (ui/modem_ctl.h md_data_apn).
+    Sources: tools/data/apns-conf.xml (LineageOS, with MVNO entries matched
+    by SPN or IMSI), then the stock Android apns-conf.xml for networks the
+    first one lacks. Line format: "<mccmnc> <apn>[ spn|imsi <value>]"."""
+    import re
+    lines, base_seen = [], set()
+    for src in (os.path.join(ROOT, "tools/data/apns-conf.xml"),
+                os.path.join(ROOT, "work/much-system/etc/apns-conf.xml")):
+        if not os.path.isfile(src):
+            print(f"APN: {src} assente")
+            continue
+        xml = open(src, encoding="utf-8", errors="replace").read()
+        new_base = set()
+        for body in re.findall(r"<apn\b(.*?)/?>", xml, re.S):
+            a = dict(re.findall(r'(\w+)="([^"]*)"', body))
+            types = [t.strip() for t in a.get("type", "default").split(",")]
+            if not ("default" in types or "*" in types or not a.get("type")):
+                continue
+            key = a.get("mcc", "") + a.get("mnc", "")
+            apn = a.get("apn", "").strip()
+            if not key.isdigit() or not apn or " " in apn:
+                continue
+            mv, val = a.get("mvno_type", ""), a.get("mvno_match_data", "").strip()
+            if mv in ("spn", "imsi") and val:
+                lines.append(f"{key} {apn} {mv} {val}")
+            elif not mv and key not in base_seen:
+                new_base.add(key)
+                lines.append(f"{key} {apn}")
+                base_seen.add(key)
+        base_seen |= new_base
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    # MVNO lines first so they win over the plain network entry
+    lines.sort(key=lambda l: (l.count(" ") < 2,))
+    with open(dst, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"APN: {len(lines)} voci ({len(base_seen)} reti)")
+
+
+def install_speech_params(dst):
+    lib = os.path.join(ROOT, "work/much-system/lib/libcustom_nvram.so")
+    if not os.path.isfile(lib):
+        raise ValueError("libcustom_nvram.so stock mancante: chiamate senza audio")
+    data = open(lib, "rb").read()
+    syms = subprocess.run(["readelf", "-Ws", "--dyn-syms", lib], check=True,
+                          capture_output=True, text=True).stdout
+    secs = subprocess.run(["readelf", "-WS", lib], check=True,
+                          capture_output=True, text=True).stdout
+    sections = []
+    for line in secs.splitlines():
+        f = line.replace("[ ", "[").split()
+        if len(f) > 5 and f[0].startswith("[") and f[2] in ("PROGBITS", "NOBITS"):
+            sections.append((int(f[3], 16), int(f[4], 16), int(f[5], 16)))
+    os.makedirs(dst, exist_ok=True)
+    for name, size, out in SPEECH_PARAMS:
+        addr = None
+        for line in syms.splitlines():
+            f = line.split()
+            if len(f) >= 8 and f[7] == name and int(f[2]) == size:
+                addr = int(f[1], 16)
+        if addr is None:
+            raise ValueError(f"{name} ({size} byte) non trovato in libcustom_nvram.so")
+        off = next(o + addr - va for va, o, sz in sections if va <= addr < va + sz)
+        with open(os.path.join(dst, out), "wb") as f:
+            f.write(data[off:off + size])
+    print("Speech params: NB 1444 + WB 2416 byte da libcustom_nvram.so")
+
+
+# Incoming-call ringtones for ui/ringer.h: stock Android ringtones of the phone,
+# converted to the 44.1 kHz 16-bit mono WAV the UI player maps directly.
+RINGTONES = [
+    ("01_CrazyFish_DIY.mp3", "CRAZYFISH.WAV"),  # stock default (ro.config.ringtone)
+    ("Ring_Classic_02.ogg", "RING_CLASSIC.WAV"),
+    ("Ring_Digital_02.ogg", "RING_DIGITAL.WAV"),
+    ("Ring_Synth_04.ogg", "RING_SYNTH.WAV"),
+    ("Backroad.ogg", "BACKROAD.WAV"),
+    ("CrayonRock.ogg", "CRAYON_ROCK.WAV"),
+    ("Champagne_Edition.ogg", "CHAMPAGNE.WAV"),
+]
+
+
+def install_ringtones(dst):
+    src_dir = os.path.join(ROOT, "work/much-system/media/audio/ringtones")
+    os.makedirs(dst, exist_ok=True)
+    for src, name in RINGTONES:
+        src_path = os.path.join(src_dir, src)
+        if not os.path.exists(src_path):
+            print(f"suoneria mancante: {src_path}")
+            continue
+        # Long tracks are cut to 20 s with a fade, the ringer loops them.
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", src_path,
+                        "-t", "20", "-af", "afade=t=out:st=19:d=1",
+                        "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le",
+                        os.path.join(dst, name)], check=True)
+    install_z1010_ringtones(dst)
+
+
+# Sony Ericsson Z1010 MIDI ringtones from the u32firmware project (the default
+# ringtone there is sony_ericsson.mid). Its .mp3 tones are truncated stubs.
+Z1010_RINGTONES_DIR = os.environ.get(
+    "Z1010_RINGTONES", os.path.expanduser("~/Scrivania/sorgenti/u32firmware/z1010_assets/fs/ringtones"))
+Z1010_RINGTONES = [("sony_ericsson.mid", "SONY_ERICSSON.WAV"),
+                   ("celesta.mid", "CELESTA.WAV"),
+                   ("greeting.mid", "GREETING.WAV")]
+SOUNDFONT = "/usr/share/sounds/sf2/FluidR3_GM.sf2"
+
+
+def install_z1010_ringtones(dst):
+    if not shutil.which("fluidsynth") or not os.path.isfile(SOUNDFONT):
+        print("fluidsynth/FluidR3_GM.sf2 assente: suonerie Z1010 saltate")
+        return
+    with tempfile.TemporaryDirectory(prefix="z1010-rt-") as tmp:
+        for src, name in Z1010_RINGTONES:
+            mid = os.path.join(Z1010_RINGTONES_DIR, src)
+            if not os.path.isfile(mid):
+                print(f"suoneria Z1010 mancante: {mid}")
+                continue
+            raw = os.path.join(tmp, name)
+            subprocess.run(["fluidsynth", "-ni", "-g", "1.0", "-r", "44100", "-F", raw,
+                            SOUNDFONT, mid], check=True, capture_output=True)
+            # Normalised (MIDI renders are quiet), cut to 20 s, mono 44.1 kHz.
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", raw,
+                            "-t", "20", "-af", "loudnorm=I=-9:TP=-1,afade=t=out:st=19:d=1",
+                            "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le",
+                            os.path.join(dst, name)], check=True)
 
 
 def install_busybox():
@@ -338,8 +556,8 @@ def install_webkit_browser():
     env = os.environ.copy()
     env["PKG_CONFIG_SYSROOT_DIR"] = SYSROOT
     env["PKG_CONFIG_LIBDIR"] = f"{SYSROOT}/usr/lib/pkgconfig:{SYSROOT}/usr/share/pkgconfig"
-    cflags = subprocess.check_output(["pkg-config", "--cflags", "webkit2gtk-4.1", "gtk+-3.0"], env=env, text=True).strip()
-    libs = subprocess.check_output(["pkg-config", "--libs", "webkit2gtk-4.1", "gtk+-3.0"], env=env, text=True).strip()
+    cflags = subprocess.check_output(["pkg-config", "--cflags", "webkit2gtk-4.1", "gtk+-3.0", "x11"], env=env, text=True).strip()
+    libs = subprocess.check_output(["pkg-config", "--libs", "webkit2gtk-4.1", "gtk+-3.0", "x11"], env=env, text=True).strip()
     wk_bin = os.path.join(bindir, "psp_webkit")
     run(
         f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
@@ -348,11 +566,28 @@ def install_webkit_browser():
     )
     subprocess.run([STRIP, "--strip-unneeded", wk_bin], check=True)
 
+    if not os.path.isfile(os.path.join(SYSROOT, "usr/bin/Xvfb")):
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"), "xvfb"], check=True)
+    if not os.path.isfile(os.path.join(SYSROOT, "usr/include/X11/extensions/XTest.h")):
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"), "libxtst-dev"], check=True)
+    if not os.path.isfile(os.path.join(SYSROOT, "usr/bin/espeak-ng")):
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"), "espeak-ng"], check=True)
+    maps_input = os.path.join(bindir, "psp_maps_input")
+    run(f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -fuse-ld=/usr/lib/llvm-15/bin/ld.lld "
+        f"{ROOT}/tools/psp_maps_input.c -lXtst -lX11 -o {maps_input}")
+    voice_data = "usr/share/espeak-ng-data"
+    for rel in ("phondata", "phonindex", "phontab", "intonations", "it_dict", "lang/roa/it"):
+        dst = os.path.join(STAGE_SYS, "share/espeak-ng-data", rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(os.path.join(SYSROOT, voice_data, rel), dst)
     # 2. Copy Xorg (fbdev + evdev for /dev/fb0), xkbcomp, WebKit helpers, GIO TLS, GdkPixbuf loaders
-    todo, seen = list(elf_needed(wk_bin)), set()
+    todo, seen = elf_needed(wk_bin) + elf_needed(maps_input), set()
     bins = [
         ("usr/libexec/Xorg", os.path.join(STAGE_SYS, "libexec/Xorg")),
+        ("usr/bin/espeak-ng", os.path.join(bindir, "espeak-ng")),
         ("usr/bin/xkbcomp", os.path.join(bindir, "xkbcomp")),
+        ("usr/bin/Xvfb", os.path.join(bindir, "Xvfb")),   # tools/make_sysroot.py xvfb
     ]
     for h in ("WebKitWebProcess", "WebKitNetworkProcess", "WebKitGPUProcess"):
         bins.append((f"usr/libexec/webkit2gtk-4.1/{h}", os.path.join(libexec, h)))
@@ -375,6 +610,8 @@ def install_webkit_browser():
         "videoparsersbad", "audioparsers", "libav", "vpx", "opus", "vorbis",
         "audioconvert", "audioresample", "videoconvertscale", "autodetect",
         "volume", "alsa",
+        # file manager "imposta come suoneria" (psp_ringtone.sh)
+        "wavenc", "wavparse", "id3demux", "flac",
     )
     gst_dir = "usr/lib/gstreamer-1.0"
     required = ("libgstlibav.so", "libgstmatroska.so", "libgstisomp4.so")
@@ -387,6 +624,7 @@ def install_webkit_browser():
     ]
     gst_files.append(("usr/libexec/gstreamer-1.0/gst-plugin-scanner",
                       "libexec/gstreamer-1.0/gst-plugin-scanner"))
+    gst_files.append(("usr/bin/gst-launch-1.0", "bin/gst-launch-1.0"))
     for rel, target in gst_files:
         src = os.path.join(SYSROOT, rel)
         if not os.path.isfile(src):
@@ -399,6 +637,20 @@ def install_webkit_browser():
     for name in required:
         if not os.path.isfile(os.path.join(libdir, "gstreamer-1.0", name)):
             raise ValueError(f"GStreamer: missing required media plugin {name}")
+    # pspvdech264: H.264 on the MT6592 hardware decoder (tools/gst_pspvdec.c,
+    # through psp_vdec_helper from install_mtk_vdec), ranked above avdec_h264
+    if not os.path.isfile(os.path.join(SYSROOT, "usr/include/gstreamer-1.0/gst/video/gstvideodecoder.h")):
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools/make_sysroot.py"),
+                        "gstreamer-dev", "gst-plugins-base-dev"], check=True)
+    gst_cflags = subprocess.check_output(["pkg-config", "--cflags", "gstreamer-video-1.0"], env=env, text=True).strip()
+    gst_libs = subprocess.check_output(["pkg-config", "--libs", "gstreamer-video-1.0"], env=env, text=True).strip()
+    pspvdec = os.path.join(libdir, "gstreamer-1.0/libgstpspvdec.so")
+    run(
+        f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -mfpu=neon -O2 -fPIC -shared "
+        f"-fuse-ld=/usr/lib/llvm-15/bin/ld.lld {ROOT}/tools/gst_pspvdec.c {gst_cflags} {gst_libs} -o {pspvdec}"
+    )
+    subprocess.run([STRIP, "--strip-unneeded", pspvdec], check=True)
 
     # Xorg modules (fbdev + evdev + shadowfb)
     xmod_src = os.path.join(SYSROOT, "usr/lib/xorg/modules")
@@ -439,10 +691,27 @@ def install_webkit_browser():
                 d = os.path.join(pix_dst, "loaders", fn)
                 subprocess.run([STRIP, "--strip-unneeded", "-o", d, s], check=True)
                 todo += elf_needed(s)
-        lc = os.path.join(pix_src, "loaders.cache")
-        if os.path.exists(lc):
-            txt = open(lc).read().replace("/usr/lib/gdk-pixbuf-2.0", "/system/lib/gdk-pixbuf-2.0")
-            open(os.path.join(pix_dst, "loaders.cache"), "w").write(txt)
+        # Alpine creates this cache at package installation. Our sysroot only
+        # extracts the archives, so query the ARM loaders before relocating them.
+        modules = sorted(os.path.join(pix_src, "loaders", fn)
+                         for fn in os.listdir(os.path.join(pix_src, "loaders")) if fn.endswith(".so"))
+        cache = subprocess.check_output([
+            "qemu-arm", "-L", SYSROOT, "-E", f"LD_LIBRARY_PATH={SYSROOT}/usr/lib:{SYSROOT}/lib",
+            os.path.join(SYSROOT, "usr/bin/gdk-pixbuf-query-loaders"), *modules
+        ], text=True)
+        if "libpixbufloader_svg.so" not in cache:
+            raise RuntimeError("GdkPixbuf: manca il loader SVG per le icone di Navit")
+        with open(os.path.join(pix_dst, "loaders.cache"), "w") as out:
+            out.write(cache.replace(pix_src, "/system/lib/gdk-pixbuf-2.0/2.10.0"))
+
+    # GdkPixbuf uses shared-mime-info to choose the SVG loader, including for
+    # Navit assets. Alpine normally generates mime.cache in a post-install hook.
+    with tempfile.TemporaryDirectory() as mime_dir:
+        shutil.copytree(os.path.join(SYSROOT, "usr/share/mime/packages"), os.path.join(mime_dir, "packages"))
+        subprocess.run(["update-mime-database", mime_dir], check=True)
+        dst = os.path.join(STAGE_SYS, "share/mime")
+        os.makedirs(dst, exist_ok=True)
+        shutil.copy2(os.path.join(mime_dir, "mime.cache"), dst)
 
     # Resolve all shared libraries recursively
     while todo:
@@ -453,7 +722,7 @@ def install_webkit_browser():
         dst = os.path.join(libdir, name)
         if os.path.exists(dst):
             continue
-        for d in (os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
+        for d in (MESA_LIB, os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
             src = next((os.path.join(root, name) for root, _, files in os.walk(d) if name in files), None)
             if src:
                 real = os.path.realpath(src)
@@ -485,6 +754,32 @@ def install_webkit_browser():
             '</fontconfig>\n'
         )
 
+    # Any audio file -> ringtone WAV (44.1 kHz mono, 60 s max)
+    with open(os.path.join(bindir, "psp_ringtone.sh"), "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            "# psp_ringtone.sh <audio file> <out.wav>  (UI file manager)\n"
+            "export LD_LIBRARY_PATH=/system/lib\n"
+            "export GST_PLUGIN_SYSTEM_PATH_1_0=/system/lib/gstreamer-1.0\n"
+            "export GST_PLUGIN_SCANNER=/system/libexec/gstreamer-1.0/gst-plugin-scanner\n"
+            "export GST_REGISTRY=/tmp/gst-registry-armv7.bin\n"
+            "TMP=\"$2.tmp\"\n"
+            "rm -f \"$TMP\"\n"
+            "timeout 55 /system/bin/gst-launch-1.0 -q filesrc location=\"$1\" ! decodebin ! audioconvert ! "
+            "audioresample ! audio/x-raw,format=S16LE,rate=44100,channels=1 ! "
+            "wavenc ! filesink location=\"$TMP\" >/tmp/ringtone.log 2>&1\n"
+            "# a WAV header + at least 0.5 s of sound\n"
+            "[ \"$(wc -c < \"$TMP\" 2>/dev/null || echo 0)\" -gt 44144 ] || { rm -f \"$TMP\"; exit 1; }\n"
+            "# keep the first 60 s (44 header + 60 * 88200 bytes); fix the sizes in the header\n"
+            "MAX=5292044\n"
+            "SIZE=$(wc -c < \"$TMP\")\n"
+            "if [ \"$SIZE\" -gt $MAX ]; then\n"
+            "  head -c $MAX \"$TMP\" > \"$TMP.cut\" && mv \"$TMP.cut\" \"$TMP\"\n"
+            "fi\n"
+            "mv \"$TMP\" \"$2\" && sync\n"
+        )
+    os.chmod(os.path.join(bindir, "psp_ringtone.sh"), 0o755)
+
     # Launcher script for Xorg (fbdev /dev/fb0) + WebKitGTK 4.1 (rot=1 -> landscape 90 deg)
     sh_path = os.path.join(bindir, "psp_webkit_launch.sh")
     with open(sh_path, "w") as f:
@@ -510,23 +805,66 @@ def install_webkit_browser():
             "export GST_PLUGIN_SYSTEM_PATH_1_0=/system/lib/gstreamer-1.0\n"
             "export GST_PLUGIN_SCANNER=/system/libexec/gstreamer-1.0/gst-plugin-scanner\n"
             "export GST_REGISTRY=/tmp/gst-registry-armv7.bin\n"
+            # alsa-lib has no config in /usr/share: without this, web pages
+            # (video, audio) find no output and play silently.
+            "export ALSA_CONFIG_PATH=/system/share/alsa/pspphone-web.conf\n"
             "export GDK_BACKEND=x11\n"
-            "export GDK_GL=disable\n"
-            "export LIBGL_ALWAYS_SOFTWARE=1\n"
+            "export EGL_PLATFORM=surfaceless\n"
+            "export LIBGL_DRIVERS_PATH=/system/lib/dri\n"
+            "export GBM_BACKENDS_PATH=/system/lib/gbm\n"
+            "export MESA_SHADER_CACHE_DIR=/persist/apps/ppsspp/shader-cache\n"
             "export DISPLAY=:0\n"
             "export GIO_EXTRA_MODULES=/system/lib/gio/modules\n"
             "export GIO_USE_TLS=gnutls\n"
             "export GDK_PIXBUF_MODULE_FILE=/system/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache\n"
             "export FONTCONFIG_FILE=/system/etc/fonts/fonts.conf\n"
+            "export XDG_DATA_DIRS=/system/share:/usr/share\n"
             "export NAVIT_LIBDIR=/system/lib/navit\n"
             "export NAVIT_SHAREDIR=/system/share/navit\n"
             "export NAVIT_USER_DATADIR=/persist/apps/navit\n"
             "export GSETTINGS_SCHEMA_DIR=/system/share/glib-2.0/schemas\n"
             "export WEBKIT_EXEC_PATH=/system/libexec/webkit2gtk-4.1\n"
             "export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1\n"
-            "export WEBKIT_DISABLE_DMABUF_RENDERER=1\n"
-            "export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1\n"
-            "export JSC_useJIT=0\n"
+            "if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ] && [ \"$APP\" != maps ]; then\n"
+            "  export PSP_WEBKIT_GL=1\n"
+            "else\n"
+            "  export GDK_GL=disable WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_SKIA_ENABLE_CPU_RENDERING=1\n"
+            "fi\n"
+            # JavaScriptCore JIT: ~4.6x faster scripts than the interpreter on
+            # the Cortex-A7 (measured 2026-12-07, news sites run stable).
+            "export JSC_useJIT=1\n"
+            # Browser inside the phone UI: WebKit draws on a virtual X screen
+            # (Xvfb, memory-mapped in /dev/shm) that the UI copies into its view.
+            "if [ \"$APP\" = embed ] || [ \"$APP\" = maps ]; then\n"
+            "  H=\"${4:-952}\"\n"
+            "  W=\"${5:-720}\"\n"
+            "  rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /dev/shm/Xvfb_screen0 /tmp/psp_web.st\n"
+            "  /system/bin/Xvfb :1 -screen 0 ${W}x${H}x24 -fbdir /dev/shm -fp built-ins "
+            "-xkbdir /system/share/X11/xkb -nolisten tcp -noreset -dpi 192 &\n"
+            "  XPID=$!\n"
+            "  trap 'kill $XPID 2>/dev/null; exit 0' TERM INT\n"
+            "  i=0\n"
+            "  while [ ! -S /tmp/.X11-unix/X1 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done\n"
+            "  if [ \"$APP\" = maps ]; then\n"
+            "    export DISPLAY=:1 LANG=it_IT.UTF-8 LANGUAGE=it NAVIT_LOCALEDIR=/system/share/locale\n"
+            "    export ESPEAK_DATA_PATH=/system/share/espeak-ng-data ALSA_CONFIG_PATH=/system/share/alsa/pspphone.conf\n"
+            "    mkdir -p /persist/apps/navit /mnt/internal/MAPS /mnt/sdcard/MAPS\n"
+            "    rm -f /tmp/psp_web.cmd /tmp/psp-map-nmea\n"
+            "    mkfifo -m 600 /tmp/psp_web.cmd /tmp/psp-map-nmea || exit 1\n"
+            "    exec 3<>/tmp/psp_web.cmd 4<>/tmp/psp-map-nmea\n"
+            "    /system/bin/psp_maps_input <&3 &\n"
+            "    INPUT_PID=$!\n"
+            "    [ -e /persist/apps/navit/navit_layout_car.xml ] || cp /system/share/navit/navit_layout_car.xml /persist/apps/navit/navit_layout_car.xml\n"
+            "    /system/bin/psp_maps_config /system/share/navit/psp_navit.xml.template /tmp/navit.xml /mnt/internal/MAPS /mnt/sdcard/MAPS &&\n"
+            "      /system/bin/navit -c /tmp/navit.xml\n"
+            "    kill $INPUT_PID 2>/dev/null\n"
+            "  else\n"
+            "    DISPLAY=:1 GDK_SCALE=2 /system/bin/psp_webkit --embed \"$URL\"\n"
+            "  fi\n"
+            "  kill $XPID 2>/dev/null\n"
+            "  wait $XPID 2>/dev/null\n"
+            "  exit 0\n"
+            "fi\n"
             "EVDEV=\"\"\n"
             "for d in /sys/class/input/event*; do\n"
             "  if grep -q 'FT5336' \"$d/device/name\" 2>/dev/null; then\n"
@@ -589,14 +927,7 @@ def install_webkit_browser():
             "  sleep 0.1\n"
             "  i=$((i + 1))\n"
             "done\n"
-            "if [ \"$APP\" = navit ]; then\n"
-            "  mkdir -p /persist/apps/navit /mnt/internal/MAPS /mnt/sdcard/MAPS\n"
-            "  [ -e /persist/apps/navit/navit_layout_car.xml ] || cp /system/share/navit/navit_layout_car.xml /persist/apps/navit/navit_layout_car.xml\n"
-            "  /system/bin/psp_maps_config /system/share/navit/psp_navit.xml.template /tmp/navit.xml /mnt/internal/MAPS /mnt/sdcard/MAPS\n"
-            "  /system/bin/navit -c /tmp/navit.xml\n"
-            "else\n"
             "  /system/bin/psp_webkit \"$URL\"\n"
-            "fi\n"
             "kill $XPID 2>/dev/null\n"
             "wait $XPID 2>/dev/null\n"
         )
@@ -661,7 +992,7 @@ def install_system_libraries(todo):
         dst = os.path.join(lib, name)
         if os.path.exists(dst):
             continue
-        for d in (os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
+        for d in (MESA_LIB, os.path.join(SYSROOT, "usr/lib"), os.path.join(SYSROOT, "lib")):
             src = next((os.path.join(root, name) for root, _, files in os.walk(d) if name in files), None)
             if src:
                 real = os.path.realpath(src)
@@ -718,9 +1049,10 @@ def install_video_player():
     exe = os.path.join(STAGE_SYS, "bin/psp_video")
     run(
         f"/usr/lib/llvm-18/bin/clang --target=armv7-alpine-linux-musleabihf "
-        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -DPSP_VIDEO_FFMPEG "
+        f"--sysroot={SYSROOT} -mcpu=cortex-a7 -O2 -DPSP_VIDEO_FFMPEG -DPSP_VIDEO_GLES2 "
+        f"-I{ROOT}/emu/sdl2-install/include/SDL2 -L{ROOT}/emu/sdl2-install/lib "
         f"--ld-path=/usr/lib/llvm-15/bin/ld.lld -Wl,-rpath,/system/lib "
-        f"{ROOT}/tools/psp_media.c -lavformat -lavcodec -lavutil -lswresample -lswscale -lm -o {exe}"
+        f"{ROOT}/tools/psp_media.c -lSDL2 -lGLESv2 -lavformat -lavcodec -lavutil -lswresample -lswscale -lm -o {exe}"
     )
     install_system_libraries(elf_needed(exe))
     audio_exe = os.path.join(STAGE_SYS, "bin/psp_audio")
@@ -914,6 +1246,7 @@ def main():
     install_ppsspp()
     subprocess.run([os.path.join(ROOT, "games/ps1/build.sh")], check=True)
     subprocess.run([os.path.join(ROOT, "games/z1010/build.sh")], check=True)
+    subprocess.run([os.path.join(ROOT, "apps/whatsapp/build.sh")], check=True)
     subprocess.run([STRIP, "--strip-unneeded", "-o", os.path.join(STAGE_SYS, "bin/psp_ps1"),
                     os.path.join(ROOT, "games/ps1/build/psp_ps1")], check=True)
     install_wifi_tools()
@@ -948,6 +1281,14 @@ def main():
         package = os.path.join(ROOT, "games/z1010/build", game + ".PBPX")
         if os.path.isfile(package):
             shutil.copy2(package, os.path.join(STAGE_SYS, "share/games", game + ".PBPX"))
+    # WhatsApp (apps/whatsapp): in GIOCHI and as an icon in the phone menu.
+    wa_pkg = os.path.join(ROOT, "apps/whatsapp/build/WHATSAPP.PBPX")
+    shutil.copy2(wa_pkg, os.path.join(STAGE_SYS, "share/games/WHATSAPP.PBPX"))
+    # the same program, started by the launcher with --bg for notifications
+    wa_bin = os.path.join(STAGE_SYS, "bin/psp_whatsapp")
+    shutil.copy2(os.path.join(ROOT, "apps/whatsapp/build/whatsapp"), wa_bin)
+    os.chmod(wa_bin, 0o755)
+    install_system_libraries(elf_needed(os.path.join(ROOT, "apps/whatsapp/build/whatsapp")))
     with open(os.path.join(STAGE_SYS, "etc/os-release"), "w") as f:
         f.write('NAME="PSP Phone OS"\nVERSION="1.0 (Linux 6.18.37)"\nDEVICE="MUCH Snail 78P01"\n')
 

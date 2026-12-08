@@ -52,13 +52,24 @@ int main(void)
 	/* execve needs a mutable environment vector so the inherited socket number
 	 * can be substituted without introducing an Android init dependency. */
 	{
-		char *env[6];
-		env[0] = path_env;
-		env[1] = ld_env;
-		env[2] = root_env;
-		env[3] = data_env;
-		env[4] = fd_text;
-		env[5] = NULL;
+		/* mnld and the libmnlp engine it forks read Android properties and
+		 * log through MediaTek xlog. The preload shim answers the few
+		 * properties they need and, with PSP_GPS_XLOG=1, prints xlog. */
+		char preload_env[] = "LD_PRELOAD=/system/lib/libpsp_gpsprops.so";
+		char xlog_env[] = "PSP_GPS_XLOG=1";
+		const char *xlog = getenv("PSP_GPS_XLOG");
+		char *env[8];
+		int n = 0;
+		env[n++] = path_env;
+		env[n++] = ld_env;
+		env[n++] = root_env;
+		env[n++] = data_env;
+		env[n++] = fd_text;
+		if (access("/system/lib/libpsp_gpsprops.so", R_OK) == 0)
+			env[n++] = preload_env;
+		if (xlog && xlog[0] == '1')
+			env[n++] = xlog_env;
+		env[n] = NULL;
 		execve(argv[0], argv, env);
 	}
 	/* Keep a useful failure reason in /tmp/mnld.log if exec fails. */

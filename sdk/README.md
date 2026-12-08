@@ -18,6 +18,33 @@ make
 ```
 Copia il file `EBOOT.PBPX` generato dentro `/PSP/GAME/<NomeGioco>/EBOOT.PBPX` (o `.pbpx` dentro `/ISO/` / `/PSP/GAME/`) sulla memoria interna o microSD: la XMB lo lancerà nativamente e premendo **Cerchio** tornerai subito alla XMB!
 
+## Fotocamera
+
+`psp78.h` include le funzioni per le due fotocamere. Puoi aprirne una sola
+alla volta:
+
+- `psp78_cam_open(PSP78_CAM_FRONT)` o `psp78_cam_open(PSP78_CAM_BACK)` apre
+  la fotocamera e restituisce un descrittore. Un valore negativo indica un
+  errore; -16 vuol dire che la fotocamera è già in uso.
+- `psp78_cam_read(fd, frame)` legge l'anteprima 408×306 RGB565, a circa
+  10 fotogrammi al secondo. Esposizione, bilanciamento del bianco e colore
+  sono già applicati dal driver. Restituisce 0 nel primo secondo, mentre il
+  sensore si avvia.
+- `psp78_cam_draw(frame, x, y, w, h, mirror)` disegna l'anteprima scalata;
+  `mirror = 1` la mostra a specchio, come si usa per la frontale.
+- `psp78_cam_photo(fd, buf, &w, &h)` scatta una foto a piena risoluzione:
+  1632×1224 con la posteriore, 1600×1200 con la frontale. `buf` deve essere
+  grande `PSP78_CAM_PHOTO_MAX` byte.
+- `psp78_cam_torch(1)` accende il LED posteriore, `psp78_cam_torch(0)` lo
+  spegne.
+- `psp78_cam_close(fd)` chiude la fotocamera.
+
+L'esempio `examples/specchio78` mostra la frontale a schermo intero, come
+base per un'app di videochiamata. **Triangolo** cambia fotocamera, **X**
+attiva o disattiva lo specchio, **Cerchio** esce. Per una videochiamata
+servono ancora audio, rete e compressione video: l'SDK oggi dà solo le
+immagini.
+
 ## Giochi PSP classici (`.iso`, `.cso`, `EBOOT.PBP`)
 Quando selezioni una `.iso`, `.cso` o `EBOOT.PBP` PSP standard, la XMB cerca `PPSSPPSDL` in:
 - `/mnt/sdcard/system/ppsspp/PPSSPPSDL`
@@ -56,6 +83,25 @@ Le tre opzioni sono facoltative. L'icona PNG può essere grande fino a
 canale, senza interlacciamento. La clip deve essere un programma MPEG con
 video MPEG-1, fino a 8 MiB. La XMB la riproduce prima dell'avvio per un
 massimo di otto secondi. Premi un tasto per saltarla.
+
+### Dove compare l'app: giochi, menu del telefono o entrambi
+
+```sh
+python3 sdk/tools/mkpbpx.py app.elf APP.PBPX --title "Meteo" --icon icona.png --place menu
+```
+
+- `--place giochi` (predefinito): l'app compare in XMB → GIOCO e nella lista
+  GIOCHI del telefono.
+- `--place menu`: l'app compare solo come icona nel menu del telefono, dopo
+  MAPS. L'icona è quella data con `--icon`; senza icona il firmware disegna
+  un riquadro con l'iniziale del titolo. Il menu scorre se le icone non
+  entrano in una pagina.
+- `--place entrambi`: in tutti e due i posti.
+
+Il file va sempre in `PSP/GAME/` (memoria interna o microSD). Il firmware
+rilegge le app del menu ogni 30 secondi, quindi una copia nuova compare
+senza riavviare. Il dato sta in un blocco `PBXF` dopo i contenuti `PBXM`:
+i firmware precedenti lo ignorano e mostrano l'app tra i giochi.
 
 Copia `GIOCO.PBPX` direttamente in `PSP/GAME/`. Il firmware precedente
 può ancora avviare l'ELF dal pacchetto. Il titolo e le anteprime native

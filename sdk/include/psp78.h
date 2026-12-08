@@ -138,4 +138,67 @@ static inline uint32_t psp78_buttons(void) {
     return b;
 }
 
+/* ---- Camera (/dev/mt6592_cam rear OV8858, /dev/mt6592_cam_front GC2235) ----
+ * The driver does exposure, white balance and colour itself and hands out
+ * ready RGB565 frames:
+ *   - preview: 408x306, about 10-12 frames per second (video calls,
+ *     viewfinders);
+ *   - photo: one full frame, 1632x1224 rear or 1600x1200 front.
+ * Only one camera can be open at a time, by one program. */
+#define PSP78_CAM_BACK      0
+#define PSP78_CAM_FRONT     1
+#define PSP78_CAM_W         408
+#define PSP78_CAM_H         306
+#define PSP78_CAM_FRAME_BYTES (PSP78_CAM_W * PSP78_CAM_H * 2)
+#define PSP78_CAM_PHOTO_MAX (1632 * 1224 * 2)
+
+/* Returns a file descriptor, or a negative errno (-16 EBUSY: already in use). */
+static inline int psp78_cam_open(int which) {
+    return (int)psp78_sc3(5, (long)(which == PSP78_CAM_FRONT ?
+                          "/dev/mt6592_cam_front" : "/dev/mt6592_cam"), 0, 0);
+}
+
+static inline void psp78_cam_close(int fd) {
+    if (fd >= 0) psp78_sc1(6, fd);
+}
+
+/* Fills frame[PSP78_CAM_W * PSP78_CAM_H]. Returns 1 for a frame, 0 while
+ * the sensor is still starting (about the first second), < 0 on error. */
+static inline int psp78_cam_read(int fd, uint16_t *frame) {
+    long n = psp78_sc3(3, fd, (long)frame, PSP78_CAM_FRAME_BYTES);
+    if (n == PSP78_CAM_FRAME_BYTES) return 1;
+    if (n == -11) return 0; /* EAGAIN */
+    return n < 0 ? (int)n : -5;
+}
+
+/* Full-resolution photo into buf (PSP78_CAM_PHOTO_MAX bytes). Sets *w and
+ * *h; returns 1 on success, 0 if not ready yet, < 0 on error. */
+static inline int psp78_cam_photo(int fd, uint16_t *buf, int *w, int *h) {
+    long n = psp78_sc3(3, fd, (long)buf, PSP78_CAM_PHOTO_MAX);
+    if (n == -11) return 0;
+    if (n == 1632L * 1224 * 2) { *w = 1632; *h = 1224; return 1; }
+    if (n == 1600L * 1200 * 2) { *w = 1600; *h = 1200; return 1; }
+    return n < 0 ? (int)n : -5;
+}
+
+/* Draws a preview frame scaled into the w x h screen rectangle at x,y.
+ * mirror = 1 flips it horizontally (natural for the front camera). */
+static inline void psp78_cam_draw(const uint16_t *frame, int x, int y, int w, int h, int mirror) {
+    for (int j = 0; j < h; j++) {
+        const uint16_t *row = frame + (j * PSP78_CAM_H / h) * PSP78_CAM_W;
+        for (int i = 0; i < w; i++) {
+            int sx = i * PSP78_CAM_W / w;
+            psp78_px(x + i, y + j, row[mirror ? PSP78_CAM_W - 1 - sx : sx]);
+        }
+    }
+}
+
+/* Rear LED: 0 off, 1 torch. */
+static inline void psp78_cam_torch(int on) {
+    int fd = (int)psp78_sc3(5, (long)"/sys/class/misc/mt6592_flash/torch", 1, 0);
+    if (fd < 0) return;
+    psp78_sc3(4, fd, (long)(on ? "1\n" : "0\n"), 2);
+    psp78_sc1(6, fd);
+}
+
 #endif

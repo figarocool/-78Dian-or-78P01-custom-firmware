@@ -14,13 +14,17 @@ static void wav_close(void) {
 static int wav_parse(const unsigned char *p, unsigned size) {
     if (size < 12 || !fourcc(p,"RIFF") || !fourcc(p+8,"WAVE")) return 0;
     unsigned riff = le32(p+4);
-    if (riff < 4 || riff > size-8) return 0;
+    if (riff < 4) return 0;
+    if (riff > size-8) riff = size-8;   /* truncated file (ringtone cut to 60 s) */
     unsigned end = riff+8, channels = 0;
     for (unsigned i=12; end-i >= 8;) {
         unsigned len = le32(p+i+4);
         const unsigned char *tag = p+i;
         i += 8;
-        if (len > end-i) return 0;
+        if (len > end-i) {
+            if (!fourcc(tag,"data") || !channels) return 0;
+            len = (end-i) & ~(2*channels-1);     /* data cut short: play what is there */
+        }
         if (fourcc(tag,"fmt ")) {
             if (len < 16 || le16(p+i)!=1 || le32(p+i+4)!=44100 || le16(p+i+14)!=16) return 0;
             channels = le16(p+i+2);

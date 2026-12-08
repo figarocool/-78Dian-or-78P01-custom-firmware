@@ -305,9 +305,83 @@ static void wifi_write_dhcp_script(void) {
 /* ------------------------------------------------------------- actions */
 static void wifi_reload_driver(void);
 
+/* Two wpa_supplicant on wlan0 break each other's 4-way handshake (the network
+ * ends up TEMP-DISABLED as if the password were wrong). Instances left over
+ * by a driver reload, or started before the control socket appeared, are
+ * invisible to the pidfile: find every one in /proc before starting anew. */
+/* Live (not zombie) wpa_supplicant processes; with kill, SIGKILL every one
+ * except keep. Returns how many live ones were found (keep included). */
+static int wifi_wpa_scan(int kill, int keep) {
+    int dfd = (int)sc3(5, (long)"/proc", 040000 /* O_DIRECTORY (ARM value; 0200000 is O_DIRECT here) */, 0);
+    if (dfd < 0) return 0;
+    uint8_t buf[1024];
+    int live = 0;
+    for (;;) {
+        long n = sc3(217 /* getdents64 */, dfd, (long)buf, sizeof(buf));
+        if (n <= 0) break;
+        for (long pos = 0; pos < n;) {
+            unsigned short reclen = *(unsigned short *)(buf + pos + 16);
+            const char *name = (const char *)(buf + pos + 19);
+            pos += reclen;
+            int pid = 0, ok = name[0] != 0;
+            for (const char *c = name; *c; c++) {
+                if (*c < '0' || *c > '9') { ok = 0; break; }
+                pid = pid * 10 + (*c - '0');
+            }
+            if (!ok || pid <= 1) continue;
+            /* /proc/<pid>/stat: "pid (comm) S ..." */
+            char path[32] = "/proc/", st[96];
+            int k = 6;
+            for (const char *c = name; *c && k < 20; c++) path[k++] = *c;
+            const char *tail = "/stat";
+            while (*tail && k < 31) path[k++] = *tail++;
+            path[k] = 0;
+            if (wifi_read_file(path, st, sizeof(st)) <= 0) continue;
+            const char *c = st;
+            while (*c && *c != '(') c++;
+            if (!wifi_startswith(c, "(wpa_supplicant)")) continue;
+            if (c[17] == 'Z') continue; /* zombie: nothing left to kill */
+            live++;
+            if (kill && pid != keep) sc3(37 /* kill */, pid, 9 /* SIGKILL */, 0);
+        }
+    }
+    sc1(6, dfd);
+    return live;
+}
+
+static int wifi_wpa_pidfile(void) {
+    char b[16];
+    return wifi_read_file("/tmp/wpa_supplicant.pid", b, sizeof(b)) > 0 ? wifi_atoi(b) : 0;
+}
+
+/* Two wpa_supplicant on wlan0 break each other's 4-way handshake (the network
+ * ends up TEMP-DISABLED as if the password were wrong). Instances left over
+ * by a driver reload, or started before the control socket appeared, are
+ * invisible to the pidfile: find every one in /proc before starting anew.
+ * -B daemonizes through two forks, so repeat until none is left. */
+static void wifi_kill_stale_wpa(void) {
+    for (int i = 0; i < 10 && wifi_wpa_scan(1, 0); i++) sleep_ms(20);
+    sc1(10, (long)WIFI_CTRL "/wlan0"); /* stale socket of a killed instance */
+    sc1(10, (long)"/tmp/wpa_supplicant.pid");
+}
+
+/* Safety net, every few seconds while no start is in progress: if a second
+ * daemon slipped through, keep the one that owns the pidfile and the
+ * control socket (the last one started) and kill the others. */
+static void wifi_dedupe_wpa(void) {
+    if (wifi_wpa_scan(0, 0) <= 1) return;
+    int keep = wifi_wpa_pidfile();
+    wifi_wpa_scan(1, keep > 1 ? keep : 0);
+    if (keep <= 1) { sc1(10, (long)WIFI_CTRL "/wlan0"); sc1(10, (long)"/tmp/wpa_supplicant.pid"); return; }
+    /* the fight left the network TEMP-DISABLED: reload it, then connect */
+    if (wifi_daemon_running()) wifi_cli(WJ_RECONF, "reconfigure", 0);
+}
+
 static void wifi_start_daemon(void) {
     static char *argv[] = { "wpa_supplicant", "-B", "-i", "wlan0", "-D", "nl80211",
                             "-c", WIFI_CONF, "-P", "/tmp/wpa_supplicant.pid", 0 };
+    if (wifi_job_pid && wifi_job_busy()) return;
+    wifi_kill_stale_wpa();
     wifi_write_conf();
     sc3(39, (long)WIFI_CTRL, 0700, 0);
     if (wifi_job_start(WJ_START, "/system/bin/wpa_supplicant", argv)) {
@@ -316,8 +390,97 @@ static void wifi_start_daemon(void) {
     }
 }
 
+/* Per-network IPv4 settings, as on the PS Vita: a saved network uses DHCP
+ * unless it has a line in WIFI_IPCFG ("ssid<TAB>ip<TAB>mask<TAB>gw<TAB>dns"). */
+#define WIFI_IPCFG WIFI_DIR "/ipcfg.txt"
+#define WIFI_IPCFG_MAX 16
+typedef struct { char ssid[33], ip[16], mask[16], gw[16], dns[16]; } wifi_ipcfg_t;
+static wifi_ipcfg_t wifi_ipcfg[WIFI_IPCFG_MAX];
+static int wifi_ipcfg_cnt, wifi_ipcfg_loaded;
+
+/* a.b.c.d with every part 0..255: also keeps the shell command safe */
+static int wifi_ip_valid(const char *s) {
+    int parts = 0;
+    while (parts < 4) {
+        int v = 0, d = 0;
+        while (*s >= '0' && *s <= '9' && d < 4) { v = v * 10 + (*s++ - '0'); d++; }
+        if (!d || d > 3 || v > 255) return 0;
+        parts++;
+        if (parts < 4) { if (*s != '.') return 0; s++; }
+    }
+    return *s == 0;
+}
+
+static void wifi_ipcfg_load(void) {
+    static char buf[WIFI_IPCFG_MAX * 110 + 16];
+    wifi_ipcfg_loaded = 1;
+    wifi_ipcfg_cnt = 0;
+    if (wifi_read_file(WIFI_IPCFG, buf, sizeof(buf)) <= 0) return;
+    char *p = buf;
+    while (*p && wifi_ipcfg_cnt < WIFI_IPCFG_MAX) {
+        wifi_ipcfg_t *c = &wifi_ipcfg[wifi_ipcfg_cnt];
+        char *f[5] = { c->ssid, c->ip, c->mask, c->gw, c->dns };
+        int caps[5] = { 33, 16, 16, 16, 16 };
+        for (int k = 0; k < 5; k++) {
+            int n = 0;
+            while (*p && *p != '\t' && *p != '\n') { if (n < caps[k] - 1) f[k][n++] = *p; p++; }
+            f[k][n] = 0;
+            if (*p == '\t') p++;
+        }
+        while (*p && *p != '\n') p++;
+        if (*p == '\n') p++;
+        if (c->ssid[0] && wifi_ip_valid(c->ip) && wifi_ip_valid(c->mask) && wifi_ip_valid(c->gw) &&
+            (!c->dns[0] || wifi_ip_valid(c->dns)))
+            wifi_ipcfg_cnt++;
+    }
+}
+
+static void wifi_ipcfg_save(void) {
+    static char out[WIFI_IPCFG_MAX * 110 + 16];
+    wbuf_t b = { out, 0, sizeof(out) };
+    out[0] = 0;
+    for (int i = 0; i < wifi_ipcfg_cnt; i++) {
+        wb_add(&b, wifi_ipcfg[i].ssid); wb_char(&b, '\t');
+        wb_add(&b, wifi_ipcfg[i].ip);   wb_char(&b, '\t');
+        wb_add(&b, wifi_ipcfg[i].mask); wb_char(&b, '\t');
+        wb_add(&b, wifi_ipcfg[i].gw);   wb_char(&b, '\t');
+        wb_add(&b, wifi_ipcfg[i].dns);  wb_char(&b, '\n');
+    }
+    sc3(39, (long)WIFI_DIR, 0700, 0);
+    wifi_write_file(WIFI_IPCFG, out, b.n);
+}
+
+static int wifi_ipcfg_find(const char *ssid) {
+    if (!wifi_ipcfg_loaded) wifi_ipcfg_load();
+    for (int i = 0; i < wifi_ipcfg_cnt; i++)
+        if (wifi_streq(wifi_ipcfg[i].ssid, ssid)) return i;
+    return -1;
+}
+
+/* cfg == 0: back to DHCP for this network */
+static void wifi_ipcfg_set(const char *ssid, const wifi_ipcfg_t *cfg) {
+    int i = wifi_ipcfg_find(ssid);
+    if (!cfg) {
+        if (i < 0) return;
+        for (int k = i + 1; k < wifi_ipcfg_cnt; k++) wifi_ipcfg[k - 1] = wifi_ipcfg[k];
+        wifi_ipcfg_cnt--;
+    } else {
+        if (i < 0) {
+            if (wifi_ipcfg_cnt == WIFI_IPCFG_MAX) return;
+            i = wifi_ipcfg_cnt++;
+        }
+        wifi_ipcfg[i] = *cfg;
+        wifi_strcpy(wifi_ipcfg[i].ssid, ssid, sizeof(wifi_ipcfg[i].ssid));
+    }
+    wifi_ipcfg_save();
+}
+
 static void wifi_stop_dhcp(void) {
     wifi_kill_pidfile("/tmp/udhcpc.pid");
+    /* drop the address and with it the Wi-Fi default route: traffic moves
+     * to the SIM data link (ccmni0) at once */
+    static char *flush[] = { "ifconfig", "wlan0", "0.0.0.0", 0 };
+    wifi_spawn("/bin/busybox", flush, 0);
     sc1(10, (long)WIFI_IPFILE);
     wifi_ip[0] = 0;
 }
@@ -328,6 +491,26 @@ static void wifi_start_dhcp(void) {
     wifi_write_dhcp_script();
     wifi_stop_dhcp();
     wifi_dhcp_started = now_ms();
+    int sc = wifi_ipcfg_find(wifi_cur_ssid);
+    if (sc >= 0) {
+        /* static address: same steps as the DHCP script, values checked by wifi_ip_valid */
+        static char cmd[512];
+        wifi_ipcfg_t *c = &wifi_ipcfg[sc];
+        wbuf_t b = { cmd, 0, sizeof(cmd) };
+        cmd[0] = 0;
+        wb_add(&b, "ifconfig wlan0 "); wb_add(&b, c->ip); wb_add(&b, " netmask "); wb_add(&b, c->mask);
+        wb_add(&b, " up; route del default dev wlan0 2>/dev/null; route add default gw "); wb_add(&b, c->gw);
+        wb_add(&b, " dev wlan0; mkdir -p /etc; : > /etc/resolv.conf; ");
+        if (c->dns[0]) { wb_add(&b, "echo nameserver "); wb_add(&b, c->dns); wb_add(&b, " >> /etc/resolv.conf; "); }
+        wb_add(&b, "echo nameserver 1.1.1.1 >> /etc/resolv.conf; echo nameserver 8.8.8.8 >> /etc/resolv.conf; echo ");
+        wb_add(&b, c->ip); wb_add(&b, " > " WIFI_IPFILE);
+        static char *argv[] = { "sh", "-c", 0, 0 };
+        argv[2] = cmd;
+        wifi_spawn("/bin/busybox", argv, 0);
+        wifi_state = WST_DHCP;
+        wifi_msg = "IP STATICO...";
+        return;
+    }
     long pid = wifi_spawn("/bin/busybox", argv, 0);
     (void)pid; /* udhcpc -b backgrounds itself; the pidfile tracks it */
     wifi_state = WST_DHCP;
@@ -404,6 +587,9 @@ static void wifi_set_enabled(int on) {
         wifi_write_file(WIFI_OFF_FLAG, "1\n", 2);
         wifi_stop_dhcp();
         wifi_kill_pidfile("/tmp/wpa_supplicant.pid");
+        /* also instances the pidfile no longer names (after a driver error
+         * several were left running and kept the next start from connecting) */
+        wifi_kill_stale_wpa();
         wifi_state = WST_OFF;
         wifi_ap_cnt = 0;
         wifi_cur_ssid[0] = 0;
@@ -563,6 +749,18 @@ static void wifi_poll(unsigned now) {
         if (r == wifi_job_pid || r == -10 /* ECHILD */) wifi_job_pid = -wifi_job_pid;
     }
     if (!wifi_enabled) return;
+
+    /* Duplicate wpa_supplicant on wlan0 never connect (each one undoes the
+     * other's handshake). Check every 3 s whatever the state machine is
+     * doing (a stuck job used to skip this for good), except while the
+     * daemon itself is being started. */
+    {
+        static unsigned next_dedupe;
+        if ((int)(now - next_dedupe) >= 0 && !(wifi_job_kind == WJ_START && wifi_job_pid > 0)) {
+            next_dedupe = now + 3000;
+            wifi_dedupe_wpa();
+        }
+    }
 
     /* finished job? */
     if (wifi_job_pid && !wifi_job_busy()) {

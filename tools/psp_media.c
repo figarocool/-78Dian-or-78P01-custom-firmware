@@ -224,8 +224,49 @@ static void alsa_set_vol(int lvl) {
     close(cfd);
 }
 
+#if defined(PSP_VIDEO_FFMPEG) || defined(PSP_AUDIO_FFMPEG)
+/* Bluetooth headphones: the firmware writes /tmp/bt-audio.conf while an A2DP
+ * device is connected; then the sound goes through alsa-lib "default"
+ * (bluez-alsa), loaded with dlopen because <alsa/asoundlib.h> clashes with
+ * the kernel <sound/asound.h> used for the direct AFE path. alsa_fd then
+ * holds /dev/null, so the "audio open" checks keep working. */
+#include <dlfcn.h>
+static void *bt_pcm;
+static int  (*bt_close)(void *);
+static long (*bt_writei)(void *, const void *, unsigned long);
+static int  (*bt_recover)(void *, int, int);
+
+static int bt_audio_open(int rate) {
+    if (access("/tmp/bt-audio.conf", R_OK) != 0) return -1;
+    static void *lib;
+    static int (*p_open)(void **, const char *, int, int);
+    static int (*p_set)(void *, int, int, unsigned, unsigned, int, unsigned);
+    if (!lib) {
+        lib = dlopen("libasound.so.2", RTLD_NOW);
+        if (!lib) return -1;
+        p_open = (int (*)(void **, const char *, int, int))dlsym(lib, "snd_pcm_open");
+        p_set = (int (*)(void *, int, int, unsigned, unsigned, int, unsigned))dlsym(lib, "snd_pcm_set_params");
+        bt_writei = (long (*)(void *, const void *, unsigned long))dlsym(lib, "snd_pcm_writei");
+        bt_recover = (int (*)(void *, int, int))dlsym(lib, "snd_pcm_recover");
+        bt_close = (int (*)(void *))dlsym(lib, "snd_pcm_close");
+        if (!p_open || !p_set || !bt_writei || !bt_recover || !bt_close) { lib = 0; return -1; }
+    }
+    if (bt_pcm) { bt_close(bt_pcm); bt_pcm = 0; }
+    setenv("ALSA_CONFIG_PATH", "/system/share/alsa/pspphone.conf", 1);
+    /* PLAYBACK = 0, FORMAT_S16_LE = 2, ACCESS_RW_INTERLEAVED = 3, 200 ms latency */
+    if (p_open(&bt_pcm, "default", 0, 0) < 0) { bt_pcm = 0; return -1; }
+    if (p_set(bt_pcm, 2, 3, 2, (unsigned)rate, 1, 200000) < 0) { bt_close(bt_pcm); bt_pcm = 0; return -1; }
+    alsa_fd = open("/dev/null", O_RDWR);
+    return alsa_fd >= 0 ? 0 : -1;
+}
+#else
+static void *bt_pcm;
+static int bt_audio_open(int rate) { (void)rate; return -1; }
+#endif
+
 static int alsa_open(int rate) {
     if (alsa_fd >= 0) { close(alsa_fd); alsa_fd = -1; }
+    if (bt_audio_open(rate) == 0) return 0;
     int fd = open("/dev/snd/pcmC0D0p", O_RDWR);
     if (fd < 0) return -1;
     struct snd_pcm_hw_params p;
@@ -270,6 +311,16 @@ static int alsa_open(int rate) {
 static void alsa_write(const int16_t *pcm, int frames) {
     if (alsa_fd < 0 || frames <= 0) return;
     int off = 0;
+#if defined(PSP_VIDEO_FFMPEG) || defined(PSP_AUDIO_FFMPEG)
+    if (bt_pcm) {
+        while (off < frames) {
+            long r = bt_writei(bt_pcm, pcm + off * 2, (unsigned long)(frames - off));
+            if (r < 0) { if (bt_recover(bt_pcm, (int)r, 1) < 0) return; continue; }
+            off += (int)r;
+        }
+        return;
+    }
+#endif
     while (off < frames) {
         struct snd_xferi x;
         x.buf = (void *)(pcm + off * 2);

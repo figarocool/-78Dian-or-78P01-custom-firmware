@@ -271,25 +271,85 @@ static void gs_end(long pid, int *status) {
     sc4(114, pid, (long)status, 0, 0);
 }
 
-/* Returns 1 if the game must be closed. Game stays frozen in RAM during the call
- * and resumes at the exact same frame via SIGCONT when the call finishes! */
-static int gs_call_flow(int fbfd, uint16_t *fb, const uint16_t *bg, const char *num) {
-    const char *cname = p_contact_find_by_num(num);
-    const char *label = (cname && cname[0]) ? cname : num;
-    hw_vibrate_pulse(40); /* stopped by hw_vibrate_tick() in gs_wait_press */
-    audio_play_xmb_confirm();
-    int a = gs_dialog(fbfd, fb, bg, "CHIAMATA IN ARRIVO", label, "RISPONDI", "RIFIUTA", 0);
-    if (a != 0) {
-        md_hangup();
-        p_log_call_missed(num);
-        return 0; /* rejected: straight back to the exact game frame */
+static void ringer_tick(unsigned now);
+static void ringer_end(void);
+
+/* Incoming call over the frozen game: who is calling, with the ringtone and
+ * vibration of the current profile. Closes by itself when the caller gives up.
+ * Returns 0 = answer, 1 = reject, 2 = the caller hung up first. */
+static int gs_call_prompt(int fbfd, uint16_t *fb, const uint16_t *bg,
+                          const char *label, const char *num) {
+    int saved_portrait = is_portrait;
+    is_portrait = 0;
+    static const int pins[] = { 83, 81, 167, 92, GS_PIN_HOME };
+    uint8_t prev[5];
+    for (int i = 0; i < 5; i++) prev[i] = (uint8_t)gs_pressed(pins[i]);
+    const int live = md_ringing; /* 0: test call from GS_CALL_FILE */
+    int sel = 0, result = -1, redraw = 1;
+    unsigned last_poll = now_ms();
+    while (result < 0) {
+        unsigned now = now_ms();
+        if (live && now - last_poll >= 100u) {
+            last_poll = now;
+            md_poll(now);
+            if (!md_ringing) { result = 2; break; }
+        }
+        if (live) ringer_tick(now);
+        if (redraw) {
+            redraw = 0;
+            for (int i = 0; i < PW * PH; i++) frame_buf[i] = bg ? bg[i] : 0;
+            fill_rect(frame_buf, 0, 0, LW, LH, 0, 0, 0, 150);
+            fill_rect(frame_buf, 0, 250, LW, 2, 120, 220, 140, 200);
+            fill_rect(frame_buf, 0, 470, LW, 2, 120, 220, 140, 200);
+            const char *title = "CHIAMATA IN ARRIVO";
+            int tl = 0; while (title[tl]) tl++;
+            draw_text(frame_buf, LW / 2 - tl * 6, 272, title, 2, 160, 255, 180, 255);
+            int ll = 0; while (label[ll]) ll++;
+            draw_text(frame_buf, LW / 2 - ll * 9, 305, label, 3, 255, 255, 255, 255);
+            if (num && num[0] && !p_str_eq(label, num)) {
+                int nl = 0; while (num[nl]) nl++;
+                draw_text(frame_buf, LW / 2 - nl * 6, 345, num, 2, 220, 230, 240, 230);
+            }
+            static const char *const lbl[2] = { "RISPONDI", "RIFIUTA" };
+            for (int i = 0; i < 2; i++) {
+                int n = 0; while (lbl[i][n]) n++;
+                int w = n * 12 + 40, x = i == 0 ? LW / 2 - 40 - w : LW / 2 + 40;
+                if (i == sel) fill_rect(frame_buf, x, 395, w, 40, i ? 255 : 120, i ? 120 : 255, 120, 90);
+                draw_text(frame_buf, x + 20, 408, lbl[i], 2, 255, 255, 255, i == sel ? 255 : 150);
+            }
+            const char *hint = "X CONFERMA   O RIFIUTA";
+            int hl = 0; while (hint[hl]) hl++;
+            draw_text(frame_buf, LW / 2 - hl * 6, 660, hint, 2, 220, 230, 240, 220);
+            blit_fb(fbfd, fb);
+        }
+        wdt_disarm_and_kick();
+        mt6592_audio_pump();
+        hw_vibrate_tick();
+        for (int i = 0; i < 5 && result < 0; i++) {
+            uint8_t v = (uint8_t)gs_pressed(pins[i]);
+            if (v && !prev[i]) {
+                int p = pins[i];
+                if (p == 83 || p == 81) { sel = !sel; redraw = 1; audio_play_xmb_click(); }
+                else if (p == 167) result = sel;
+                else result = 1; /* O / HOME: reject */
+            }
+            prev[i] = v;
+        }
+        sleep_ms(15);
     }
-    md_answer();
-    p_log_call_rx(num);
-    gs_dialog(fbfd, fb, bg, "IN CHIAMATA", label, "RIAGGANCIA", (const char *)0, 0);
-    md_hangup();
-    return gs_dialog(fbfd, fb, bg, "RIPRENDERE IL GIOCO?", (const char *)0, "SI", "NO", 0) == 1;
+    ringer_end();
+    is_portrait = saved_portrait;
+    return result;
 }
+
+/* A call answered during a game: the game stays frozen in RAM (stopped, DRM
+ * released) while the main loop runs the normal in-call screen. When the call
+ * is over, gs_resume_suspended() asks to continue and resumes the same frame. */
+static long gs_susp_pid;          /* > 0: a frozen game is waiting */
+static int  gs_susp_ufd = -1;
+static int  gs_susp_game;         /* PPSSPP (virtual pad, savestates) */
+static int  gs_susp_orient;
+static int  gs_susp_enter;        /* main loop: open the in-call screen */
 
 static void gs_mkdir_p(char *path) {
     for (char *p = path + 1; *p; p++) {
@@ -421,10 +481,11 @@ static void gs_write_ppsspp_config(const char *ms, int auto_load) {
         "SkipGPUReadbackMode = 1\nBloomHack = 2\n"
         "InflightFrames = 2\nVSync = False\nRenderDuplicateFrames = False\n"
         "TexScalingLevel = 1\nMultiSampleLevel = 0\nAnisotropyLevel = 0\n"
-        "ShowFPSCounter = ";
+        "iShowStatusFlags = ";
     while (*mid && o < e) *o++ = *mid++;
-    /* PPSSPP ShowFPSCounter: 0=Off, 1=Speed, 2=FPS, 3=Both */
-    *o++ = (opt_fps_mode == 1) ? '2' : ((opt_fps_mode == 2) ? '3' : '0');
+    /* PPSSPP 1.20 iShowStatusFlags (ShowFPSCounter no longer exists):
+     * bit 1 = FPS counter, bit 2 = speed. 2 = FPS only, 6 = FPS + speed. */
+    *o++ = (opt_fps_mode == 1) ? '2' : ((opt_fps_mode == 2) ? '6' : '0');
     const char *layout =
         "InternalScreenRotation = 4\nRotateControlsWithScreen = False\n"
         "DisplayStretch = False\nDisplayIntegerScale = False\nDisplayScale = 1.000000\n"
@@ -460,60 +521,27 @@ static void gs_wpa_pause(int pause) {
     if (pid > 1) sc3(37, pid, pause ? 19 /* SIGSTOP */ : 18 /* SIGCONT */, 0);
 }
 
-static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *content, int psp) {
-    const char *game = psp ? content : (const char *)0;
-    mt6592_set_cpu_clk(opt_cpu_game);
-    mt6592_set_gpu_clk(opt_gpu_clk);
-    if (game) gs_wpa_pause(1);
-    const char *ms = game ? gs_memstick() : (const char *)0;
-    int auto_load = 0;
-    if (game && ms) {
-        pgm_load_game_meta(game);
-        if (gs_has_savestate(ms, pgm_disc_id)) {
-            int ch = gs_dialog(fbfd, fb, (const uint16_t *)0,
-                               "PARTITA SALVATA TROVATA", "SCEGLI COME AVVIARE IL GIOCO",
-                               "RIPRENDI PARTITA", "NUOVA PARTITA", 0);
-            if (ch < 0) { gs_wpa_pause(0); mt6592_set_cpu_clk(opt_cpu_xmb); return; } /* O = cancel launch */
-            auto_load = (ch == 0) ? 1 : 0;
-        }
-        gs_write_ppsspp_config(ms, auto_load);
-    }
-    char msenv[128];
-    str_cat_path(msenv, sizeof(msenv), "PSPPHONE_MEMSTICK=", ms ? ms : "");
-    /* str_cat_path joins with '/': drop it after '='. */
-    for (int i = 0; msenv[i]; i++) if (msenv[i] == '=' && msenv[i + 1] == '/' && msenv[i + 2] == '/') {
-        for (int j = i + 1; msenv[j]; j++) msenv[j] = msenv[j + 1]; break; }
+static uint16_t gs_shot[PW * PH];
 
-    sc1(10, (long)GS_NATIVE_DISPLAY);
-    long pid = sc1(2, 0); /* fork */
-    if (pid == 0) {
-        const char *ppsspp_argv[] = { exe, "--fullscreen", "--pause-menu-exit",
-                                      "--appendconfig=/tmp/ppsspp-78p01.ini", game, (const char *)0 };
-        const char *native_argv[] = { exe, content, (const char *)0 };
-        const char *envp[] = {
-            "HOME=/persist",
-            "PSPPHONE_KIOSK=1",
-            msenv,
-            "LD_LIBRARY_PATH=/system/lib",
-            "LIBGL_DRIVERS_PATH=/system/lib/dri",
-            "GBM_BACKENDS_PATH=/system/lib/gbm",
-            "MESA_SHADER_CACHE_DIR=/persist/apps/ppsspp/shader-cache",
-            "SDL_VIDEODRIVER=kmsdrm",
-            "SDL_AUDIODRIVER=alsa",
-            /* default -> plug -> card 0 device 0 (AFE DL1); see tools/build_firmware.py */
-            "ALSA_CONFIG_PATH=/system/share/alsa/pspphone.conf",
-            game ? (const char *)0 : "LD_PRELOAD=/lib/pspphone-native-display.so",
-            (const char *)0
-        };
-        sc3(11, (long)exe, (long)(game ? ppsspp_argv : native_argv), (long)envp); /* execve */
-        sc1(248, 127);
-    }
-    if (pid < 0) { launch_msg = "AVVIO GIOCO NON RIUSCITO"; return; }
+/* Frozen game left waiting for the end of an answered call. */
+static void gs_suspend(long pid, int ufd, int game) {
+    gs_susp_pid = pid;
+    gs_susp_ufd = ufd;
+    gs_susp_game = game;
+    gs_susp_enter = 1;
+    if (game) gs_wpa_pause(0); /* the phone UI needs the network during the call */
+    mt6592_set_cpu_clk(opt_cpu_xmb);
+}
 
-    int ufd = game ? gs_pad_create() : -1; /* SDK games read the GPIO themselves */
-    for (int i = 0; i < GS_NBUTTONS; i++) gs_state[i] = 0;
-    for (int i = 0; i < HW_STICK_AXES; ++i) gs_axes[i] = 128;
-    static uint16_t shot[PW * PH];
+static void gs_finish(int ufd, int game) {
+    gs_pad_destroy(ufd);
+    if (game) gs_wpa_pause(0);
+    mt6592_set_cpu_clk(opt_cpu_xmb);
+}
+
+/* Runs the game until it exits (0) or until an incoming call is answered (1):
+ * then the game stays frozen and the display belongs to the firmware. */
+static int gs_run(int fbfd, uint16_t *fb, long pid, int ufd, int game, int *status_out) {
     int home_prev = gs_pressed(GS_PIN_HOME), vsh_prev = 0, status = 0, tick = 0, low_bat_hits = 0;
     char num[32];
     for (;;) {
@@ -549,17 +577,30 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *cont
         int call = (tick & 15) == 0 && gs_call_pending(num, sizeof(num));
         if (call || (home && !home_prev) || (vsh && !vsh_prev)) {
             gs_pad_sync(ufd, 1);
-            if (!gs_freeze(pid, game != (const char *)0, &status)) break;
+            if (!gs_freeze(pid, game, &status)) break;
             const uint16_t *bg = (const uint16_t *)0;
             if (!game && fb) {
-                for (int i = 0; i < PW * PH; i++) shot[i] = fb[i];
-                bg = shot;
+                for (int i = 0; i < PW * PH; i++) gs_shot[i] = fb[i];
+                bg = gs_shot;
             }
             fb_take_display(fbfd);
             int power_action = 0;
             int quit = 0;
             if (call) {
-                quit = gs_call_flow(fbfd, fb, bg, num);
+                const char *cname = p_contact_find_by_num(num);
+                const char *label = (cname && cname[0]) ? cname : num;
+                int r = gs_call_prompt(fbfd, fb, bg, label, num);
+                if (r == 0) {
+                    md_answer();
+                    p_log_call_rx(num);
+                    *status_out = status;
+                    return 1;
+                }
+                if (r == 1) {
+                    md_hangup();
+                    p_log_call_missed(num);
+                }
+                /* r == 2: the main loop logs the missed call (md_missed_event) */
             } else if (home && !home_prev) {
                 quit = gs_dialog(fbfd, fb, bg, "VUOI USCIRE DAL GIOCO?",
                                  (const char *)0, "SI", "NO", 1) == 0;
@@ -578,7 +619,7 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *cont
                 if (power_action == VSH_SHUTDOWN) kpoc_power_off();
                 break;
             }
-            if (bg) for (int i = 0; i < PW * PH; i++) fb[i] = shot[i];
+            if (bg) for (int i = 0; i < PW * PH; i++) fb[i] = gs_shot[i];
             gs_resume(pid);
             home = 1;
         }
@@ -587,10 +628,119 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *cont
         gs_pad_sync(ufd, 0);
         sleep_ms(8);
     }
-    gs_pad_destroy(ufd);
-    if (game) gs_wpa_pause(0);
-    mt6592_set_cpu_clk(opt_cpu_xmb);
+    *status_out = status;
+    return 0;
+}
+
+static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *content, int psp) {
+    const char *game = psp ? content : (const char *)0;
+    if (gs_susp_pid > 0) {
+        int st = 0;
+        gs_end(gs_susp_pid, &st);
+        gs_pad_destroy(gs_susp_ufd);
+        gs_susp_pid = 0;
+        gs_susp_ufd = -1;
+        gs_susp_enter = 0;
+    }
+    mt6592_set_cpu_clk(opt_cpu_game);
+    mt6592_set_gpu_clk(opt_gpu_clk);
+    if (game) gs_wpa_pause(1);
+    const char *ms = game ? gs_memstick() : (const char *)0;
+    int auto_load = 0;
+    if (game && ms) {
+        pgm_load_game_meta(game);
+        if (gs_has_savestate(ms, pgm_disc_id)) {
+            int ch = gs_dialog(fbfd, fb, (const uint16_t *)0,
+                               "PARTITA SALVATA TROVATA", "SCEGLI COME AVVIARE IL GIOCO",
+                               "RIPRENDI PARTITA", "NUOVA PARTITA", 0);
+            if (ch < 0) { gs_wpa_pause(0); mt6592_set_cpu_clk(opt_cpu_xmb); return; } /* O = cancel launch */
+            auto_load = (ch == 0) ? 1 : 0;
+        }
+        gs_write_ppsspp_config(ms, auto_load);
+    }
+    char msenv[128];
+    str_cat_path(msenv, sizeof(msenv), "PSPPHONE_MEMSTICK=", ms ? ms : "");
+    /* str_cat_path joins with '/': drop it after '='. */
+    for (int i = 0; msenv[i]; i++) if (msenv[i] == '=' && msenv[i + 1] == '/' && msenv[i + 2] == '/') {
+        for (int j = i + 1; msenv[j]; j++) msenv[j] = msenv[j + 1]; break; }
+
+    sc1(10, (long)GS_NATIVE_DISPLAY);
+    /* Only one emulator runs at a time. A PPSSPP that was killed (power key,
+     * low battery, crash) leaves its instance counter in shared memory: the
+     * next one would think it is a second copy and mute its audio. */
+    if (game) sc1(10, (long)"/dev/shm/PPSSPP_ID");
+    long pid = sc1(2, 0); /* fork */
+    if (pid == 0) {
+        const char *ppsspp_argv[] = { exe, "--fullscreen", "--pause-menu-exit",
+                                      "--appendconfig=/tmp/ppsspp-78p01.ini", game, (const char *)0 };
+        const char *native_argv[] = { exe, content, (const char *)0 };
+        const char *envp[] = {
+            "HOME=/persist",
+            "PSPPHONE_KIOSK=1",
+            msenv,
+            "LD_LIBRARY_PATH=/system/lib",
+            "LIBGL_DRIVERS_PATH=/system/lib/dri",
+            "GBM_BACKENDS_PATH=/system/lib/gbm",
+            "MESA_SHADER_CACHE_DIR=/persist/apps/ppsspp/shader-cache",
+            "SDL_VIDEODRIVER=kmsdrm",
+            /* Native RGB565 scanout: no per-frame CPU conversion in simpledrm */
+            "SDL_KMSDRM_SURFACE_FORMAT=RGB565",
+            "SDL_AUDIODRIVER=alsa",
+            /* default -> plug -> card 0 device 0 (AFE DL1); see tools/build_firmware.py */
+            "ALSA_CONFIG_PATH=/system/share/alsa/pspphone.conf",
+            game ? (const char *)0 : "LD_PRELOAD=/lib/pspphone-native-display.so",
+            (const char *)0
+        };
+        sc3(11, (long)exe, (long)(game ? ppsspp_argv : native_argv), (long)envp); /* execve */
+        sc1(248, 127);
+    }
+    if (pid < 0) { launch_msg = "AVVIO GIOCO NON RIUSCITO"; return; }
+
+    int ufd = game ? gs_pad_create() : -1; /* SDK games read the GPIO themselves */
+    for (int i = 0; i < GS_NBUTTONS; i++) gs_state[i] = 0;
+    for (int i = 0; i < HW_STICK_AXES; ++i) gs_axes[i] = 128;
+    int status = 0;
+    if (gs_run(fbfd, fb, pid, ufd, game != (const char *)0, &status)) {
+        gs_suspend(pid, ufd, game != (const char *)0);
+        return;
+    }
+    gs_finish(ufd, game != (const char *)0);
     launch_msg = !psp && content && status == (1 << 8) ? "IMPOSSIBILE AVVIARE IL GIOCO PS1" : "";
+}
+
+/* The call is over: offer to continue, then resume the exact frame. */
+static void gs_resume_suspended(int fbfd, uint16_t *fb) {
+    long pid = gs_susp_pid;
+    if (pid <= 0) return;
+    int ufd = gs_susp_ufd, game = gs_susp_game;
+    gs_susp_pid = 0;
+    gs_susp_ufd = -1;
+    gs_susp_enter = 0;
+    int portrait = is_portrait;
+    is_portrait = 0;
+    int status = 0;
+    const uint16_t *bg = (!game && fb) ? gs_shot : (const uint16_t *)0;
+    int ch = gs_dialog(fbfd, fb, bg, "CHIAMATA TERMINATA", (const char *)0,
+                       "CONTINUA PARTITA", "ESCI DAL GIOCO", 0);
+    if (ch == 1) {
+        gs_end(pid, &status);
+        sc1(36, 0); /* sync */
+        gs_finish(ufd, game);
+    } else {
+        mt6592_set_cpu_clk(opt_cpu_game);
+        mt6592_set_gpu_clk(opt_gpu_clk);
+        if (game) gs_wpa_pause(1);
+        if (bg) for (int i = 0; i < PW * PH; i++) fb[i] = gs_shot[i];
+        gs_resume(pid);
+        if (gs_run(fbfd, fb, pid, ufd, game, &status)) {
+            gs_suspend(pid, ufd, game); /* another call: stay frozen */
+            is_portrait = portrait;
+            return;
+        }
+        gs_finish(ufd, game);
+    }
+    is_portrait = gs_susp_orient;
+    restore_display_after_game();
 }
 
 #endif

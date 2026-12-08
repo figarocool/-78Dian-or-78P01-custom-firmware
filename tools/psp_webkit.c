@@ -3,10 +3,15 @@
  * for MUCH 78P01 PSP Phone OS (runs inside Xorg fbdev).
  */
 #include <gtk/gtk.h>
+#include <gdk/gdkx.h>
+#include <X11/Xlib.h>
 #include <webkit2/webkit2.h>
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 
 #include "../ui/gps_nmea.h"
 
@@ -86,7 +91,9 @@ static gboolean on_permission_request(WebKitWebView *view,
 
 static void load_user_url(const char *raw) {
     if (!raw || !raw[0]) return;
-    if (g_str_has_prefix(raw, "http://") || g_str_has_prefix(raw, "https://")) {
+    if (g_str_has_prefix(raw, "http://") || g_str_has_prefix(raw, "https://") ||
+        g_str_has_prefix(raw, "file://") || g_str_has_prefix(raw, "data:") ||
+        g_str_has_prefix(raw, "about:")) {
         webkit_web_view_load_uri(g_view, raw);
         return;
     }
@@ -238,7 +245,12 @@ static gboolean on_address_tap(GtkWidget *widget, GdkEventButton *event, gpointe
     return FALSE;
 }
 
+static int g_embed, g_editing;
+static void embed_status_changed(void);
+static void embed_editable(WebKitUserContentManager *content, WebKitJavascriptResult *result, gpointer data);
+
 static void on_editable_changed(WebKitUserContentManager *content, WebKitJavascriptResult *result, gpointer data) {
+    if (g_embed) { embed_editable(content, result, data); return; }
     (void)content; (void)data;
     JSCValue *value = webkit_javascript_result_get_js_value(result);
     if (jsc_value_is_boolean(value) && jsc_value_to_boolean(value)) {
@@ -272,9 +284,41 @@ static void keyboard_watch_fields(WebKitUserContentManager *content) {
     webkit_user_script_unref(watch);
 }
 
+/* The MT6592 decodes H.264 in hardware (GStreamer element pspvdech264), VP9
+ * and AV1 only run in software: like the h264ify extension, tell pages that
+ * VP9/AV1 are not supported so YouTube & co. send H.264. Runs in the page's
+ * own world, before its scripts. PSP_WEBKIT_H264=0 turns it off. */
+static void prefer_h264(WebKitUserContentManager *content) {
+    const char *helper = g_getenv("PSP_VDEC_HELPER") ? g_getenv("PSP_VDEC_HELPER") : "/system/bin/psp_vdec_helper";
+    if (access(helper, X_OK) != 0 || g_strcmp0(g_getenv("PSP_VIDEO_HW"), "0") == 0 ||
+        g_strcmp0(g_getenv("PSP_WEBKIT_H264"), "0") == 0)
+        return;
+    static const char script[] =
+        "(() => {"
+        "const no = /vp0?9|av0?1/i;"
+        "for (const M of [window.MediaSource, window.ManagedMediaSource, window.WebKitMediaSource]) {"
+        "if (!M || !M.isTypeSupported) continue;"
+        "const f = M.isTypeSupported.bind(M);"
+        "M.isTypeSupported = t => no.test(t) ? false : f(t);"
+        "}"
+        "const p = window.HTMLMediaElement && HTMLMediaElement.prototype;"
+        "if (p && p.canPlayType) { const g = p.canPlayType; p.canPlayType = function (t) { return no.test(t) ? '' : g.call(this, t); }; }"
+        "const mc = navigator.mediaCapabilities;"
+        "if (mc && mc.decodingInfo) {"
+        "const d = mc.decodingInfo.bind(mc);"
+        "mc.decodingInfo = c => (c && c.video && no.test(c.video.contentType || '')) ?"
+        " Promise.resolve({ supported: false, smooth: false, powerEfficient: false }) : d(c);"
+        "}"
+        "})();";
+    WebKitUserScript *h264 = webkit_user_script_new(
+        script, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(content, h264);
+    webkit_user_script_unref(h264);
+}
+
 static void on_entry_activate(GtkEntry *e, gpointer ud) {
     (void)ud;
-    gtk_widget_hide(g_keyboard);
+    if (g_keyboard) gtk_widget_hide(g_keyboard);
     load_user_url(gtk_entry_get_text(e));
 }
 
@@ -316,13 +360,14 @@ static void on_progress(WebKitWebView *v, GParamSpec *ps, gpointer ud) {
 
 static void on_load_changed(WebKitWebView *v, WebKitLoadEvent ev, gpointer ud) {
     (void)ud;
+    embed_status_changed();
     const char *uri = webkit_web_view_get_uri(v);
     fprintf(stderr, "[psp_webkit] load_changed ev=%d uri=%s\n", (int)ev, uri ? uri : "(null)");
     fflush(stderr);
     if (uri && g_entry && !g_str_has_prefix(uri, "about:"))
         gtk_entry_set_text(g_entry, uri);
     if (ev == WEBKIT_LOAD_STARTED) {
-        gtk_widget_hide(g_keyboard);
+        if (g_keyboard) gtk_widget_hide(g_keyboard);
         g_loading = TRUE;
         if (g_btn_rel) gtk_button_set_label(GTK_BUTTON(g_btn_rel), "STOP");
         if (g_prog) {
@@ -333,6 +378,7 @@ static void on_load_changed(WebKitWebView *v, WebKitLoadEvent ev, gpointer ud) {
         if (g_prog) gtk_progress_bar_set_fraction(g_prog, 0.45);
     } else if (ev == WEBKIT_LOAD_FINISHED) {
         g_loading = FALSE;
+        g_editing = 0;
         if (g_btn_rel) gtk_button_set_label(GTK_BUTTON(g_btn_rel), "R");
         if (g_prog) {
             gtk_progress_bar_set_fraction(g_prog, 1.0);
@@ -371,6 +417,9 @@ static void on_web_process_terminated(WebKitWebView *v,
     fprintf(stderr, "[psp_webkit] web_process_terminated reason=%d retries=%d\n", (int)reason, g_crash_retries);
     fflush(stderr);
     if (++g_crash_retries <= 2) {
+        WebKitSettings *settings = webkit_web_view_get_settings(v);
+        webkit_settings_set_enable_webgl(settings, FALSE);
+        webkit_settings_set_hardware_acceleration_policy(settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
         const char *uri = webkit_web_view_get_uri(v);
         if (uri && uri[0]) webkit_web_view_reload(v);
     }
@@ -384,8 +433,196 @@ static WebKitWebView *on_create(WebKitWebView *v, WebKitNavigationAction *act, g
     return NULL; /* open popups in the same full-screen view */
 }
 
+
+/* ------------------------------------------------------------------------
+ * Embedded mode (psp_webkit --embed URL): runs on Xvfb, whose screen the
+ * phone UI copies into its own browser view. No GTK chrome here: the UI
+ * draws the address bar, buttons and keyboard, and drives this process
+ * with one-line commands on EMBED_CMD; page state goes to EMBED_STATUS.
+ *   G url | B | F | R | D x y | M x y | U x y | S dy | T text | K BS|RET
+ *   H height | Q          (x, y, dy, height in screen pixels)
+ * ---------------------------------------------------------------------- */
+#define EMBED_CMD    "/tmp/psp_web.cmd"
+#define EMBED_STATUS "/tmp/psp_web.st"
+
+static GtkWidget *g_win;
+static int        g_scale = 2, g_status_seq;
+static guint      g_status_idle;
+
+static void embed_ensure_x11_focus(void) {
+    if (!g_embed || !g_win) return;
+    GdkWindow *gw = gtk_widget_get_window(g_win);
+    if (!gw) return;
+    Display *dpy = GDK_WINDOW_XDISPLAY(gw);
+    Window xid = GDK_WINDOW_XID(gw);
+    if (dpy && xid) {
+        XSetInputFocus(dpy, xid, RevertToParent, CurrentTime);
+        XFlush(dpy);
+    }
+    if (g_view && !gtk_widget_has_focus(GTK_WIDGET(g_view)))
+        gtk_widget_grab_focus(GTK_WIDGET(g_view));
+}
+
+static gboolean embed_write_status(gpointer data) {
+    (void)data;
+    g_status_idle = 0;
+    const char *uri = webkit_web_view_get_uri(g_view);
+    const char *title = webkit_web_view_get_title(g_view);
+    gchar *txt = g_strdup_printf(
+        "seq=%d\nload=%d\nprog=%d\nedit=%d\nback=%d\nfwd=%d\nurl=%s\ntitle=%s\n",
+        ++g_status_seq, g_loading ? 1 : 0,
+        (int)(webkit_web_view_get_estimated_load_progress(g_view) * 100.0),
+        g_editing, webkit_web_view_can_go_back(g_view) ? 1 : 0,
+        webkit_web_view_can_go_forward(g_view) ? 1 : 0,
+        uri ? uri : "", title ? title : "");
+    for (char *c = txt; *c; c++) if (*c == '\r') *c = ' ';
+    g_file_set_contents(EMBED_STATUS, txt, -1, NULL);
+    g_free(txt);
+    return G_SOURCE_REMOVE;
+}
+
+static void embed_status_changed(void) {
+    if (g_embed && !g_status_idle) g_status_idle = g_timeout_add(60, embed_write_status, NULL);
+}
+
+static void embed_notify(GObject *o, GParamSpec *ps, gpointer d) {
+    (void)o; (void)ps; (void)d;
+    embed_status_changed();
+}
+
+static GdkDevice *embed_pointer(void) {
+    GdkSeat *seat = gdk_display_get_default_seat(gdk_display_get_default());
+    return seat ? gdk_seat_get_pointer(seat) : NULL;
+}
+
+static void embed_pointer_event(GdkEventType type, double x, double y) {
+    GdkWindow *window = gtk_widget_get_window(GTK_WIDGET(g_view));
+    if (!window) return;
+    GdkEvent *ev = gdk_event_new(type);
+    guint32 t = (guint32)(g_get_monotonic_time() / 1000);
+    x /= g_scale; y /= g_scale;
+    if (type == GDK_MOTION_NOTIFY) {
+        ev->motion.window = g_object_ref(window);
+        ev->motion.send_event = TRUE;
+        ev->motion.time = t;
+        ev->motion.x = ev->motion.x_root = x;
+        ev->motion.y = ev->motion.y_root = y;
+        ev->motion.state = GDK_BUTTON1_MASK;
+    } else {
+        ev->button.window = g_object_ref(window);
+        ev->button.send_event = TRUE;
+        ev->button.time = t;
+        ev->button.x = ev->button.x_root = x;
+        ev->button.y = ev->button.y_root = y;
+        ev->button.button = 1;
+        ev->button.state = type == GDK_BUTTON_RELEASE ? GDK_BUTTON1_MASK : 0;
+    }
+    GdkDevice *dev = embed_pointer();
+    if (dev) gdk_event_set_device(ev, dev);
+    gtk_main_do_event(ev);
+    gdk_event_free(ev);
+}
+
+static void embed_scroll(double dy) {
+    GdkWindow *window = gtk_widget_get_window(GTK_WIDGET(g_view));
+    if (!window) return;
+    GdkEvent *ev = gdk_event_new(GDK_SCROLL);
+    ev->scroll.window = g_object_ref(window);
+    ev->scroll.send_event = TRUE;
+    ev->scroll.time = (guint32)(g_get_monotonic_time() / 1000);
+    ev->scroll.x = ev->scroll.x_root = gtk_widget_get_allocated_width(GTK_WIDGET(g_view)) / 2.0;
+    ev->scroll.y = ev->scroll.y_root = gtk_widget_get_allocated_height(GTK_WIDGET(g_view)) / 2.0;
+    ev->scroll.direction = GDK_SCROLL_SMOOTH;
+    ev->scroll.delta_y = dy / g_scale / 40.0;   /* WebKit: one delta unit = 40 px */
+    GdkDevice *dev = embed_pointer();
+    if (dev) gdk_event_set_device(ev, dev);
+    gtk_main_do_event(ev);
+    gdk_event_free(ev);
+}
+
+static gboolean embed_reveal_focus(gpointer d) {
+    (void)d;
+    webkit_web_view_evaluate_javascript(g_view,
+        "document.activeElement && document.activeElement.scrollIntoView && "
+        "document.activeElement.scrollIntoView({block:'center'})",
+        -1, NULL, NULL, NULL, NULL, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void embed_command(char *line) {
+    char *arg = line[0] && line[1] == ' ' ? line + 2 : line + 1;
+    double x = 0, y = 0;
+    switch (line[0]) {
+    case 'G': load_user_url(arg); break;
+    case 'B': if (webkit_web_view_can_go_back(g_view)) webkit_web_view_go_back(g_view); break;
+    case 'F': if (webkit_web_view_can_go_forward(g_view)) webkit_web_view_go_forward(g_view); break;
+    case 'R': on_reload(NULL, NULL); break;
+    case 'D': case 'M': case 'U':
+        if (sscanf(arg, "%lf %lf", &x, &y) == 2) {
+            embed_ensure_x11_focus();
+            if (line[0] == 'D') {
+                embed_pointer_event(GDK_MOTION_NOTIFY, x, y);
+                embed_pointer_event(GDK_BUTTON_PRESS, x, y);
+            } else if (line[0] == 'M') {
+                embed_pointer_event(GDK_MOTION_NOTIFY, x, y);
+            } else {
+                embed_pointer_event(GDK_BUTTON_RELEASE, x, y);
+            }
+        }
+        break;
+    case 'S': embed_scroll(atof(arg)); break;
+    case 'T':
+        g_address_target = FALSE;
+        embed_ensure_x11_focus();
+        for (const char *p = arg; *p; p = g_utf8_next_char(p))
+            keyboard_event(gdk_unicode_to_keyval(g_utf8_get_char(p)));
+        break;
+    case 'K':
+        g_address_target = FALSE;
+        embed_ensure_x11_focus();
+        keyboard_event(!strcmp(arg, "BS") ? GDK_KEY_BackSpace :
+                       !strcmp(arg, "SP") ? GDK_KEY_space : GDK_KEY_Return);
+        break;
+    case 'H': {
+        int h = atoi(arg);
+        if (h > 64) {
+            gtk_window_resize(GTK_WINDOW(g_win), 720 / g_scale, h / g_scale);
+            g_timeout_add(250, embed_reveal_focus, NULL);
+        }
+        break;
+    }
+    case 'Q': gtk_main_quit(); break;
+    }
+}
+
+static gboolean embed_cmd_ready(GIOChannel *ch, GIOCondition cond, gpointer d) {
+    (void)cond; (void)d;
+    gchar *line = NULL;
+    gsize len = 0;
+    while (g_io_channel_read_line(ch, &line, &len, NULL, NULL) == G_IO_STATUS_NORMAL && line) {
+        g_strchomp(line);
+        embed_command(line);
+        g_free(line);
+        line = NULL;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void embed_editable(WebKitUserContentManager *content, WebKitJavascriptResult *result, gpointer data) {
+    (void)content; (void)data;
+    JSCValue *value = webkit_javascript_result_get_js_value(result);
+    g_editing = jsc_value_is_boolean(value) && jsc_value_to_boolean(value);
+    embed_status_changed();
+}
+
 int main(int argc, char **argv) {
     gtk_init(&argc, &argv);
+    if (argc > 1 && !strcmp(argv[1], "--embed")) {
+        g_embed = 1;
+        argv++; argc--;
+        const char *sc = getenv("GDK_SCALE");
+        if (sc && atoi(sc) > 0) g_scale = atoi(sc);
+    }
 
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "PSP Browser");
@@ -398,7 +635,8 @@ int main(int argc, char **argv) {
         gtk_window_resize(GTK_WINDOW(win), sw, sh);
         gtk_window_move(GTK_WINDOW(win), 0, 0);
     }
-    gtk_window_fullscreen(GTK_WINDOW(win));
+    if (!g_embed)
+        gtk_window_fullscreen(GTK_WINDOW(win));
     g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
     /* Dark PSP-style toolbar + bright cyan loading progress bar CSS */
@@ -456,6 +694,15 @@ int main(int argc, char **argv) {
         "base-data-directory",  "/persist/apps/browser/data",
         "base-cache-directory", "/persist/apps/browser/cache",
         NULL);
+    /* Cookies live only in memory unless given a file: logins and the
+     * cookie banners' choices would be lost every time the browser closes. */
+    webkit_cookie_manager_set_persistent_storage(
+        webkit_website_data_manager_get_cookie_manager(dm),
+        "/persist/apps/browser/data/cookies.sqlite",
+        WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    webkit_cookie_manager_set_accept_policy(
+        webkit_website_data_manager_get_cookie_manager(dm),
+        WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
     WebKitWebContext *ctx = webkit_web_context_new_with_website_data_manager(dm);
     webkit_web_context_set_tls_errors_policy(ctx, WEBKIT_TLS_ERRORS_POLICY_IGNORE);
 
@@ -465,15 +712,17 @@ int main(int argc, char **argv) {
     g_signal_connect(g_geo_manager, "start", G_CALLBACK(on_geolocation_start), NULL);
     g_signal_connect(g_geo_manager, "stop", G_CALLBACK(on_geolocation_stop), NULL);
     keyboard_watch_fields(webkit_web_view_get_user_content_manager(g_view));
+    prefer_h264(webkit_web_view_get_user_content_manager(g_view));
     webkit_web_view_set_zoom_level(g_view, 1.25);
     WebKitSettings *s = webkit_web_view_get_settings(g_view);
     webkit_settings_set_enable_javascript(s, TRUE);
     webkit_settings_set_auto_load_images(s, TRUE);
-    webkit_settings_set_enable_webgl(s, FALSE);
+    gboolean use_gl = g_strcmp0(g_getenv("PSP_WEBKIT_GL"), "1") == 0;
+    webkit_settings_set_enable_webgl(s, use_gl);
     webkit_settings_set_enable_smooth_scrolling(s, FALSE);
     webkit_settings_set_enable_html5_local_storage(s, TRUE);
     webkit_settings_set_hardware_acceleration_policy(s,
-        WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
+        use_gl ? WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS : WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
     webkit_settings_set_user_agent(s,
         "Mozilla/5.0 (Linux; Android 11; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
 
@@ -483,6 +732,30 @@ int main(int argc, char **argv) {
     g_signal_connect(g_view, "web-process-terminated", G_CALLBACK(on_web_process_terminated), NULL);
     g_signal_connect(g_view, "create",                 G_CALLBACK(on_create), NULL);
 
+    if (g_embed) {
+        /* Only the page: the phone UI draws everything else. */
+        g_win = win;
+        gtk_container_add(GTK_CONTAINER(win), GTK_WIDGET(g_view));
+        g_signal_connect(g_view, "notify::uri", G_CALLBACK(embed_notify), NULL);
+        g_signal_connect(g_view, "notify::title", G_CALLBACK(embed_notify), NULL);
+        g_signal_connect(g_view, "notify::estimated-load-progress", G_CALLBACK(embed_notify), NULL);
+        unlink(EMBED_CMD);
+        mkfifo(EMBED_CMD, 0600);
+        int cfd = open(EMBED_CMD, O_RDWR | O_NONBLOCK);   /* RDWR: never sees EOF */
+        GIOChannel *ch = g_io_channel_unix_new(cfd);
+        g_io_channel_set_encoding(ch, NULL, NULL);
+        g_io_channel_set_flags(ch, G_IO_FLAG_NONBLOCK, NULL);
+        g_io_add_watch(ch, G_IO_IN, embed_cmd_ready, NULL);
+        gtk_widget_show_all(win);
+        gtk_window_present(GTK_WINDOW(win));
+        embed_ensure_x11_focus();
+        webkit_web_view_set_zoom_level(g_view, 1.0);
+        load_user_url((argc > 1 && argv[1][0]) ? argv[1] : "https://www.google.com/");
+        embed_status_changed();
+        gtk_main();
+        unlink(EMBED_CMD);
+        return 0;
+    }
     gtk_box_pack_start(GTK_BOX(vbox), bar,               FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), prog,              FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), GTK_WIDGET(g_view), TRUE, TRUE, 0);

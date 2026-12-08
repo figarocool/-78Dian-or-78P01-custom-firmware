@@ -2,8 +2,10 @@
  * psp_camera.c - Live Camera Viewfinder & Photo Capture for MUCH Snail 78P01
  * Reads 408x306 RGB565 frames from /dev/mt6592_cam (OV8858 + SENINF + CAM_ISP),
  * renders full-screen landscape onto /dev/fb0 (720x1280 rotated), controls LED
- * Torch/Flash (/sys/class/misc/mt6592_flash/torch), and saves BMPs to
- * /mnt/internal/PICTURE/.
+ * Torch/Flash (/sys/class/misc/mt6592_flash/torch), and saves full-resolution
+ * BMPs (1632x1224 rear, 1600x1200 front) to /mnt/internal/PICTURE/.
+ * Keys: X shoot, TRIANGLE torch/flash (rear), SELECT switch sensor,
+ * LEFT/RIGHT rotate 180 degrees, UP mirror, O/HOME exit.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +23,8 @@
 #define SCR_H      720
 #define CAM_W      408
 #define CAM_H      306
+/* read() of at least this size returns one full-resolution frame. */
+#define CAM_FULL_MAX (1632 * 1224 * 2)
 
 static uint16_t *fb_mem;
 static volatile uint16_t *gpio_base;
@@ -68,7 +72,15 @@ static void set_torch(int mode) {
     }
 }
 
-static int save_bmp(const uint16_t *rgb565) {
+/* Save w x h RGB565 as a 24-bit BMP. hflip/vflip apply the on-screen
+ * rotation and mirror so the photo matches the viewfinder. Returns the
+ * photo number, 0 on failure, -1 if the internal storage is not mounted
+ * (e.g. shared with a PC as a USB drive): the photo would land in RAM. */
+static int save_bmp(const uint16_t *rgb565, int w, int h, int hflip, int vflip) {
+    struct stat st_mnt, st_int;
+    if (stat("/mnt", &st_mnt) != 0 || stat("/mnt/internal", &st_int) != 0 ||
+        st_mnt.st_dev == st_int.st_dev)
+        return -1;
     mkdir("/mnt/internal/PICTURE", 0755);
     char path[128];
     int idx = 1;
@@ -79,35 +91,38 @@ static int save_bmp(const uint16_t *rgb565) {
     if (idx == 9999) return 0;
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
-    int row_bytes = ((CAM_W * 3 + 3) & ~3);
-    uint32_t img_sz = (uint32_t)(row_bytes * CAM_H);
+    int row_bytes = ((w * 3 + 3) & ~3);
+    uint32_t img_sz = (uint32_t)(row_bytes * h);
     uint32_t file_sz = 54 + img_sz;
     uint8_t hdr[54] = {0};
     hdr[0] = 'B'; hdr[1] = 'M';
     memcpy(hdr + 2, &file_sz, 4);
     hdr[10] = 54;
     hdr[14] = 40;
-    uint32_t w = CAM_W, h = CAM_H;
-    memcpy(hdr + 18, &w, 4);
-    memcpy(hdr + 22, &h, 4);
+    uint32_t bw = (uint32_t)w, bh = (uint32_t)h;
+    memcpy(hdr + 18, &bw, 4);
+    memcpy(hdr + 22, &bh, 4);
     hdr[26] = 1;
     hdr[28] = 24;
     memcpy(hdr + 34, &img_sz, 4);
     int ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
-    uint8_t row[CAM_W * 3 + 4];
-    for (int y = CAM_H - 1; y >= 0 && ok; y--) {
-        memset(row, 0, row_bytes);
-        for (int x = 0; x < CAM_W; x++) {
-            uint16_t p = rgb565[y * CAM_W + x];
+    uint8_t *row = calloc(1, (size_t)row_bytes);
+    if (!row) ok = 0;
+    /* BMP rows are stored bottom-up. */
+    for (int y = h - 1; y >= 0 && ok; y--) {
+        const uint16_t *src = rgb565 + (vflip ? h - 1 - y : y) * w;
+        for (int x = 0; x < w; x++) {
+            uint16_t p = src[hflip ? w - 1 - x : x];
             row[x * 3 + 0] = (uint8_t)((p & 0x1F) << 3);
             row[x * 3 + 1] = (uint8_t)(((p >> 5) & 0x3F) << 2);
             row[x * 3 + 2] = (uint8_t)(((p >> 11) & 0x1F) << 3);
         }
         ok = fwrite(row, 1, row_bytes, f) == (size_t)row_bytes;
     }
+    free(row);
     if (fclose(f) != 0) ok = 0;
     if (!ok) unlink(path);
-    return ok;
+    return ok ? idx : 0;
 }
 
 int main(void) {
@@ -129,7 +144,13 @@ int main(void) {
         camfd = open_camera(front);
     }
     uint16_t *frame = calloc(CAM_W * CAM_H, sizeof(*frame));
-    if (!frame) return 1;
+    uint16_t *photo = malloc(CAM_FULL_MAX);
+    if (!frame || !photo) return 1;
+    /* The front camera starts mirrored, like a mirror/selfie view. */
+    int rot180 = 0, mirror = front;
+    int idle_left = gpio_raw(83), idle_right = gpio_raw(81), idle_up = gpio_raw(168);
+    int prev_rot = 1, prev_up = 1;
+    int saved_no = 0, saved_hud = 0;
 
     int torch = 0;
     int idle_x = gpio_raw(167), idle_tri = gpio_raw(5), idle_o = gpio_raw(92), idle_home = gpio_raw(3);
@@ -145,10 +166,12 @@ int main(void) {
         int x0 = (SCR_W - 960) / 2;
         for (int y = 0; y < SCR_H; y++) {
             int sy = (y * CAM_H) / SCR_H;
+            if (rot180) sy = CAM_H - 1 - sy;
             const uint16_t *srow = frame + sy * CAM_W;
+            int hflip = rot180 ^ mirror;
             for (int x = 0; x < 960; x++) {
                 int sx = (x * CAM_W) / 960;
-                putpx(x0 + x, y, srow[sx]);
+                putpx(x0 + x, y, srow[hflip ? CAM_W - 1 - sx : sx]);
             }
         }
         /* Sidebars + shutter indicator */
@@ -157,6 +180,26 @@ int main(void) {
         camera_label(12, 24, front ? "ANTERIORE" : "POSTERIORE", 0xffff);
         camera_label(12, 50, "SELECT", 0x07ff);
         camera_label(12, 70, "CAMBIA", 0x07ff);
+        camera_label(12, 110, "X", 0x07ff);
+        camera_label(12, 130, "SCATTA", 0x07ff);
+        camera_label(12, 170, "SINISTRA", 0x07ff);
+        camera_label(12, 190, rot180 ? "RUOTATA" : "RUOTA", rot180 ? 0xffe0 : 0x07ff);
+        camera_label(12, 230, "SU", 0x07ff);
+        camera_label(12, 250, mirror ? "SPECCHIO SI" : "SPECCHIO NO", mirror ? 0xffe0 : 0x07ff);
+        if (!front) {
+            camera_label(SCR_W - 150, 60, "TRIANGOLO", 0x07ff);
+            camera_label(SCR_W - 150, 80, torch == 0 ? "FLASH NO" : (torch == 1 ? "TORCIA" : "FLASH SI"), 0x07ff);
+        }
+        if (saved_hud > 0) {
+            char msg[40];
+            if (saved_no > 0)
+                snprintf(msg, sizeof(msg), "SALVATA CAM_%04d.BMP", saved_no);
+            else
+                snprintf(msg, sizeof(msg), saved_no < 0 ? "MEMORIA COLLEGATA AL PC" : "ERRORE SALVATAGGIO");
+            fill_rect(410, 640, 460, 40, 0x0841);
+            camera_label(430, 654, msg, saved_no > 0 ? 0x07e0 : 0xf800);
+            --saved_hud;
+        }
         if (!frame_ready) {
             fill_rect(410, 320, 460, 60, 0x0841);
             camera_label(430, 342, camfd < 0 ? "SENSORE NON DISPONIBILE" : "ATTESA IMMAGINE", 0xffff);
@@ -188,7 +231,10 @@ int main(void) {
             torch = 0;
             if (camfd >= 0) close(camfd);
             camfd = open_camera(target);
-            if (camfd >= 0) front = target;
+            if (camfd >= 0) {
+                front = target;
+                mirror = front;
+            }
             else {
                 camfd = open_camera(front);
                 switch_notice = 45;
@@ -198,11 +244,29 @@ int main(void) {
         }
         prev_select = cur_select;
 
+        int cur_rot = (gpio_raw(83) != idle_left) || (gpio_raw(81) != idle_right);
+        int cur_up = (gpio_raw(168) != idle_up);
+        if (cur_rot && !prev_rot) rot180 = !rot180;
+        if (cur_up && !prev_up) mirror = !mirror;
+        prev_rot = cur_rot;
+        prev_up = cur_up;
+
         if (cur_x && !prev_x && frame_ready) {
-            if (torch == 2) { set_torch(2); usleep(80000); }
-            int saved = save_bmp(frame);
+            fill_rect(410, 640, 460, 40, 0x0841);
+            camera_label(430, 654, "SALVATAGGIO...", 0xffff);
+            if (torch == 2) { set_torch(2); usleep(300000); }
+            /* Full-resolution frame from the driver; fall back to the
+             * preview if this driver does not provide one. */
+            ssize_t n = read(camfd, photo, CAM_FULL_MAX);
             if (torch == 2) set_torch(0);
-            if (saved) flash_hud = 6;
+            int pw = CAM_W, ph = CAM_H;
+            const uint16_t *src = frame;
+            if (n == 1632 * 1224 * 2) { pw = 1632; ph = 1224; src = photo; }
+            else if (n == 1600 * 1200 * 2) { pw = 1600; ph = 1200; src = photo; }
+            int saved = save_bmp(src, pw, ph, rot180 ^ mirror, rot180);
+            if (saved > 0) flash_hud = 6;
+            saved_no = saved;
+            saved_hud = 60;
         }
         if (!front && cur_tri && !prev_tri) {
             torch = (torch + 1) % 3;

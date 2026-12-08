@@ -10,10 +10,7 @@
 
 	cpus {
 		enable-method = "mediatek,mt6589-smp";
-		/delete-node/ cpu@100;
-		/delete-node/ cpu@101;
-		/delete-node/ cpu@102;
-		/delete-node/ cpu@103;
+		/* all 8 Cortex-A7: CPU4..7 (MP1) are powered by the SPM code in platsmp.c */
 	};
 
 	aliases {

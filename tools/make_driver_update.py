@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "mt6592_cam.ko": "lib/modules/mt6592_cam.ko",
     "mt6592_gps_compat.ko": "lib/modules/mt6592_gps_compat.ko",
+    "mt6592_vcodec.ko": "lib/modules/mt6592_vcodec.ko",
     "mt6592_md1.ko": "lib/modules/mt6592_md1.ko",
     "wlan_mt.ko": "lib/modules/wlan_mt.ko",
     "modem_1_wg_n.img": "lib/firmware/modem_1_wg_n.img",

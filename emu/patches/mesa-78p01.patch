@@ -1,0 +1,180 @@
+diff --git a/src/gallium/drivers/lima/lima_bo.h b/src/gallium/drivers/lima/lima_bo.h
+index 7bbd006..a60071a 100644
+--- a/src/gallium/drivers/lima/lima_bo.h
++++ b/src/gallium/drivers/lima/lima_bo.h
+@@ -46,6 +46,11 @@ struct lima_bo {
+ 
+    void *map;
+    uint32_t va;
++
++   /* 78P01: where this bo sits in the submit list of the last job (per
++    * pipe) that added it, so lima_job_add_bo() rarely needs a full scan. */
++   uint32_t job_seq[2];
++   uint32_t job_idx[2];
+ };
+ 
+ bool lima_bo_table_init(struct lima_screen *screen);
+diff --git a/src/gallium/drivers/lima/lima_draw.c b/src/gallium/drivers/lima/lima_draw.c
+index 8687eda..c2f179c 100644
+--- a/src/gallium/drivers/lima/lima_draw.c
++++ b/src/gallium/drivers/lima/lima_draw.c
+@@ -1097,6 +1097,15 @@ lima_draw_vbo_indexed(struct pipe_context *pctx,
+    }
+ 
+    if (needs_indices) {
++      struct lima_resource *ires = ctx->index_res;
++      if (!info->has_user_indices && ires->shadow &&
++          (uint64_t)(draw->start + draw->count) * info->index_size <= ires->shadow_end) {
++         /* scan the cached copy, not the write-combined bo mapping */
++         struct pipe_draw_info cached = *info;
++         cached.has_user_indices = true;
++         cached.index.user = ires->shadow;
++         u_vbuf_get_minmax_index(pctx, &cached, draw, &ctx->min_index, &ctx->max_index);
++      } else
+       u_vbuf_get_minmax_index(pctx, info, draw, &ctx->min_index, &ctx->max_index);
+       if (!info->has_user_indices)
+          panfrost_minmax_cache_add(ctx->index_res->index_cache, info->index_size,
+diff --git a/src/gallium/drivers/lima/lima_job.c b/src/gallium/drivers/lima/lima_job.c
+index 12af5e4..0a6c3d9 100644
+--- a/src/gallium/drivers/lima/lima_job.c
++++ b/src/gallium/drivers/lima/lima_job.c
+@@ -34,6 +34,7 @@
+ #include "util/format/u_format.h"
+ #include "util/u_upload_mgr.h"
+ #include "util/u_inlines.h"
++#include "util/u_atomic.h"
+ #include "util/u_framebuffer.h"
+ 
+ #include "lima_screen.h"
+@@ -113,6 +114,10 @@ lima_job_create(struct lima_context *ctx,
+ 
+    s->fd = lima_screen(ctx->base.screen)->fd;
+    s->ctx = ctx;
++   {
++      static uint32_t lima_job_seq;
++      do s->seq = p_atomic_inc_return(&lima_job_seq); while (!s->seq);
++   }
+ 
+    s->damage_rect.minx = s->damage_rect.miny = 0xffff;
+    s->damage_rect.maxx = s->damage_rect.maxy = 0;
+@@ -209,13 +214,36 @@ lima_job_get(struct lima_context *ctx)
+ bool lima_job_add_bo(struct lima_job *job, int pipe,
+                      struct lima_bo *bo, uint32_t flags)
+ {
++   /* Fast path: the same bo is added many times to the same job (stream
++    * buffers, gp_output, shaders...), once per draw. The cached slot is
++    * only a hint: it is checked against the handle, and a miss falls back
++    * to the full scan, so a bo shared by several jobs stays correct. */
++   unsigned n = util_dynarray_num_elements(job->gem_bos + pipe,
++                                           struct drm_lima_gem_submit_bo);
++   uint32_t hint = bo->job_idx[pipe];
++   if (bo->job_seq[pipe] == job->seq && hint < n) {
++      struct drm_lima_gem_submit_bo *gem_bo =
++         util_dynarray_element(job->gem_bos + pipe, struct drm_lima_gem_submit_bo, hint);
++      if (gem_bo->handle == bo->handle) {
++         gem_bo->flags |= flags;
++         return true;
++      }
++   }
++
++   unsigned i = 0;
+    util_dynarray_foreach(job->gem_bos + pipe, struct drm_lima_gem_submit_bo, gem_bo) {
+       if (bo->handle == gem_bo->handle) {
+          gem_bo->flags |= flags;
++         bo->job_seq[pipe] = job->seq;
++         bo->job_idx[pipe] = i;
+          return true;
+       }
++      i++;
+    }
+ 
++   bo->job_seq[pipe] = job->seq;
++   bo->job_idx[pipe] = n;
++
+    struct drm_lima_gem_submit_bo *job_bo =
+       util_dynarray_grow(job->gem_bos + pipe, struct drm_lima_gem_submit_bo, 1);
+    job_bo->handle = bo->handle;
+diff --git a/src/gallium/drivers/lima/lima_job.h b/src/gallium/drivers/lima/lima_job.h
+index 0eb05a5..a1d11f7 100644
+--- a/src/gallium/drivers/lima/lima_job.h
++++ b/src/gallium/drivers/lima/lima_job.h
+@@ -62,6 +62,7 @@ struct lima_job_fb_info {
+ struct lima_job {
+    int fd;
+    struct lima_context *ctx;
++   uint32_t seq;                /* unique, never 0 (see lima_bo job_seq) */
+ 
+    struct util_dynarray gem_bos[2];
+    struct util_dynarray bos[2];
+diff --git a/src/gallium/drivers/lima/lima_resource.c b/src/gallium/drivers/lima/lima_resource.c
+index 210c24a..f92e854 100644
+--- a/src/gallium/drivers/lima/lima_resource.c
++++ b/src/gallium/drivers/lima/lima_resource.c
+@@ -301,6 +301,7 @@ lima_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres)
+ 
+    if (res->index_cache)
+       FREE(res->index_cache);
++   free(res->shadow);
+ 
+    FREE(res);
+ }
+@@ -623,6 +624,9 @@ lima_transfer_map(struct pipe_context *pctx,
+    struct lima_transfer *trans;
+    struct pipe_transfer *ptrans;
+ 
++   if (usage & PIPE_MAP_WRITE)
++      res->shadow_end = 0; /* written behind the shadow's back */
++
+    /* No direct mappings of tiled, since we need to manually
+     * tile/untile.
+     */
+@@ -963,13 +967,32 @@ lima_resource_screen_destroy(struct lima_screen *screen)
+    u_transfer_helper_destroy(screen->base.transfer_helper);
+ }
+ 
++static void
++lima_buffer_subdata(struct pipe_context *pctx, struct pipe_resource *pres,
++                    unsigned usage, unsigned offset, unsigned size,
++                    const void *data)
++{
++   struct lima_resource *res = lima_resource(pres);
++   if (res->index_cache && !res->shadow && pres->width0 <= 16 * 1024 * 1024)
++      res->shadow = malloc(pres->width0);
++   uint32_t valid = res->shadow_end;
++   u_default_buffer_subdata(pctx, pres, usage, offset, size, data);
++   if (!res->shadow || !size || offset + size > pres->width0)
++      return;
++   memcpy(res->shadow + offset, data, size);
++   if (offset <= valid)
++      res->shadow_end = MAX2(valid, offset + size);
++   else
++      res->shadow_end = valid;
++}
++
+ void
+ lima_resource_context_init(struct lima_context *ctx)
+ {
+    ctx->base.create_surface = lima_surface_create;
+    ctx->base.surface_destroy = lima_surface_destroy;
+ 
+-   ctx->base.buffer_subdata = u_default_buffer_subdata;
++   ctx->base.buffer_subdata = lima_buffer_subdata;
+    ctx->base.texture_subdata = lima_texture_subdata;
+    /* TODO: optimize resource_copy_region to do copy directly
+     * between 2 tiled or tiled and linear resources instead of
+diff --git a/src/gallium/drivers/lima/lima_resource.h b/src/gallium/drivers/lima/lima_resource.h
+index 300a606..4f9d473 100644
+--- a/src/gallium/drivers/lima/lima_resource.h
++++ b/src/gallium/drivers/lima/lima_resource.h
+@@ -54,6 +54,11 @@ struct lima_resource {
+    struct renderonly_scanout *scanout;
+    struct lima_bo *bo;
+    struct panfrost_minmax_cache *index_cache;
++   /* 78P01: cached copy of an index buffer filled with buffer_subdata, so the
++    * min/max index scan does not read the write-combined GPU mapping.
++    * Bytes [0, shadow_end) match the bo. */
++   uint8_t *shadow;
++   uint32_t shadow_end;
+    uint32_t mrt_pitch;
+    bool tiled;
+    bool modifier_constant;

@@ -1,0 +1,29 @@
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.c
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.c
+@@ -1195,6 +1195,26 @@
+ 
+     uint32_t surface_fmt = GBM_FORMAT_ARGB8888;
+     uint32_t surface_flags = GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING;
++    /* PSP Phone (78P01): the panel is a simpledrm RGB565 framebuffer. An
++       ARGB8888 surface makes the kernel convert every frame on the CPU;
++       a native RGB565 surface turns the flip into a plain copy. */
++    const char *fmt_hint = SDL_getenv("SDL_KMSDRM_SURFACE_FORMAT");
++    if (fmt_hint && SDL_strcasecmp(fmt_hint, "RGB565") == 0 &&
++        KMSDRM_gbm_device_is_format_supported(viddata->gbm_dev, GBM_FORMAT_RGB565, surface_flags)) {
++        surface_fmt = GBM_FORMAT_RGB565;
++        /* Mesa (lima) offers RGB565 configs only with a 16-bit depth buffer and no
++           stencil, and 8-bit requests would exclude them. Apps that render
++           into FBOs (PPSSPP) only present to this surface. */
++        _this->gl_config.red_size = 5;
++        _this->gl_config.green_size = 6;
++        _this->gl_config.blue_size = 5;
++        _this->gl_config.alpha_size = 0;
++        _this->gl_config.buffer_size = 0;
++        if (_this->gl_config.depth_size > 16) {
++            _this->gl_config.depth_size = 16;
++        }
++        _this->gl_config.stencil_size = 0;
++    }
+ 
+     EGLContext egl_context;
+ 

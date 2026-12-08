@@ -67,7 +67,7 @@ static void sec_load(void) {
             sec_store.trusted_number[sizeof(sec_store.trusted_number) - 1] = 0;
             for (int i = 0; i < 2; ++i) sec_store.known_imsi[i][sizeof(sec_store.known_imsi[i]) - 1] = 0;
             sec_store.pin_enabled = !!sec_store.pin_enabled;
-            sec_store.lock_enabled = !!sec_store.lock_enabled;
+            if (sec_store.lock_enabled > 2) sec_store.lock_enabled = 1;  /* 1 boot, 2 boot + screen off */
             sec_store.theft_enabled = !!sec_store.theft_enabled;
         }
     }
@@ -95,6 +95,28 @@ static void sec_lock_entry(void) {
     sec_sim_unlock_active = 0;
     sec_sim_unlock_slot = -1;
     sec_input_open(3, 4);
+}
+
+/* Lock again (screen switched off with "PIN anche a schermo spento"). */
+static void sec_lock_now(void) {
+    if (sec_locked || !sec_store.pin_enabled || sec_store.lock_enabled != 2) return;
+    sec_locked = 1;
+    sec_return_screen = (p_screen == PS_INCOMING || p_screen == PS_CALLING) ? PS_HOME : p_screen;
+    sec_return_portrait = is_portrait;
+    sec_lock_entry();
+    is_portrait = 1;
+}
+
+/* While locked only the PIN pad and the call screens may be shown: a call
+ * can be answered and talked, but nothing else of the phone opens. */
+static int sec_call_screen(void) {
+    return p_screen == PS_INCOMING || p_screen == PS_CALLING;
+}
+
+static void sec_enforce(void) {
+    if (!sec_locked || sec_call_screen()) return;
+    if (sec_sim_unlock_active && p_screen == PS_SIM_PIN) return;
+    if (p_screen != PS_SECURITY_INPUT || sec_input_kind != 3) { sec_lock_entry(); is_portrait = 1; }
 }
 
 static void sec_pin_ok(void) {
@@ -171,21 +193,32 @@ static void sec_pin_ok(void) {
 
 static void sec_pad_activate(int index) {
     if (index >= 0 && index <= 8) {
+        char d = (char)('1' + index);
+        audio_play_dtmf(d);
         if (sec_input_kind == 2) {
-            if (sec_pin_digits < 30) { sec_entry[sec_pin_digits++] = (char)('1' + index); sec_entry[sec_pin_digits] = 0; }
+            if (sec_pin_digits < 30) { sec_entry[sec_pin_digits++] = d; sec_entry[sec_pin_digits] = 0; }
         } else if (sec_pin_digits < 8) {
-            sec_entry[sec_pin_digits++] = (char)('1' + index); sec_entry[sec_pin_digits] = 0;
+            sec_entry[sec_pin_digits++] = d; sec_entry[sec_pin_digits] = 0;
         }
     } else if (index == 9) {
-        if (sec_input_kind == 2 && sec_pin_digits == 0) { sec_entry[0] = '+'; sec_entry[1] = 0; sec_pin_digits = 1; }
-        else if (sec_pin_digits > 0) sec_entry[--sec_pin_digits] = 0;
+        if (sec_input_kind == 2 && sec_pin_digits == 0) {
+            sec_entry[0] = '+'; sec_entry[1] = 0; sec_pin_digits = 1;
+            audio_play_xmb_click();
+        } else {
+            if (sec_pin_digits > 0) sec_entry[--sec_pin_digits] = 0;
+            audio_play_xmb_back();
+        }
     } else if (index == 10) {
+        audio_play_dtmf('0');
         if (sec_input_kind == 2) {
             if (sec_pin_digits < 30) { sec_entry[sec_pin_digits++] = '0'; sec_entry[sec_pin_digits] = 0; }
         } else if (sec_pin_digits < 8) {
             sec_entry[sec_pin_digits++] = '0'; sec_entry[sec_pin_digits] = 0;
         }
-    } else if (index == 11) sec_pin_ok();
+    } else if (index == 11) {
+        audio_play_xmb_confirm();
+        sec_pin_ok();
+    }
 }
 
 static void sec_enter_setup(void) {
@@ -200,9 +233,10 @@ static void sec_activate(int row) {
             p_strcpy(sec_error, "IMPOSTA PRIMA UN PIN", sizeof(sec_error));
             p_strcpy(sec_status, sec_error, sizeof(sec_status)); return;
         }
-        sec_store.lock_enabled = !sec_store.lock_enabled;
+        sec_store.lock_enabled = (uint8_t)((sec_store.lock_enabled + 1) % 3);
         sec_save();
-        p_strcpy(sec_status, sec_store.lock_enabled ? "BLOCCO ALL'AVVIO ATTIVO" : "BLOCCO DISATTIVATO", sizeof(sec_status));
+        p_strcpy(sec_status, sec_store.lock_enabled == 2 ? "PIN ANCHE A SCHERMO SPENTO" :
+                 sec_store.lock_enabled ? "BLOCCO ALL'AVVIO ATTIVO" : "BLOCCO DISATTIVATO", sizeof(sec_status));
         return;
     }
     if (row == 2) { sec_input_open(2, 0); return; }
@@ -226,22 +260,24 @@ static void sec_activate(int row) {
 }
 
 static void sec_input_key(int pin) {
-    if (pin == 83 || pin == 117) sec_pad_sel = (sec_pad_sel + 11) % 12;
-    else if (pin == 81 || pin == 118) sec_pad_sel = (sec_pad_sel + 1) % 12;
-    else if (pin == 82) sec_pad_sel = (sec_pad_sel + 3) % 12;
-    else if (pin == 114 || pin == 168) sec_pad_sel = (sec_pad_sel + 9) % 12;
+    if (pin == 83 || pin == 117) { sec_pad_sel = (sec_pad_sel + 11) % 12; audio_play_xmb_click(); }
+    else if (pin == 81 || pin == 118) { sec_pad_sel = (sec_pad_sel + 1) % 12; audio_play_xmb_click(); }
+    else if (pin == 82) { sec_pad_sel = (sec_pad_sel + 3) % 12; audio_play_xmb_click(); }
+    else if (pin == 114 || pin == 168) { sec_pad_sel = (sec_pad_sel + 9) % 12; audio_play_xmb_click(); }
     else if (pin == 167 || pin == 11) sec_pad_activate(sec_pad_sel);
     else if (pin == 92 || pin == 6) {
+        audio_play_xmb_back();
         if (sec_input_kind == 3) { sec_entry[0] = 0; sec_pin_digits = 0; }
         else sec_back_to_menu();
     }
 }
 
 static void sec_render(int tick) {
-    static const char *labels[6] = {"IMPOSTA / CAMBIA PIN", "BLOCCO ALL'AVVIO", "NUMERO FIDATO", "ANTIFURTO CAMBIO SIM", "RIMUOVI PIN", "INDIETRO"};
+    static const char *labels[6] = {"IMPOSTA / CAMBIA PIN", "BLOCCO CON PIN", "NUMERO FIDATO", "ANTIFURTO CAMBIO SIM", "RIMUOVI PIN", "INDIETRO"};
     const char *vals[6] = {
         sec_store.pin_enabled ? "PIN CONFIGURATO" : "NESSUN PIN",
-        sec_store.lock_enabled ? "ATTIVO" : "DISATTIVATO",
+        sec_store.lock_enabled == 2 ? "ALL'AVVIO E A SCHERMO SPENTO" :
+            (sec_store.lock_enabled ? "SOLO ALL'AVVIO" : "DISATTIVATO"),
         sec_store.trusted_number[0] ? sec_store.trusted_number : "NON CONFIGURATO",
         sec_store.theft_enabled ? md_sms_status : "DISATTIVATO",
         "RICHIEDE IL PIN ATTUALE",
@@ -299,15 +335,19 @@ static void sec_input_touch(int tx, int ty) {
 static void sec_security_touch(int tx, int ty) {
     if (ty >= 145 && ty < 145 + 6 * 162) {
         sec_sel = (ty - 145) / 162;
+        audio_play_xmb_click();
         sec_activate(sec_sel);
-    } else if (ty >= PH - 96 && tx > 480) sec_back_to_menu();
+    } else if (ty >= PH - 96 && tx > 480) {
+        audio_play_xmb_back();
+        sec_back_to_menu();
+    }
 }
 
 static void sec_security_key(int pin) {
-    if (pin == 92 || pin == 6) sec_back_to_menu();
-    else if (pin == 82) sec_sel = (sec_sel + 1) % 6;
-    else if (pin == 114 || pin == 168) sec_sel = (sec_sel + 5) % 6;
-    else if (pin == 167 || pin == 11) sec_activate(sec_sel);
+    if (pin == 92 || pin == 6) { audio_play_xmb_back(); sec_back_to_menu(); }
+    else if (pin == 82) { sec_sel = (sec_sel + 1) % 6; audio_play_xmb_click(); }
+    else if (pin == 114 || pin == 168) { sec_sel = (sec_sel + 5) % 6; audio_play_xmb_click(); }
+    else if (pin == 167 || pin == 11) { audio_play_xmb_confirm(); sec_activate(sec_sel); }
 }
 
 static void sec_lock_touch(int tx, int ty) {
@@ -321,10 +361,10 @@ static void sec_lock_touch(int tx, int ty) {
 }
 
 static void sec_lock_key(int pin) {
-    if (pin == 83 || pin == 117) sec_pad_sel = (sec_pad_sel + 11) % 12;
-    else if (pin == 81 || pin == 118) sec_pad_sel = (sec_pad_sel + 1) % 12;
-    else if (pin == 82) sec_pad_sel = (sec_pad_sel + 3) % 12;
-    else if (pin == 114 || pin == 168) sec_pad_sel = (sec_pad_sel + 9) % 12;
+    if (pin == 83 || pin == 117) { sec_pad_sel = (sec_pad_sel + 11) % 12; audio_play_xmb_click(); }
+    else if (pin == 81 || pin == 118) { sec_pad_sel = (sec_pad_sel + 1) % 12; audio_play_xmb_click(); }
+    else if (pin == 82) { sec_pad_sel = (sec_pad_sel + 3) % 12; audio_play_xmb_click(); }
+    else if (pin == 114 || pin == 168) { sec_pad_sel = (sec_pad_sel + 9) % 12; audio_play_xmb_click(); }
     else if (pin == 167 || pin == 11) sec_pad_activate(sec_pad_sel);
 }
 
@@ -423,13 +463,14 @@ static void sec_poll(unsigned now) {
         sec_pending_alert = 0;
         sec_sms_retry_at = 0;
         p_strcpy(sec_status, fresh_fix ? "AVVISO E POSIZIONE INVIATI" : "SMS INVIATO, GPS SENZA FIX", sizeof(sec_status));
-        if (sec_gps_started_for_alert) hw_gps_toggle();
+        if (sec_gps_started_for_alert) hw_gps_use(GPS_USER_SECURITY, 0);
         sec_gps_started_for_alert = 0;
         return;
     }
-    if (hw_gps_fd < 0 && !sec_gps_started_for_alert) {
-        hw_gps_toggle();
-        sec_gps_started_for_alert = hw_gps_fd >= 0;
+    if (!sec_gps_started_for_alert) {
+        /* the receiver opens its data a few frames later: claim it once */
+        hw_gps_use(GPS_USER_SECURITY, 1);
+        sec_gps_started_for_alert = 1;
     }
     if (!sec_cnum_started && md_active_sim == sec_alert_slot && !md_sms_state && md_cnum_query == 0)
         sec_cnum_started = md_cnum_request(now) ? 1 : 0;
@@ -441,7 +482,7 @@ static void sec_poll(unsigned now) {
             sec_save();
             sec_pending_alert = 0;
             p_strcpy(sec_status, "SMS INVIATO, GPS SENZA FIX", sizeof(sec_status));
-            if (sec_gps_started_for_alert) hw_gps_toggle();
+            if (sec_gps_started_for_alert) hw_gps_use(GPS_USER_SECURITY, 0);
             sec_gps_started_for_alert = 0;
             return;
         }

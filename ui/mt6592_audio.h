@@ -28,6 +28,7 @@ static int audio_spk_on = 1;      /* 1 = speaker amp on, 0 = headphones only */
 
 static int pcm_fd = -1;
 static unsigned pcm_idle = 0;
+static unsigned pcm_warmup = 0; /* silent lead-in frames on cold open so ext speaker amp unmutes before tone */
 
 /* Sound synthesizer state */
 static int snd_freq1 = 0, snd_freq2 = 0;
@@ -147,6 +148,7 @@ static int pcm_open(void) {
     }
     pcm_fd = fd;
     pcm_idle = 0;
+    pcm_warmup = audio_spk_on ? (UI_RATE / 36) : 0; /* ~28 ms warmup for GPIO119 speaker amp */
     return 1;
 }
 
@@ -172,7 +174,7 @@ static void audio_play_tone(int f1, int f2, int ms, int amp) {
     snd_amp = amp;
 }
 
-static void audio_play_xmb_click(void)   { audio_play_tone(1280, 0, 24, 7500); }
+static void audio_play_xmb_click(void)   { audio_play_tone(1280, 0, 36, 8500); }
 static void audio_play_xmb_confirm(void) { audio_play_tone(880, 1320, 50, 8500); }
 static void audio_play_xmb_back(void)    { audio_play_tone(520, 0, 38, 7500); }
 
@@ -189,6 +191,12 @@ static void audio_play_dtmf(char ch) {
 
 /* Next stereo frame of the tone synthesizer / WAV player. */
 static void audio_next_frame(int16_t *l, int16_t *r) {
+    if (pcm_warmup > 0) {
+        pcm_warmup--;
+        *l = 0;
+        *r = 0;
+        return;
+    }
     int16_t s = 0;
     if (snd_samples_left > 0) {
         int env = snd_amp;

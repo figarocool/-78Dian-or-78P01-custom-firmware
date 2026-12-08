@@ -44,7 +44,7 @@ static void p_modem_activate(int row) {
     else if (row == 3) { p_open_sim_pin(0); }
     else if (row == 4) { p_open_sim_pin(1); }
     else if (row == 5) { p_open_imei_restore(md_sim_mode == 1 ? 1 : 0); }
-    else if (row == 6) { opt_airplane = !opt_airplane; md_send_at(opt_airplane ? "AT+CFUN=0" : "AT+CFUN=1"); }
+    else if (row == 6) { md_set_airplane(!opt_airplane); }
     else if (row == 7) { md_boot_tried = 0; md_boot_start(); }
 }
 
@@ -88,10 +88,11 @@ static void p_render_modem(int tick) {
     char *o, *e;
     o = l1; e = l1 + sizeof(l1) - 1;
     o = chg_put(o, e, "RETE: ");
-    o = chg_put(o, e, md_operator[0] ? md_operator : "NESSUNA");
+    o = chg_put(o, e, md_operator[0] ? md_operator : md_registration_label());
     o = chg_put(o, e, "  SEGNALE: ");
-    o = chg_put_int(o, e, md_sig_bars);
-    o = chg_put(o, e, "/5"); *o = 0;
+    if (md_csq_rssi == 99) o = chg_put(o, e, "N/D");
+    else { o = chg_put_int(o, e, md_sig_bars); o = chg_put(o, e, "/5"); }
+    *o = 0;
 
     o = l2; e = l2 + sizeof(l2) - 1;
     o = chg_put(o, e, "IMEI: "); o = chg_put(o, e, md_imei[0] ? md_imei : "--"); *o = 0;

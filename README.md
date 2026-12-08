@@ -53,6 +53,7 @@ in verticale) e l'emulatore **PPSSPP** integrato.
 | Chiamata in arrivo durante il gioco | interfaccia pronta; manca il modem |
 | Modem (chiamate, SMS) | interfaccia e controllo AT presenti; funzionamento radio da verificare sul telefono |
 | Wi-Fi | driver MediaTek portato a 6.18 (`drivers/mt6592-wlan-618`); da verificare |
+| Fotocamere (OV8858 posteriore, GC2235 frontale) | anteprima, foto 2 MP, flash, esposizione e colore automatici, provati sul telefono; taratura colori con una scena illuminata da fare |
 | Microfono, auricolare, rilevamento cuffie | non fatti |
 
 ## Architettura
@@ -159,6 +160,7 @@ handshake CCIF. Note in `modem/README.md`.
 
 ### SDK (`sdk/`)
 Giochi nativi `PBPX` (ELF ARM per la XMB), esempio `sdk/examples/pong78`.
+Funzioni per la fotocamera (`psp78_cam_*`), esempio `sdk/examples/specchio78`.
 
 ## Compilare
 
@@ -291,6 +293,27 @@ e copia i file nella cartella `MAPS` della memoria interna o della microSD; i
 passi sono in [ui/maps/README.md](ui/maps/README.md). Il bundle completo Italia
 non è incluso nelle immagini firmware.
 
+All'apertura la mappa occupa tutto lo schermo e mostra l'Italia intera; con il
+fix GPS si centra sulla posizione del telefono. Il GPS si accende da solo
+quando apri Mappe. Mentre il ricevitore è acceso, la barra di stato mostra
+l'indicatore **GPS**: grigio all'avvio, arancione lampeggiante durante la
+ricerca dei satelliti, verde con il fix.
+
+### Catena GPS
+
+`gps_start.sh` avvia i componenti stock MediaTek di Android 4.2.2 sotto il loro
+linker Bionic: `mnld`, il motore `libmnlp_mt6592` e `gps.default.so`, caricata
+da `gps_hal_runner`. `mt6592_gps_compat.ko` fornisce gli attributi sysfs di
+`mnld` e `/dev/gps`, il buffer in cui `libmnlp` scrive le frasi NMEA che la HAL
+rilegge. Il ricevitore resta su `/dev/stpgps`, che ammette una sola apertura.
+`libpsp_gpsprops.so`, caricata con `LD_PRELOAD`, risponde
+`init.svc.mnld=running` al posto del servizio proprietà di Android. Il runner
+scarica via HTTPS le previsioni orbitali MediaTek quando la HAL le richiede.
+Controlla formato e intervallo di validità prima di passarle a `gps-xtra`.
+La ricerca prosegue anche offline e il download fallito viene ritentato dopo cinque minuti. Le frasi NMEA arrivano alla FIFO `/tmp/psp-gps-nmea`, letta dalla
+XMB e da Navit. Con `PSP_GPS_XLOG=1 gps_start.sh` i log MediaTek finiscono in
+`/tmp/mnld.log`; il runner scrive lo stato della HAL in `/tmp/gps_hal.log`.
+
 Da Impostazioni → SIM/GPRS → **Sicurezza / Antifurto** si configura il PIN di
 accesso, il blocco all'avvio, il numero fidato e l'avviso al cambio SIM. Se la
 SIM ha il proprio numero leggibile via `AT+CNUM`, l'avviso lo include; alcuni
@@ -298,6 +321,26 @@ operatori non lo memorizzano sulla SIM. L'avviso include l'IMSI e prova a
 mandare la posizione GPS con un secondo SMS quando il fix arriva. Il PIN
 protegge l'interfaccia del firmware: non cifra la memoria e non è una protezione
 contro chi può riflashare o avviare un sistema diverso sul dispositivo.
+
+## Fotocamera
+
+L'app **Fotocamera** mostra l'anteprima della posteriore o della frontale.
+
+| Tasto | Funzione |
+|---|---|
+| X | scatta una foto a piena risoluzione (1632×1224 posteriore, 1600×1200 frontale) |
+| SELECT | passa tra posteriore e frontale |
+| SINISTRA / DESTRA | ruota di 180° |
+| SU | specchio (la frontale parte a specchio) |
+| TRIANGOLO | flash spento, torcia, flash allo scatto (solo posteriore) |
+| CERCHIO / HOME | esce |
+
+Le foto vanno in `PICTURE/CAM_0001.bmp`, `CAM_0002.bmp` e così via, nella
+memoria interna. Le trovi in **Foto** e in **Gestione file**. Quando la
+memoria è collegata al PC come disco USB, l'app non salva e mostra
+«MEMORIA COLLEGATA AL PC». Il driver (`mt6592_cam.ko`) fa esposizione
+automatica, bilanciamento del bianco, matrice colore e gamma. Le note di
+basso livello sono in `drivers/hw-reverse/MT6592_78P01_HW.md`.
 
 ## Test
 

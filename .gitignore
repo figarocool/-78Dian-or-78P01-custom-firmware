@@ -81,3 +81,7 @@ __pycache__/
 /tools/phone/gpiodump
 /tools/phone/memrw
 /tools/phone/pmicrw
+/emu/mesa/
+/emu/mesa-*/
+/emu/*.tar.xz
+apps/*/build/

@@ -109,8 +109,10 @@ def build(stage):
         else:
             shutil.move(src, dst)
     shutil.rmtree(install_root)
-    # Firmware has no locale data files; Navit falls back to English.
-    shutil.rmtree(os.path.join(stage, "share/locale"), ignore_errors=True)
+    locales = os.path.join(stage, "share/locale")
+    for language in os.listdir(locales):
+        if language != "it":
+            shutil.rmtree(os.path.join(locales, language))
 
     os.makedirs(os.path.join(stage, "share/navit"), exist_ok=True)
     shutil.copy2(os.path.join(ROOT, "ui/maps/navit.xml.template"),

@@ -125,6 +125,9 @@ static void mkdir_p(const char *path) {
     mkdir(tmp, 0755);
 }
 
+/* NVRAM root; a marker file switches to an empty RAM copy for diagnostics. */
+static const char *nv_root = "/persist/nvram/md";
+
 /* Convert MD1 UTF-16LE path (e.g. "Z:\NVRAM\NVD_IMEI\MP0B_001") -> "/persist/nvram/md/NVRAM/..." */
 static void md_path_to_linux(const uint8_t *u16, uint32_t u16_bytes, char *out, size_t cap) {
     char ascii[256];
@@ -139,7 +142,7 @@ static void md_path_to_linux(const uint8_t *u16, uint32_t u16_bytes, char *out, 
     const char *p = ascii;
     if (p[0] && p[1] == ':') p += 2;
     while (*p == '/') p++;
-    snprintf(out, cap, "/persist/nvram/md/%s", p);
+    snprintf(out, cap, "%s/%s", nv_root, p);
 }
 
 /* TLV helpers inside slot->buffer: [u32 pkt_num][u32 len0][data0...][u32 len1][data1...] */
@@ -236,7 +239,8 @@ static uint32_t handle_slot(struct ccci_fs_slot *slot) {
         md_path_to_linux(p0, l0, path, sizeof(path));
         if (logf) { fprintf(logf, "  FINDFIRST %s max_bytes=%u\n", path, max_bytes); fflush(logf); }
         char *sl = strrchr(path, '/');
-        char dirpath[320] = "/persist/nvram/md", pat[128] = "*";
+        char dirpath[320], pat[128] = "*";
+        snprintf(dirpath, sizeof(dirpath), "%s", nv_root);
         if (sl) {
             *sl = 0;
             snprintf(dirpath, sizeof(dirpath), "%s", path);
@@ -421,7 +425,10 @@ done:
 
 int main(void) {
     for (int i = 0; i < MAX_HANDLES; i++) handles[i] = -1;
-    mkdir_p("/persist/nvram/md");
+    if (access("/system/etc/md1_fsd_empty_nvram", F_OK) == 0) {
+        nv_root = "/tmp/nvram-empty/md";
+    }
+    mkdir_p(nv_root);
     logf = fopen("/persist/md1_fsd.log", "w");
     if (!logf) logf = fopen("/tmp/md1_fsd.log", "w");
     int fd = open("/dev/ccci_fs", O_RDWR);

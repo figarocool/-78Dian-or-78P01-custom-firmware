@@ -82,99 +82,212 @@
  	{ .compatible   = "mediatek,mt7623", .data = &mtk_mt7623_boot },
  	{ .compatible   = "mediatek,mt7629", .data = &mtk_mt7623_boot },
  	{},
-@@ -65,6 +73,74 @@
+@@ -65,6 +73,181 @@
  static void __iomem *mtk_smp_base;
  static const struct mtk_smp_boot_info *mtk_smp_info;
  
-+static void __iomem *mtk_spm_base;
-+static void __iomem *mtk_infra_base;
++extern void mt6592_secondary_startup(void);
 +
-+static void mt6592_power_on_mp1_cpu(unsigned int cpu)
++asm(
++	"	.pushsection .text, \"ax\"\n"
++	"	.arm\n"
++	"	.align 2\n"
++	"	.globl mt6592_secondary_startup\n"
++	"mt6592_secondary_startup:\n"
++	"	mrc	p15, 0, r0, c0, c0, 5\n"	/* MPIDR */
++	"	ubfx	r0, r0, #8, #4\n"		/* Cluster ID */
++	"	cmp	r0, #0\n"
++	"	beq	2f\n"
++	"	ldr	r2, =0x10200118\n"		/* MP1_AXI_CONFIG */
++	"	ldr	r1, [r2]\n"
++	"	bic	r1, r1, #0x10\n"		/* ~ACINACTM */
++	"	str	r1, [r2]\n"
++	"	dsb\n"
++	"	ldr	r2, =0x10394000\n"		/* CCI400_SI3_SNOOP_CONTROL (MP1) */
++	"	ldr	r1, [r2]\n"
++	"	orr	r1, r1, #0x3\n"			/* SNOOP_REQ | DVM_MSG_REQ */
++	"	str	r1, [r2]\n"
++	"	dsb\n"
++	"	ldr	r2, =0x1039000c\n"		/* CCI400_STATUS */
++	"1:	ldr	r1, [r2]\n"
++	"	tst	r1, #0x1\n"			/* CHANGE_PENDING */
++	"	bne	1b\n"
++	"	dsb\n"
++	"2:	mrc	p15, 0, r1, c1, c0, 1\n"	/* ACTLR */
++	"	bic	r1, r1, #(1 << 15)\n"		/* ~DDVM */
++	"	mcr	p15, 0, r1, c1, c0, 1\n"
++	"	isb\n"
++	"	b	secondary_startup_arm\n"
++	"	.ltorg\n"
++	"	.popsection\n"
++);
++
++static void __init mt6592_smp_prepare(void)
 +{
-+	u32 pwr_con = 0x2A0u + (cpu - 4u) * 4u;
-+	u32 l1_pdn  = 0x2C0u + (cpu - 4u) * 4u;
-+	u32 fc_bit  = BIT(19u - (cpu - 4u));
++	void __iomem *spm = ioremap(0x10006000, 0x1000);
++	void __iomem *infra = ioremap(0x10001000, 0x1000);
++	void __iomem *mcusys = ioremap(0x10200000, 0x1000);
++	void __iomem *cci = ioremap(0x10390000, 0x10000);
++	unsigned int cpu;
++	u32 actlr;
 +	int t;
 +
-+	if (!mtk_spm_base)
-+		return;
-+	writel_relaxed(0x0B160001u, mtk_spm_base + 0x0000);
-+	if (mtk_infra_base)
-+		writel_relaxed(__pa_symbol(secondary_startup_arm), mtk_infra_base + 0x0800);
-+
-+	/* Power on Cluster 1 (MP1_CPU) if currently off */
-+	if (!(readl_relaxed(mtk_spm_base + 0x060C) & BIT(15))) {
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) | BIT(2), mtk_spm_base + 0x02B0);
-+		udelay(1);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) | BIT(3), mtk_spm_base + 0x02B0);
-+		for (t = 0; t < 1000; t++) {
-+			if ((readl_relaxed(mtk_spm_base + 0x060C) & BIT(15)) &&
-+			    (readl_relaxed(mtk_spm_base + 0x0610) & BIT(15)))
++	/* Enable Cluster 0 (MP0) CA7 AXI snoop & CCI-400 SI4 snoop + DVM */
++	if (mcusys && cci) {
++		writel(readl(mcusys + 0x0018) & ~BIT(4), mcusys + 0x0018);
++		writel(readl(cci + 0x5000) | 0x3u, cci + 0x5000);
++		for (t = 0; t < 10000; t++) {
++			if (!(readl(cci + 0x000c) & BIT(0)))
 +				break;
-+			udelay(5);
++			udelay(1);
 +		}
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) & ~BIT(4), mtk_spm_base + 0x02B0);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02D0) & ~BIT(0), mtk_spm_base + 0x02D0);
-+		for (t = 0; t < 1000; t++) {
-+			if (!(readl_relaxed(mtk_spm_base + 0x02D0) & BIT(8)))
-+				break;
-+			udelay(5);
-+		}
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02D4) | BIT(0), mtk_spm_base + 0x02D4);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) | BIT(6), mtk_spm_base + 0x02B0);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) & ~BIT(5), mtk_spm_base + 0x02B0);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) & ~BIT(1), mtk_spm_base + 0x02B0);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + 0x02B0) | BIT(0), mtk_spm_base + 0x02B0);
-+		wmb();
++		asm volatile(
++			"mrc p15, 0, %0, c1, c0, 1\n"
++			"bic %0, %0, #(1 << 15)\n"
++			"mcr p15, 0, %0, c1, c0, 1\n"
++			"isb\n"
++			: "=&r" (actlr)
++			:
++			: "cc", "memory"
++		);
 +	}
 +
-+	/* Power on MP1 core (CPU4..CPU7) if currently off */
-+	if (!(readl_relaxed(mtk_spm_base + 0x060C) & fc_bit)) {
-+		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) | BIT(2), mtk_spm_base + pwr_con);
-+		udelay(1);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) | BIT(3), mtk_spm_base + pwr_con);
-+		for (t = 0; t < 1000; t++) {
-+			if ((readl_relaxed(mtk_spm_base + 0x060C) & fc_bit) &&
-+			    (readl_relaxed(mtk_spm_base + 0x0610) & fc_bit))
-+				break;
-+			udelay(5);
-+		}
-+		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) & ~BIT(4), mtk_spm_base + pwr_con);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + l1_pdn) & ~BIT(0), mtk_spm_base + l1_pdn);
-+		for (t = 0; t < 1000; t++) {
-+			if (!(readl_relaxed(mtk_spm_base + l1_pdn) & BIT(8)))
-+				break;
-+			udelay(5);
-+		}
-+		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) | BIT(6), mtk_spm_base + pwr_con);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) & ~BIT(5), mtk_spm_base + pwr_con);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) & ~BIT(1), mtk_spm_base + pwr_con);
-+		writel_relaxed(readl_relaxed(mtk_spm_base + pwr_con) | BIT(0), mtk_spm_base + pwr_con);
-+		wmb();
++	/* Ensure BootROM is active and uses SRAMROM SLAVE_MAGIC + SLAVE_JUMP_REG */
++	if (infra) {
++		writel(0, infra + 0x0800);
++		writel(readl(infra + 0x0804) & ~BIT(31), infra + 0x0804);
 +	}
++	writel(0, mtk_smp_base + 0x38);
++	writel(0, mtk_smp_base + 0x3c);
++	writel(__pa_symbol(mt6592_secondary_startup),
++	       mtk_smp_base + mtk_smp_info->jump_reg);
++
++	if (!spm)
++		goto out_unmap;
++
++	writel(0x0B160001u, spm + 0x0000);
++
++	/* Power on or reset Cluster 1 (MP1_CPU) as in stock spm_mtcmos_init_cpusys1_1st_bring_up */
++	if (!(readl(spm + 0x060c) & BIT(15)) ||
++	    !(readl(spm + 0x0610) & BIT(15))) {
++		writel(readl(spm + 0x02b0) | BIT(2), spm + 0x02b0);
++		udelay(1);
++		writel(readl(spm + 0x02b0) | BIT(3), spm + 0x02b0);
++		for (t = 0; t < 1000; t++) {
++			if ((readl(spm + 0x060c) & BIT(15)) &&
++			    (readl(spm + 0x0610) & BIT(15)))
++				break;
++			udelay(5);
++		}
++		writel(readl(spm + 0x02b0) & ~BIT(4), spm + 0x02b0);
++		writel(readl(spm + 0x02d0) & ~BIT(0), spm + 0x02d0);
++		for (t = 0; t < 1000; t++) {
++			if (!(readl(spm + 0x02d0) & BIT(8)))
++				break;
++			udelay(5);
++		}
++		writel(readl(spm + 0x02d4) | BIT(0), spm + 0x02d4);
++		for (t = 0; t < 1000; t++) {
++			if (readl(spm + 0x02d4) & BIT(8))
++				break;
++			udelay(5);
++		}
++		writel(readl(spm + 0x02b0) | BIT(6), spm + 0x02b0);
++		writel(readl(spm + 0x02b0) & ~BIT(5), spm + 0x02b0);
++		writel(readl(spm + 0x02b0) & ~BIT(1), spm + 0x02b0);
++		writel(readl(spm + 0x02b0) | BIT(0), spm + 0x02b0);
++	} else {
++		writel(readl(spm + 0x02b0) & ~BIT(0), spm + 0x02b0);
++		udelay(2);
++		writel(readl(spm + 0x02b0) | BIT(0), spm + 0x02b0);
++	}
++
++	/* Unconditionally ungate clocks, wake L1 SRAM and deassert reset on CPU4..CPU7:
++	 * preloader leaves PWR_ON=1 (PWR_STATUS bit set) but PWR_CLK_DIS=1, PWR_RST_B=0 (0x5c). */
++	for (cpu = 4; cpu < 8; cpu++) {
++		u32 pwr_con = 0x02a0u + (cpu - 4u) * 4u;
++		u32 l1_pdn  = 0x02c0u + (cpu - 4u) * 4u;
++		u32 fc_bit  = BIT(19u - (cpu - 4u));
++
++		writel(readl(spm + pwr_con) | BIT(2), spm + pwr_con);
++		udelay(1);
++		writel(readl(spm + pwr_con) | BIT(3), spm + pwr_con);
++		for (t = 0; t < 1000; t++) {
++			if ((readl(spm + 0x060c) & fc_bit) &&
++			    (readl(spm + 0x0610) & fc_bit))
++				break;
++			udelay(5);
++		}
++		writel(readl(spm + pwr_con) & ~BIT(4), spm + pwr_con);
++		writel(readl(spm + l1_pdn) & ~BIT(0), spm + l1_pdn);
++		for (t = 0; t < 1000; t++) {
++			if (!(readl(spm + l1_pdn) & BIT(8)))
++				break;
++			udelay(5);
++		}
++		writel(readl(spm + pwr_con) | BIT(6), spm + pwr_con);
++		writel(readl(spm + pwr_con) & ~BIT(5), spm + pwr_con);
++		writel(readl(spm + pwr_con) & ~BIT(1), spm + pwr_con);
++		writel(readl(spm + pwr_con) | BIT(0), spm + pwr_con);
++	}
++
++	/* Power on MP1_DBG (0x02b4, status bit 20) */
++	writel(readl(spm + 0x02b4) | BIT(2), spm + 0x02b4);
++	udelay(1);
++	writel(readl(spm + 0x02b4) | BIT(3), spm + 0x02b4);
++	for (t = 0; t < 1000; t++) {
++		if ((readl(spm + 0x060c) & BIT(20)) &&
++		    (readl(spm + 0x0610) & BIT(20)))
++			break;
++		udelay(5);
++	}
++	writel(readl(spm + 0x02b4) & ~BIT(4), spm + 0x02b4);
++	writel(readl(spm + 0x02b4) | BIT(6), spm + 0x02b4);
++	writel(readl(spm + 0x02b4) & ~BIT(5), spm + 0x02b4);
++	writel(readl(spm + 0x02b4) & ~BIT(1), spm + 0x02b4);
++	writel(readl(spm + 0x02b4) | BIT(0), spm + 0x02b4);
++
++	/* Give MP1 cores time to enter BootROM SLAVE4..7_MAGIC polling loop */
++	udelay(100);
++
++out_unmap:
++	if (cci)
++		iounmap(cci);
++	if (mcusys)
++		iounmap(mcusys);
++	if (infra)
++		iounmap(infra);
++	if (spm)
++		iounmap(spm);
 +}
 +
  static int mtk_boot_secondary(unsigned int cpu, struct task_struct *idle)
  {
  	if (!mtk_smp_base)
-@@ -72,6 +148,9 @@
- 
+@@ -73,10 +256,11 @@
  	if (!mtk_smp_info->core_keys[cpu-1])
  		return -EINVAL;
-+
-+	if (mtk_smp_info == &mtk_mt6592_boot && cpu >= 4)
-+		mt6592_power_on_mp1_cpu(cpu);
  
- 	writel_relaxed(mtk_smp_info->core_keys[cpu-1],
+-	writel_relaxed(mtk_smp_info->core_keys[cpu-1],
++	writel(mtk_smp_info->core_keys[cpu-1],
  		mtk_smp_base + mtk_smp_info->core_regs[cpu-1]);
-@@ -125,6 +204,10 @@
+ 
+ 	arch_send_wakeup_ipi_mask(cpumask_of(cpu));
++	sev();
+ 
+ 	return 0;
+ }
+@@ -123,8 +307,11 @@
+ 	 * write the address of slave startup address into the system-wide
+ 	 * jump register
  	 */
- 	writel_relaxed(__pa_symbol(secondary_startup_arm),
- 			mtk_smp_base + mtk_smp_info->jump_reg);
-+	if (mtk_smp_info == &mtk_mt6592_boot) {
-+		mtk_spm_base = ioremap(0x10006000, 0x1000);
-+		mtk_infra_base = ioremap(0x10001000, 0x1000);
-+	}
+-	writel_relaxed(__pa_symbol(secondary_startup_arm),
+-			mtk_smp_base + mtk_smp_info->jump_reg);
++	if (mtk_smp_info == &mtk_mt6592_boot)
++		mt6592_smp_prepare();
++	else
++		writel_relaxed(__pa_symbol(secondary_startup_arm),
++				mtk_smp_base + mtk_smp_info->jump_reg);
  }
  
  static void __init mtk_tz_smp_prepare_cpus(unsigned int max_cpus)
@@ -200,7 +313,7 @@
 +obj-m += mt6592_cam.o
 --- /dev/null
 +++ b/drivers/misc/mt6592_cam.c
-@@ -0,0 +1,868 @@
+@@ -0,0 +1,1261 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * mt6592_cam.c - Open-source Linux 6.18 MT6592 Camera Driver for MUCH Snail 78P01
@@ -217,6 +330,7 @@
 +#include <linux/init.h>
 +#include <linux/module.h>
 +#include <linux/io.h>
++#include <linux/iopoll.h>
 +#include <linux/delay.h>
 +#include <linux/miscdevice.h>
 +#include <linux/fs.h>
@@ -225,6 +339,9 @@
 +#include <linux/i2c.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/math64.h>
++#include <linux/math.h>
 +
 +#include "ov8858_stock_regs.h"
 +
@@ -238,7 +355,13 @@
 +#define SPM_PWR_STATUS          0x060Cu
 +#define SPM_PWR_STATUS_S        0x0610u
 +#define TOPCKGEN_PHYS_BASE      0x10000000u
-+#define MIPI_RX_PHYS_BASE       0x10206000u
++/* Stock SeninfDrvImp::init() maps these. MIPI_RX_ANA is MIPI_CONFIG + 0x800
++ * (stock mt_reg_base.h); 0x10206000 is the eFuse block, which stock only
++ * reads (+0x184) for the MIPI RX impedance calibration. */
++#define MIPI_CONFIG_PHYS_BASE   0x10010000u
++#define EFUSE_PHYS_BASE         0x10206000u
++#define EMI_PHYS_BASE           0x10203000u
++#define OV8858_SETTLE_DELAY     14u /* MIPIDataLowPwr2HighSpeedSettleDelayCount */
 +#define CAMINF_PHYS_BASE        0x15000000u /* 0x0000: CG, 0x1000: LARB2, 0x4000: ISP, 0x8000: SENINF */
 +
 +#define OV8858_I2C_ADDR         0x21u /* 8-bit 0x42 >> 1 (verified from stock OV8858_read_cmos_sensor) */
@@ -282,15 +405,68 @@
 +static void __iomem *cam_topck;
 +static struct i2c_adapter *cam_i2c_adap;
 +static bool cam_i2c_gpio3;
-+static void __iomem *cam_mipi;
++static void __iomem *cam_mipi;  /* MIPI_CONFIG (RX analog at +0x800) */
++static void __iomem *cam_efuse;
++static void __iomem *cam_emi;
 +static void __iomem *cam_inf;
 +
 +static void *cam_dma_virt;
 +static dma_addr_t cam_dma_phys;
 +static u16 *cam_rgb_buf;
++static u8 *cam_line_buf;	/* four raw lines, cached copy */
++/* Full sensor-mode frame as RGB565 for photos (rear 1632x1224, front
++ * 1600x1200). Allocated on first use. */
++#define CAM_FULL_SIZE		(CAM_RAW_W * CAM_RAW_H * 2u)
++static u16 *cam_full_buf;
++static bool cam_have_frame;	/* first complete frame seen */
 +static bool cam_streaming;
 +static bool cam_front;
++static bool identify_only;
++module_param(identify_only, bool, 0644);
++/* Bring-up knobs for experiments from the USB shell; 0 keeps the default. */
++static uint dbg_grab_w, dbg_grab_h, dbg_xsize, dbg_stride, dbg_en1, dbg_ctl_sel;
++module_param(dbg_grab_w, uint, 0644);
++module_param(dbg_grab_h, uint, 0644);
++module_param(dbg_xsize, uint, 0644);
++module_param(dbg_stride, uint, 0644);
++module_param(dbg_en1, uint, 0644);
++module_param(dbg_ctl_sel, uint, 0644);
++/* OV8858 PRE_ISP_TEST_SET1 (0x5E00); 0x80 = colour bar test pattern. */
++static uint dbg_test_pattern;
++module_param(dbg_test_pattern, uint, 0644);
++/* OV8858 exposure in lines (0x3500-0x3502, 1/16 line units) and analog
++ * gain (0x3508/0x3509, 0x80 = 1x); 0 keeps the stock table value. */
++static uint dbg_exposure, dbg_gain;
++module_param(dbg_exposure, uint, 0644);
++module_param(dbg_gain, uint, 0644);
++/* Extra OV8858 writes before stream-on, each 0xRRRRVV (debug only). */
++static uint dbg_regs[16];
++static int dbg_nregs;
++module_param_array(dbg_regs, uint, &dbg_nregs, 0644);
++/* OV8858 register to read back into status (debug only). */
++static uint dbg_rd[8];
++static int dbg_nrd;
++module_param_array(dbg_rd, uint, &dbg_nrd, 0644);
 +static u16 cam_sensor_id;
++/* Software 3A for the raw pipeline (no ISP pass-2 here): auto exposure on
++ * the OV8858 and grey-world white balance, both driven from the preview. */
++static u8 cam_addr;
++static u32 cam_exp_lines, cam_gain;	/* gain: 0x80 = 1x */
++static u32 cam_wb_r = 256, cam_wb_b = 256;	/* Q8 */
++#define OV8858_MAX_EXP_LINES	1236u	/* frame length 0x4dc - 8 */
++/* Above ~12x (0x600) the OV8858 output collapses to 0/full scale in a
++ * checkerboard; stay at 8x analog gain. */
++#define OV8858_MAX_GAIN		0x400u
++/* 12-bit IMGO units: black 64 (16 at 10 bit), full scale 4092. */
++#define CAM_BLACK_LEVEL		64
++/* GC2235 black level, 12-bit units (measured with the lens covered). */
++#define GC2235_BLACK_LEVEL	8
++/* GC2235 stock exposure (0x03/0x04 = 0x054b lines) is also its maximum. */
++#define GC2235_MAX_EXP_LINES	1355u
++static s32 cam_black = CAM_BLACK_LEVEL;	/* of the active sensor */
++#define CAM_WHITE_LEVEL		4092
++/* AE aims the linear green mean at ~18% grey above black. */
++#define CAM_AE_TARGET		720u
 +static u32 cam_frame_cnt;
 +
 +static void cam_pmic_rmw_checked(u16 reg, u16 mask, u16 val)
@@ -331,153 +507,70 @@
 +	writel(bit, cam_gpio + (val ? 0x0404u : 0x0408u) + bank * 0x10u);
 +}
 +
-+/* Tinno's stock board registers camera SCCB as a software I2C bus 3 on
-+ * GPIO118/119 (see stock mt_devs.c). Linux 6.18's DT port had no GPIO
-+ * provider for this legacy controller, so drive those two pins directly. */
-+#define CAM_SCCB_SDA 118
-+#define CAM_SCCB_SCL 119
-+
-+static void cam_sccb_line(int pin, bool release)
++/* The 78P01 charger uses the same controller in FIFO mode. The MT6589
++ * DMA configuration returns the transmitted subaddress on this board. */
++static void __iomem *cam_i2c1;
++static int cam_fifo_transfer(u8 addr, const u8 *tx, u8 *rx, int len)
 +{
-+	u32 bank = pin >> 4;
-+	u16 bit = 1u << (pin & 15);
-+	if (!cam_gpio)
-+		return;
-+	cam_gpio_mode(pin, 0);
-+	if (release) {
-+		writel(bit, cam_gpio + 0x0404u + bank * 0x10u);
-+		writel(bit, cam_gpio + 0x0008u + bank * 0x10u); /* DIR_CLR: open-drain release */
-+	} else {
-+		writel(bit, cam_gpio + 0x0408u + bank * 0x10u);
-+		writel(bit, cam_gpio + 0x0004u + bank * 0x10u); /* DIR_SET: drive low */
-+	}
++	void __iomem *base = cam_i2c1;
++	unsigned int i, status;
++	int ret;
++
++	if (!len || len > 8)
++		return -EINVAL;
++	writel(1, base + 0x50); /* reset */
++	writel(1, base + 0x38); /* reset FIFO */
++	writel(0, base + 0x08);
++	writel(0xff, base + 0x0c);
++	writel(0, base + 0x40);
++	writel(0x1020, base + 0x20);
++	writel(0x28, base + 0x10); /* ACK detection, clock stretching */
++	writel((addr << 1) | !!rx, base + 0x04);
++	writel(len, base + 0x14);
++	writel(1, base + 0x18);
++	writel(2, base + 0x1c);
++	if (tx)
++		for (i = 0; i < len; i++)
++			writel(tx[i], base);
++	writel(1, base + 0x24);
++	ret = readl_poll_timeout(base + 0x0c, status, status & 7, 5, 5000);
++	writel(0xff, base + 0x0c);
++	if (ret || (status & 6))
++		return ret ? ret : -ENXIO;
++	if (rx)
++		for (i = 0; i < len; i++)
++			rx[i] = readl(base);
++	return 0;
 +}
 +
-+static bool cam_sccb_read_line(int pin)
-+{
-+	u32 bank = pin >> 4;
-+	u16 bit = 1u << (pin & 15);
-+	return cam_gpio && (readl(cam_gpio + 0x0500u + bank * 0x10u) & bit);
-+}
-+
-+static void cam_sccb_start(void)
-+{
-+	cam_sccb_line(CAM_SCCB_SDA, true); cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
-+	cam_sccb_line(CAM_SCCB_SDA, false); udelay(4); cam_sccb_line(CAM_SCCB_SCL, false); udelay(4);
-+}
-+
-+static void cam_sccb_stop(void)
-+{
-+	cam_sccb_line(CAM_SCCB_SDA, false); cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
-+	cam_sccb_line(CAM_SCCB_SDA, true); udelay(4);
-+}
-+
-+static int cam_sccb_write_byte(u8 value)
-+{
-+	int bit;
-+	for (bit = 7; bit >= 0; --bit) {
-+		cam_sccb_line(CAM_SCCB_SDA, !(value & BIT(bit)));
-+		udelay(3); cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
-+		cam_sccb_line(CAM_SCCB_SCL, false); udelay(3);
-+	}
-+	cam_sccb_line(CAM_SCCB_SDA, true); udelay(3);
-+	cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
-+	bit = cam_sccb_read_line(CAM_SCCB_SDA) ? -ENXIO : 0;
-+	cam_sccb_line(CAM_SCCB_SCL, false); udelay(3);
-+	return bit;
-+}
-+
-+static u8 cam_sccb_read_byte(bool nack)
-+{
-+	u8 value = 0;
-+	int bit;
-+	cam_sccb_line(CAM_SCCB_SDA, true);
-+	for (bit = 7; bit >= 0; --bit) {
-+		cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
-+		if (cam_sccb_read_line(CAM_SCCB_SDA)) value |= BIT(bit);
-+		cam_sccb_line(CAM_SCCB_SCL, false); udelay(3);
-+	}
-+	cam_sccb_line(CAM_SCCB_SDA, nack); udelay(3);
-+	cam_sccb_line(CAM_SCCB_SCL, true); udelay(4);
-+	cam_sccb_line(CAM_SCCB_SCL, false); cam_sccb_line(CAM_SCCB_SDA, true); udelay(3);
-+	return value;
-+}
-+
-+static int cam_sccb_write(u8 addr, const u8 *buf, int len)
-+{
-+	int i, ret;
-+	cam_sccb_start();
-+	ret = cam_sccb_write_byte(addr << 1);
-+	for (i = 0; !ret && i < len; ++i) ret = cam_sccb_write_byte(buf[i]);
-+	cam_sccb_stop();
-+	return ret;
-+}
-+
-+static int cam_sccb_write_read(u8 addr, const u8 *tx, int txlen, u8 *rx, int rxlen)
-+{
-+	int i, ret = 0;
-+	cam_sccb_start();
-+	ret = cam_sccb_write_byte(addr << 1);
-+	for (i = 0; !ret && i < txlen; ++i) ret = cam_sccb_write_byte(tx[i]);
-+	if (!ret && rxlen) {
-+		cam_sccb_start();
-+		ret = cam_sccb_write_byte((addr << 1) | 1);
-+		for (i = 0; !ret && i < rxlen; ++i) rx[i] = cam_sccb_read_byte(i == rxlen - 1);
-+	}
-+	cam_sccb_stop();
-+	return ret;
-+}
-+
-+/* Use the Linux MTK adapter so its clocks, reset, timing and open-drain mode
-+ * are configured for every transfer. */
 +static int cam_i2c_write(u8 addr, const u8 *buf, int len)
 +{
-+	struct i2c_msg msg = {
-+		.addr = addr,
-+		.len = len,
-+		.buf = (u8 *)buf,
-+	};
-+	int ret;
++	int ret, attempt;
 +
-+	if (cam_i2c_gpio3)
-+		return cam_sccb_write(addr, buf, len);
-+	if (!cam_i2c_adap)
-+		return -ENODEV;
-+	ret = i2c_transfer(cam_i2c_adap, &msg, 1);
-+	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
++	/* The PSP Phone UI polls the FAN5405 on this controller with its own
++	 * PIO routine, outside the kernel bus lock. A poll that lands in the
++	 * middle of a sensor write aborts it; retrying the same register write
++	 * is safe for these sensor tables. */
++	for (attempt = 0; attempt < 4; attempt++) {
++		i2c_lock_bus(cam_i2c_adap, I2C_LOCK_SEGMENT);
++		ret = cam_fifo_transfer(addr, buf, NULL, len);
++		i2c_unlock_bus(cam_i2c_adap, I2C_LOCK_SEGMENT);
++		if (!ret)
++			return 0;
++		usleep_range(200, 400);
++	}
++	return ret;
 +}
 +
-+static int cam_i2c_write_read(u8 addr, const u8 *tx, int txlen,
-+			      u8 *rx, int rxlen)
++static int cam_i2c_write_read(u8 addr, const u8 *tx, int len, u8 *rx, int n)
 +{
-+	struct i2c_msg msgs[2] = {
-+		{ .addr = addr, .len = txlen, .buf = (u8 *)tx },
-+		{ .addr = addr, .flags = I2C_M_RD, .len = rxlen, .buf = rx },
-+	};
 +	int ret;
-+
-+	if (cam_i2c_gpio3)
-+		return cam_sccb_write_read(addr, tx, txlen, rx, rxlen);
-+	if (!cam_i2c_adap)
-+		return -ENODEV;
-+	ret = i2c_transfer(cam_i2c_adap, msgs, ARRAY_SIZE(msgs));
-+	if (ret == ARRAY_SIZE(msgs))
-+		return 0;
-+	/* The MTK stock camera helpers write the register address and then
-+	 * issue a separate read. Keep that STOP-separated form as a fallback
-+	 * for sensors that do not accept a repeated START. */
-+	{
-+		int write_ret = i2c_transfer(cam_i2c_adap, &msgs[0], 1);
-+		int read_ret = write_ret == 1 ?
-+			i2c_transfer(cam_i2c_adap, &msgs[1], 1) : write_ret;
-+
-+		if (write_ret != 1 || read_ret != 1) {
-+			pr_info_ratelimited("mt6592-cam: I2C-%d addr=%02x repeated=%d split=%d/%d\n",
-+				cam_i2c_adap->nr, msgs[0].addr, ret, write_ret, read_ret);
-+			return read_ret < 0 ? read_ret : -EIO;
-+		}
-+	}
-+	return 0;
++	i2c_lock_bus(cam_i2c_adap, I2C_LOCK_SEGMENT);
++	ret = cam_fifo_transfer(addr, tx, NULL, len);
++	if (!ret)
++		ret = cam_fifo_transfer(addr, NULL, rx, n);
++	i2c_unlock_bus(cam_i2c_adap, I2C_LOCK_SEGMENT);
++	return ret;
 +}
 +
 +static int ov8858_read_reg(u8 addr, u16 reg, u8 *val);
@@ -487,41 +580,13 @@
 +	static const u8 rear_addrs[] = { OV8858_I2C_ADDR, 0x36u, 0x10u };
 +	int bus;
 +
-+	/* Stock Tinno board also registers a software camera I2C bus (id 3)
-+	 * on GPIO118/119; probe it when the live diagnostic or DTS enables it. */
-+	for (bus = 0; bus < 4; bus++) {
++	for (bus = 1; bus <= 1; bus++) {
 +		struct i2c_adapter *adap = i2c_get_adapter(bus);
 +		size_t a;
 +
-+		if (!adap && bus != 3)
-+			continue;
++		if (!adap)
++			return -ENODEV;
 +		cam_i2c_adap = adap;
-+		cam_i2c_gpio3 = bus == 3;
-+		if (cam_i2c_gpio3)
-+			pr_info("mt6592-cam: SCCB GPIO mode=%08x pullen=%08x pullsel=%08x dir=%08x dout=%08x din=%08x\n",
-+				readl(cam_gpio + 0x0770u), readl(cam_gpio + 0x0170u),
-+				readl(cam_gpio + 0x0270u), readl(cam_gpio + 0x0070u),
-+				readl(cam_gpio + 0x0470u), readl(cam_gpio + 0x0570u));
-+		if (adap) {
-+			u8 actuator_id = 0;
-+			struct i2c_msg msg = {
-+				.addr = 0x0c, .flags = I2C_M_RD,
-+				.len = 1, .buf = &actuator_id,
-+			};
-+			int actuator_ret = i2c_transfer(adap, &msg, 1);
-+			pr_info("mt6592-cam: I2C-%d DW9714 read ret=%d value=%02x\n",
-+				bus, actuator_ret, actuator_id);
-+		}
-+		if (!front && adap) {
-+			u8 sensor_byte = 0;
-+			struct i2c_msg msg = {
-+				.addr = OV8858_I2C_ADDR, .flags = I2C_M_RD,
-+				.len = 1, .buf = &sensor_byte,
-+			};
-+			int sensor_ret = i2c_transfer(adap, &msg, 1);
-+			pr_info("mt6592-cam: I2C-%d OV8858 direct read ret=%d value=%02x\n",
-+				bus, sensor_ret, sensor_byte);
-+		}
 +		if (front) {
 +			u8 reg = 0xf0, hi = 0, lo = 0;
 +			int ret = cam_i2c_write_read(GC2235_I2C_ADDR, &reg, 1, &hi, 1);
@@ -623,12 +688,15 @@
 +	 * clock from the 48 MHz CAMTG source. Program it before powering the
 +	 * sensor; enabling MCLK1 alone only opens the output gate. */
 +	if (cam_inf) {
-+		writel(0x00010001u, cam_inf + 0x8304u); /* SENINF_TG1_SEN_CK */
-+		writel(readl(cam_inf + 0x8300u) | BIT(29), cam_inf + 0x8300u);
-+	}
-+	/* Ungate CG_IMAGE clocks (0x15000008 CLR = SMI_LARB2 + CAM_SMI + CAM_CAM + SEN_TG + SEN_CAM) */
-+	if (cam_inf) {
-+		writel(0x000001E1u, cam_inf + 0x0008u);
++		/* Stock SeninfDrvImp::setTg1PhaseCounter enables both the phase
++		 * counter and its output. MCLK1_EN alone leaves the pad static. */
++		writel(0x1e1, cam_inf + 0x0008);
++		readl(cam_inf + 0x0000);
++		writel(readl(cam_inf + 0x8000) | 0xc00, cam_inf + 0x8000);
++		writel(0x00010001, cam_inf + 0x8304);
++		v = readl(cam_inf + 0x8300) & ~0xb0000047u;
++		writel(v | BIT(31) | BIT(29) | BIT(0), cam_inf + 0x8300);
++		writel(readl(cam_inf + 0x4410) | BIT(0), cam_inf + 0x4410);
 +		/* SMI_LARB2 MMU bypass so IMGO writes directly to physical DDR */
 +		writel(0u, cam_inf + 0x1000u + 0x0F80u);
 +		writel(0u, cam_inf + 0x1000u + 0x0F84u);
@@ -663,19 +731,8 @@
 +	 * inherit a different pinmux after boot, so restore it before probing. */
 +	for (p = 84; p <= 89; p++)
 +		cam_gpio_mode(p, 1);
-+	for (p = 141; p <= 146; p++)
-+		cam_gpio_mode(p, 2);
-+	for (p = 153; p <= 156; p++)
-+		cam_gpio_mode(p, 2);
-+	cam_gpio_mode(CAM_SCCB_SDA, 0);
-+	cam_gpio_mode(CAM_SCCB_SCL, 0);
-+	/* Stock mt_devs.c enables internal pull-ups on the software SCCB pair. */
-+	writel(BIT(CAM_SCCB_SDA & 15), cam_gpio + 0x0104u + (CAM_SCCB_SDA >> 4) * 0x10u);
-+	writel(BIT(CAM_SCCB_SCL & 15), cam_gpio + 0x0104u + (CAM_SCCB_SCL >> 4) * 0x10u);
-+	writel(BIT(CAM_SCCB_SDA & 15), cam_gpio + 0x0204u + (CAM_SCCB_SDA >> 4) * 0x10u);
-+	writel(BIT(CAM_SCCB_SCL & 15), cam_gpio + 0x0204u + (CAM_SCCB_SCL >> 4) * 0x10u);
-+	cam_sccb_line(CAM_SCCB_SDA, true);
-+	cam_sccb_line(CAM_SCCB_SCL, true);
++	/* MIPI RX pads (GPIO141-146 front, GPIO147-156 rear) are muxed by
++	 * cam_mipi_rx_init(), as stock SeninfDrvImp::initTg1CSI2() does. */
 +	msleep(10);
 +
 +	if (front) {
@@ -696,6 +753,11 @@
 +
 +static void cam_sensor_power_off(void)
 +{
++	if (cam_i2c_adap) {
++		i2c_put_adapter(cam_i2c_adap);
++		cam_i2c_adap = NULL;
++	}
++	cam_i2c_gpio3 = false;
 +	cam_gpio_out(16, 0);
 +	cam_gpio_out(18, 1);
 +	cam_gpio_out(9, 0);
@@ -707,62 +769,201 @@
 +	mt6592_pmic_rmw(0x055E, BIT(14), 0);
 +}
 +
++static void cam_rmw(void __iomem *reg, u32 clear, u32 set)
++{
++	writel((readl(reg) & ~clear) | set, reg);
++}
++
++/* MIPI CSI-2 receiver bring-up, transcribed from the stock 78P01
++ * libcamdrv.so: SeninfDrvImp::init() (eFuse calibration, SENINF top) and
++ * the CSI-2 branch of SeninfDrvImp::initTg1CSI2(true). The rear OV8858 is
++ * the "main" port (pads GPIO147-156), the front GC2235 the "sub" port
++ * (GPIO141-146). */
++static void cam_mipi_rx_init(bool front)
++{
++	void __iomem *ana = cam_mipi + 0x800u;
++	void __iomem *rxc = cam_inf + 0xC000u;
++	void __iomem *sen = cam_inf + 0x8000u;
++	u32 cal = readl(cam_efuse + 0x184u);
++	int i;
++
++	/* init(): lane impedance calibration from eFuse into ANA 0x00..0x10. */
++	if (cal & 0xf0000000u)
++		cam_rmw(ana + 0x00, 0xf000, (cal >> 28) << 12);
++	if (cal & 0x0f000000u)
++		cam_rmw(ana + 0x04, 0xf000, (cal & 0x0f000000u) >> 12);
++	if (cal & 0x00f00000u)
++		cam_rmw(ana + 0x08, 0xf000, (cal & 0x00f00000u) >> 8);
++	if (cal & 0x000f0000u)
++		cam_rmw(ana + 0x0c, 0xf000, (cal & 0x000f0000u) >> 4);
++	if (cal & 0x0000f000u)
++		cam_rmw(ana + 0x10, 0xf000, cal & 0x0000f000u);
++	cam_rmw(cam_gpio + 0x780, 0x01c0, 0x0040);
++	cam_rmw(sen + 0x10, 0x8000f000u, 0x80000000u);
++	cam_rmw(sen + 0x118, 0, 0x08000000u);
++
++	/* initTg1CSI2(true) */
++	cam_rmw(ana + 0x48, 0x3c0, 0);
++	writel(readl(ana + 0x4c) & 0xfefbefbeu, ana + 0x4c);
++	cam_rmw(ana + 0x50, 1, 0);
++	cam_rmw(cam_gpio + 0x910, 0x80, 0);
++	if (!front) {
++		cam_rmw(cam_gpio + 0x7d0, ~0x3fu, 0x1240);	/* GPIO147-149 mode 1 */
++		writel(0x1249, cam_gpio + 0x7e0);		/* GPIO150-154 mode 1 */
++		cam_rmw(cam_gpio + 0x7f0, 0x3f, 0x9);		/* GPIO155-156 mode 1 */
++		for (i = 0; i <= 0x10; i += 4)
++			cam_rmw(ana + i, 0, 0x8);
++		cam_rmw(ana + 0x00, 0x10, 0);
++		cam_rmw(ana + 0x0c, 0x10, 0);
++		cam_rmw(ana + 0x10, 0x10, 0);
++		for (i = 4; i <= 0x10; i += 4)
++			cam_rmw(ana + i, 0, 0x1);
++		cam_rmw(ana + 0x20, 0xc, 0);
++		cam_rmw(rxc + 0x24, 0xff000000u, 0xe4000000u);
++	} else {
++		cam_rmw(cam_gpio + 0x7c0, ~0x7u, 0x1248);	/* GPIO141-144 mode 1 */
++		cam_rmw(cam_gpio + 0x7d0, 0x3f, 0x9);		/* GPIO145-146 mode 1 */
++		cam_rmw(ana + 0x00, 0, 0x10);
++		cam_rmw(ana + 0x0c, 0, 0x10);
++		cam_rmw(ana + 0x10, 0, 0x10);
++		for (i = 0; i <= 0x10; i += 4)
++			cam_rmw(ana + i, 0x8, 0);
++		cam_rmw(ana + 0x0c, 0, 0x1);
++		cam_rmw(ana + 0x10, 0, 0x1);
++		cam_rmw(ana + 0x20, 0, 0xc);
++		udelay(1);
++		cam_rmw(rxc + 0x24, 0xff000000u, 0x1b000000u);
++	}
++	cam_rmw(ana + 0x24, 0, 0x3);
++	udelay(30);
++	cam_rmw(ana + 0x20, 0, 0x1);
++	udelay(1);
++	cam_rmw(ana + 0x00, 0, 0x1);
++	cam_rmw(rxc + 0x24, 0, 0x80000);
++	cam_rmw(rxc + 0x38, 0, 0x1);
++	writel(0x1541, rxc + 0x3c);
++	cam_rmw(rxc + 0x38, 0, 0x4);
++	udelay(500);
++	pr_info("mt6592-cam: MIPI RX %s efuse=%08x cal_done=%08x/%08x\n",
++		front ? "sub" : "main", cal, readl(rxc + 0x44), readl(rxc + 0x48));
++	cam_rmw(rxc + 0x38, 0x1, 0);
++	cam_rmw(ana + 0x20, 0x20, 0);
++	for (i = 4; i <= 0x10; i += 4)
++		cam_rmw(ana + i, 0x400000, 0);
++	cam_rmw(ana + 0x20, 0, 0x2);
++	writel(front ? 0x1b : 0xe4, sen + 0x128);
++}
++
 +static void cam_hw_start_csi_isp(bool front)
 +{
 +	void __iomem *isp = cam_inf + 0x4000u;
++	void __iomem *tg = isp + 0x400u;
 +	void __iomem *sen = cam_inf + 0x8000u;
-+	u32 v;
 +	u32 width = front ? GC2235_RAW_W : CAM_RAW_W;
 +	u32 height = front ? GC2235_RAW_H : CAM_RAW_H;
-+	u32 stride = width * sizeof(u16);
++	/* IMGO (PAK) dumps 12 bits per pixel, LSB-first, the 10-bit sample in
++	 * bits [11:2] (verified with the OV8858 colour-bar pattern); lines are
++	 * padded to 16 bytes. */
++	u32 line_bytes, stride;
++
++	if (dbg_grab_w)
++		width = dbg_grab_w;
++	if (dbg_grab_h)
++		height = dbg_grab_h;
++	line_bytes = dbg_xsize ? dbg_xsize + 1u : width * 3u / 2u;
++	stride = dbg_stride ? dbg_stride : ALIGN(line_bytes, 16u);
++	u32 lanes = front ? 1u : 3u; /* SENSOR_MIPI_n_LANE enum: lanes - 1 */
++	int i;
 +
 +	if (!cam_inf || !cam_mipi || !cam_dma_phys)
 +		return;
 +
-+	/* 1. MIPI_RX_ANA CSI-2 PHY enable (from stock SeninfDrvImp::initTg1CSI2) */
-+	v = readl(cam_mipi + 0x0048u) | 0x03C0u;
-+	writel(v, cam_mipi + 0x0048u);
-+	v = readl(cam_mipi + 0x0050u) | 0x0001u;
-+	writel(v, cam_mipi + 0x0050u);
-+	writel(readl(cam_mipi + 0x0000u) & ~0x18u, cam_mipi + 0x0000u);
-+	writel(readl(cam_mipi + 0x0004u) & ~0x08u, cam_mipi + 0x0004u);
-+	writel(readl(cam_mipi + 0x0008u) & ~0x08u, cam_mipi + 0x0008u);
-+	writel(readl(cam_mipi + 0x000Cu) & ~0x18u, cam_mipi + 0x000Cu);
++	/* CAM_ISP reset, as stock camera_isp.c ISP_Reset(): open the EMI
++	 * ports used by the camera, trigger the software reset, wait for
++	 * SW_RST_ST, then pulse HW_RST. Writing only HW_RST left SW_RST_ST
++	 * set and the TG never started. */
++	if (cam_emi)
++		cam_rmw(cam_emi + 0x120, 0, 0x3f);
++	writel(0x1u, isp + 0x005Cu);			/* SW_RST_Trig */
++	for (i = 0; i < 1000 && !(readl(isp + 0x005Cu) & 0x2u); i++)
++		udelay(1);
++	writel(0x5u, isp + 0x005Cu);			/* SW_RST_Trig | HW_RST */
++	writel(0x4u, isp + 0x005Cu);			/* HW_RST */
++	writel(0x0u, isp + 0x005Cu);
++	pr_info("mt6592-cam: ISP reset SW_CTL=%08x after %d us\n",
++		readl(isp + 0x005Cu), i);
 +
-+	/* Match the stock SeninfDrvImp::setTg1CSI2 lane-enable field.
-+	 * Bits 1-4 are a mask, not a lane count. Bits 0 and 4 are
-+	 * set by stock before OR-ing the lane mask. */
-+	writel(readl(sen + 0x0010u) & ~0xf000u, sen + 0x0010u);
-+	writel(0, sen + 0x0104u);
-+	writel(readl(sen + 0x0108u) | 7u, sen + 0x0108u);
-+	writel((readl(sen + 0x010cu) & ~0x10u) | 0x20u, sen + 0x010cu);
-+	writel(0, sen + 0x0614u);
-+	v = readl(sen + 0x0100u);
-+	v &= ~(0x0fu | 0x20u | BIT(17));
-+	v |= 0x11u | (((1u << (front ? 1 : 4)) - 1u) << 1);
-+	writel(v, sen + 0x0100u);
-+	v = readl(sen + 0x0010u) & ~(0x0600u | 3u);
-+	writel(v | 3u, sen + 0x0010u);
-+	writel(v, sen + 0x0010u);
-+	writel(readl(sen + 0x0010u) | 0x80008000u, sen + 0x0010u);
-+	writel(1u, sen + 0x0014u);
++	/* setTg1InputCfg(PAD_10BIT, MIPI_SENSOR, RAW10). */
++	cam_rmw(sen + 0x10, 0x7000f000u | 0x0fe00000u | 0x001f0000u | 0x100u,
++		0x80000000u | 0x06d00000u | 0x000f0000u);
++	cam_rmw(tg + 0x20, 0x3, 0);
++	cam_rmw(isp + 0x9c, 0, 0x00070000u);
++	cam_rmw(isp + 0x98, 0x00070000u, 1u << 16);
++	/* MIPI_SENSOR: SOF_SRC = 0 (stock MT6592 setTg1InputCfg), one-pixel
++	 * mode (DBL_DATA_BUS = 0). */
++	cam_rmw(tg + 0x10, 0x300 | 0x2, 0);
++	cam_rmw(isp + 0x9c, 0, 0x01000000u);
++	cam_rmw(isp + 0x98, 0x01000000u, 0);
++	cam_rmw(tg + 0x20, 0x10, 0);
 +
-+	/* 3. CAM_ISP SW Reset + TG1 -> IMGO DMA (from stock camera_isp.c) */
-+	writel(0x00000004u, isp + 0x005Cu); /* HW_RST */
-+	udelay(20);
-+	writel(0x00000000u, isp + 0x005Cu);
-+	writel(0x00000001u, isp + 0x0004u); /* CTL_EN1: TG1_EN */
++	/* setTg1CSI2(): settle delay, lane mask, ECC order, then a SENINF
++	 * reset pulse and the SENINF enable. */
++	cam_rmw(sen + 0x10, 0xf000, 0);
++	writel((OV8858_SETTLE_DELAY & 0xff) << 16, sen + 0x104);
++	cam_rmw(sen + 0x108, 0, 7);
++	cam_rmw(sen + 0x10c, 0x10, 0);
++	cam_rmw(sen + 0x10c, 0, 0x20);
++	writel(0, sen + 0x614);
++	cam_rmw(sen + 0x100, 0x0fu | 0x1eu | BIT(5) | BIT(17),
++		0x11u | BIT(5) /* ECC order 1 */ | (((1u << lanes) - 1u) << 1));
++	cam_rmw(sen + 0x10, 0x600 | 0x3, 0x3);
++	cam_rmw(sen + 0x10, 0x3, 0);
++	writel(1u, sen + 0x14);
++	/* SENINF1_SIZE: expected frame (VSIZE[15:0], HSIZE[31:16]). Left at 0
++	 * the size checkers flag every line (SENINF1_INTSTA = 0x78). */
++	writel((width << 16) | height, sen + 0x1c);
++
++	/* setTg1SensorModeCfg() and setTg1PhaseCounter(): TG_SEN_MODE |= 0x5
++	 * (CMOS_EN, SOT_MODE). OV8858 GetInfo: SensorHsyncPolarity = SensorVsyncPolarity = 1
++	 * (MTK "low"). Measured: only VSYNC_POL = 1, HSYNC_POL = 0 lets TG
++	 * count the full 1632x1225 frame; with VSYNC_POL = 0 TG stops after one
++	 * line and IMGO never issues a write. */
++	cam_rmw(sen + 0x10, 0x600, 0x200);
++	cam_rmw(tg + 0x10, 0, 0x5);
++	/* Latch every pass-1 interrupt so status_show can tell whether TG sees
++	 * frames (no IRQ handler is registered, the line stays masked). */
++	writel(0xffffffffu, isp + 0x0020u);
++
++	/* ISP_TOP_CTRL::_config(): without CAM_CTL_CLK_EN the ISP engines,
++	 * TG included, receive no clock and never see a frame. SPARE3 bit7
++	 * merges the pass-2 paths as stock does. */
++	writel(0x0001ffffu, isp + 0x0150u);
++	writel(0x00000080u, isp + 0x006Cu);
++	/* CamIOPipe pass-1 setup for raw capture (scenario IC, sub-mode RAW):
++	 * CTL_SEL = TDR_SEL | PASS1_DB_EN (PASS2_DB_EN must be 0), and
++	 * FMT_SEL.CAM_OUT_FMT = YUV422_1P (default of the stock pipe). */
++	writel(dbg_ctl_sel ? dbg_ctl_sel : 0x00000050u, isp + 0x0018u);
++	cam_rmw(isp + 0x0010u, 0xf000u, 2u << 12);
++
++	/* TG1 -> IMGO raw dump into the coherent DMA buffer. */
++	/* CTL_EN1: TG1_EN | PAK_EN. Stock raw capture (CamIOPipe, scenario IC)
++	 * enables the packer that feeds IMGO; without it IMGO reports errors. */
++	writel(dbg_en1 ? dbg_en1 : 0x00001001u, isp + 0x0004u);
 +	writel(0x00000001u, isp + 0x000Cu); /* CTL_DMA_EN: IMGO_EN */
-+	writel((u32)cam_dma_phys, isp + 0x0300u);        /* IMGO_BASE_ADDR */
-+	writel(0u, isp + 0x0304u);                       /* IMGO_OFST_ADDR */
-+	writel(stride - 1u, isp + 0x0308u);      /* IMGO_XSIZE */
-+	writel(height - 1u, isp + 0x030Cu);           /* IMGO_YSIZE */
-+	writel(stride, isp + 0x0310u);           /* IMGO_STRIDE */
++	writel((u32)cam_dma_phys, isp + 0x0300u);
++	writel(0u, isp + 0x0304u);
++	writel(line_bytes - 1u, isp + 0x0308u);
++	writel(height - 1u, isp + 0x030Cu);
++	writel(stride, isp + 0x0310u);
++	writel(0x08141450u, isp + 0x0314u);		/* IMGO_CON (stock pass-1) */
++	writel(0x00141400u, isp + 0x0318u);		/* IMGO_CON2 */
++	writel(0u, isp + 0x031Cu);			/* IMGO_CROP */
 +
-+	writel((width << 16) | 0u, isp + 0x0418u);   /* TG_SEN_GRAB_PXL */
-+	writel((height << 16) | 0u, isp + 0x041Cu);   /* TG_SEN_GRAB_LIN */
-+	writel(0x00000001u, isp + 0x0410u);              /* TG_SEN_MODE: CMOS_EN */
-+	writel(0x00000001u, isp + 0x0414u);              /* TG_VF_CON: VFDATA_EN */
++	/* setTg1GrabRange() and setTg1ViewFinderMode(continuous) + VF on. */
++	writel((width & 0x7fff) << 16, tg + 0x18);
++	writel((height & 0x7fff) << 16, tg + 0x1c);
++	cam_rmw(tg + 0x14, 0x1f02, 0x1000);
++	cam_rmw(tg + 0x14, 0, 0x1);
 +	wmb();
 +}
 +
@@ -775,6 +976,8 @@
 +	writel(0u, cam_inf + 0x8000u + 0x0100u); /* CSI2_CTRL=0 */
 +}
 +
++static void gc2235_set_ae(u32 exp, u32 gain);
++
 +static int cam_start_stream(bool front)
 +{
 +	u8 found_addr = 0;
@@ -785,6 +988,7 @@
 +		return -ENOMEM;
 +	cam_isp_power_on();
 +	cam_sensor_power_on(front);
++	cam_mipi_rx_init(front);
 +	pr_info("mt6592-cam: CLK_CFG_1=%08x MCLK1=%08x TG1_SEN_CK=%08x GPIO0_DIR=%08x GPIO0_DOUT=%08x GPIO1_DIR=%08x GPIO1_DOUT=%08x\n",
 +		readl(cam_topck + 0x0050u), readl(cam_inf + 0x8300u),
 +		readl(cam_inf + 0x8304u),
@@ -804,6 +1008,7 @@
 +			cam_sensor_power_off();
 +			return ret;
 +		}
++		if (identify_only) goto identified;
 +		for (i = 0; i < ARRAY_SIZE(gc2235_init); i++) {
 +			u8 buf[] = { gc2235_init[i].reg, gc2235_init[i].val };
 +
@@ -832,13 +1037,20 @@
 +		}
 +	}
 +
++	if (identify_only) goto identified;
 +	for (i = 0; i < ARRAY_SIZE(ov8858_init_regs); i++) {
 +		if (ov8858_write_reg(found_addr, ov8858_init_regs[i].reg,
 +				     ov8858_init_regs[i].val))
 +			goto configuration_failed;
 +	}
 +	msleep(10);
++	/* Stock starts the sensor stream only after SENINF/TG are set up, so
++	 * the CSI-2 receiver sees a clean LP-11 -> start-of-transmission.
++	 * Defer the preview table's final "0x0100 = 1" (stream on). */
 +	for (i = 0; i < ARRAY_SIZE(ov8858_preview_regs); i++) {
++		if (ov8858_preview_regs[i].reg == 0x0100 &&
++		    ov8858_preview_regs[i].val == 0x01)
++			continue;
 +		if (ov8858_write_reg(found_addr, ov8858_preview_regs[i].reg,
 +				     ov8858_preview_regs[i].val))
 +			goto configuration_failed;
@@ -846,11 +1058,50 @@
 +
 +start_capture:
 +	memset(cam_dma_virt, 0, CAM_RAW_SIZE);
++	cam_have_frame = false;
 +	dma_wmb();
 +	cam_hw_start_csi_isp(front);
++	cam_addr = found_addr;
++	cam_exp_lines = front ? GC2235_MAX_EXP_LINES : OV8858_MAX_EXP_LINES / 2;
++	cam_gain = front ? 0x80 : 0x100;
++	cam_black = front ? GC2235_BLACK_LEVEL : CAM_BLACK_LEVEL;
++	cam_wb_r = 448;	/* ~1.75x, typical OV8858 daylight/indoor */
++	cam_wb_b = 416;
++	if (!front && !dbg_exposure && !dbg_test_pattern) {
++		u32 e = cam_exp_lines << 4;
++
++		ov8858_write_reg(found_addr, 0x3500, (e >> 16) & 0x0f);
++		ov8858_write_reg(found_addr, 0x3501, (e >> 8) & 0xff);
++		ov8858_write_reg(found_addr, 0x3502, e & 0xf0);
++		ov8858_write_reg(found_addr, 0x3508, (cam_gain >> 8) & 0x1f);
++		ov8858_write_reg(found_addr, 0x3509, cam_gain & 0xff);
++	}
++	if (!front && dbg_exposure) {
++		u32 e = dbg_exposure << 4;
++
++		ov8858_write_reg(found_addr, 0x3500, (e >> 16) & 0x0f);
++		ov8858_write_reg(found_addr, 0x3501, (e >> 8) & 0xff);
++		ov8858_write_reg(found_addr, 0x3502, e & 0xf0);
++	}
++	if (!front && dbg_gain) {
++		ov8858_write_reg(found_addr, 0x3508, (dbg_gain >> 8) & 0x1f);
++		ov8858_write_reg(found_addr, 0x3509, dbg_gain & 0xff);
++	}
++	if (!front && dbg_test_pattern)
++		ov8858_write_reg(found_addr, 0x5E00, dbg_test_pattern & 0xff);
++	for (i = 0; !front && i < dbg_nregs; i++)
++		ov8858_write_reg(found_addr, dbg_regs[i] >> 8, dbg_regs[i] & 0xff);
++	if (!front && ov8858_write_reg(found_addr, 0x0100, 0x01)) {
++		i = ARRAY_SIZE(ov8858_preview_regs);
++		goto configuration_failed;
++	}
 +	cam_front = front;
 +	cam_streaming = true;
 +	return 0;
++
++identified:
++	cam_sensor_power_off();
++	return -ECANCELED;
 +
 +configuration_failed:
 +	pr_warn("mt6592-cam: sensor configuration failed at entry %zu\n", i);
@@ -865,32 +1116,227 @@
 +	cam_streaming = false;
 +}
 +
-+/* Fast 4x4 binned Bayer -> RGB565 demosaic from DMA buffer */
++/* Packed 12-bit IMGO line: two pixels in three bytes, LSB first. The
++ * sensor's 10-bit samples arrive left-aligned (bits [11:2]). */
++static inline u32 cam_raw12(const u8 *line, u32 x)
++{
++	const u8 *p = line + (x >> 1) * 3u;
++
++	if (x & 1u)
++		return (p[1] >> 4) | ((u32)p[2] << 4);
++	return p[0] | ((u32)(p[1] & 0x0fu) << 8);
++}
++
++/* Linear 12-bit (black removed) -> display 8-bit, square-root gamma. */
++#define CAM_LIN_MAX	(CAM_WHITE_LEVEL - CAM_BLACK_LEVEL)
++static u8 cam_gamma[CAM_LIN_MAX + 1];
++
++static void cam_gamma_init(void)
++{
++	u32 i;
++
++	for (i = 0; i <= CAM_LIN_MAX; i++)
++		cam_gamma[i] = (u8)min_t(u32, int_sqrt(i * 255u * 255u / CAM_LIN_MAX), 255u);
++}
++
++static inline u32 cam_out(s32 v)
++{
++	return cam_gamma[clamp_t(s32, v, 0, CAM_LIN_MAX)];
++}
++
++/* GC2235 exposure (lines) and gain (0x80 = 1x). Gain follows the stock
++ * driver: three analog steps in 0xb6 (1x, 1.43x, 1.99x) and the rest as
++ * digital pre-gain in 0xb1/0xb2 (64 = 1x). */
++static void gc2235_set_ae(u32 exp, u32 gain)
++{
++	u32 g64 = gain / 2u, step = 0, pre;
++	u8 regs[][2] = {
++		{ 0xfe, 0x00 }, { 0x03, 0 }, { 0x04, 0 },
++		{ 0xb6, 0 }, { 0xb1, 0 }, { 0xb2, 0 },
++	};
++	int i;
++
++	if (g64 >= 127u)
++		step = 2;
++	else if (g64 >= 92u)
++		step = 1;
++	pre = step == 2 ? g64 * 64u / 127u : step == 1 ? g64 * 64u / 92u : g64;
++	regs[1][1] = (exp >> 8) & 0x1f;
++	regs[2][1] = exp & 0xff;
++	regs[3][1] = step;
++	regs[4][1] = (pre >> 6) & 0x0f;
++	regs[5][1] = (pre << 2) & 0xfc;
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		cam_i2c_write(GC2235_I2C_ADDR, regs[i], 2);
++}
++
++static void ov8858_set_ae(u32 exp, u32 gain)
++{
++	exp <<= 4;
++	ov8858_write_reg(cam_addr, 0x3500, (exp >> 16) & 0x0f);
++	ov8858_write_reg(cam_addr, 0x3501, (exp >> 8) & 0xff);
++	ov8858_write_reg(cam_addr, 0x3502, exp & 0xf0);
++	ov8858_write_reg(cam_addr, 0x3508, (gain >> 8) & 0x1f);
++	ov8858_write_reg(cam_addr, 0x3509, gain & 0xff);
++}
++
++/* Exposure/gain from the preview statistics, for either sensor.
++ * mean_g is the linear green mean in 12-bit units above black. */
++static void cam_auto_exposure(u32 mean_g)
++{
++	u32 max_exp = cam_front ? GC2235_MAX_EXP_LINES : OV8858_MAX_EXP_LINES;
++	u32 total = cam_exp_lines * cam_gain / 0x80u;	/* exposure x gain */
++	u32 want, exp, gain;
++
++	if (dbg_exposure || dbg_test_pattern || !cam_addr)
++		return;
++	if (mean_g * 8u >= CAM_AE_TARGET * 7u && mean_g * 8u <= CAM_AE_TARGET * 9u)
++		return;
++	want = total * CAM_AE_TARGET / (mean_g ? mean_g : 1u);
++	want = clamp(want, total / 2u, total * 2u);	/* at most 2x per step */
++	want = clamp(want, 1u, max_exp * OV8858_MAX_GAIN / 0x80u);
++	exp = min(want, max_exp);
++	gain = clamp(want * 0x80u / exp, 0x80u, OV8858_MAX_GAIN);
++	if (exp == cam_exp_lines && gain == cam_gain)
++		return;
++	cam_exp_lines = exp;
++	cam_gain = gain;
++	if (cam_front)
++		gc2235_set_ae(exp, gain);
++	else
++		ov8858_set_ae(exp, gain);
++}
++
++/* Colour correction (Q8, rows sum to 256): raw sensor RGB is desaturated
++ * because the colour filters overlap; this restores saturation. */
++static const s16 cam_ccm[3][3] = {
++	{  384,  -90,  -38 },
++	{  -64,  371,  -51 },
++	{  -13, -115,  384 },
++};
++
++/* Bayer (BGGR) -> RGB565 preview from the packed IMGO buffer. Each output
++ * pixel averages four Bayer quads (noise), then black level, grey-world
++ * white balance, colour matrix and gamma; statistics drive AE/AWB. */
 +static void cam_demosaic_preview(void)
 +{
-+	const u16 *raw = (const u16 *)cam_dma_virt;
++	const u8 *raw = cam_dma_virt;
 +	u32 y, x;
 +	u32 width = cam_front ? GC2235_RAW_W : CAM_RAW_W;
 +	u32 height = cam_front ? GC2235_RAW_H : CAM_RAW_H;
++	u32 stride = ALIGN(width * 3u / 2u, 16u);
++	u64 sum_r = 0, sum_g = 0, sum_b = 0;
++	u32 n = CAM_PREV_W * CAM_PREV_H;
++	u32 wr = cam_wb_r, wb = cam_wb_b;
++	static u16 sxs[CAM_PREV_W];
 +
-+	if (!raw || !cam_rgb_buf)
++	if (!raw || !cam_rgb_buf || !cam_line_buf)
 +		return;
++	for (x = 0; x < CAM_PREV_W; x++)
++		sxs[x] = (x * width / CAM_PREV_W) & ~1u;
 +	rmb();
 +	for (y = 0; y < CAM_PREV_H; y++) {
 +		u32 sy = (y * height / CAM_PREV_H) & ~1u;
-+		const u16 *row0 = raw + sy * width;
-+		const u16 *row1 = row0 + width;
++		/* The DMA buffer is uncached: copy the four source lines once
++		 * (burst reads) instead of 16 single-byte reads per pixel. */
++		const u8 *l0 = cam_line_buf;
++		const u8 *l1 = l0 + stride;
++		const u8 *l2 = l1 + stride;
++		const u8 *l3 = l2 + stride;
 +		u16 *dst = cam_rgb_buf + y * CAM_PREV_W;
++
++		memcpy(cam_line_buf, raw + sy * stride, 4u * stride);
 +		for (x = 0; x < CAM_PREV_W; x++) {
-+			u32 sx = (x * width / CAM_PREV_W) & ~1u;
-+			/* BGGR 10-bit -> 8-bit */
-+			u32 b = (row0[sx] >> 2) & 0xFFu;
-+			u32 g = (((row0[sx + 1] + row1[sx]) >> 3)) & 0xFFu;
-+			u32 r = (row1[sx + 1] >> 2) & 0xFFu;
-+			dst[x] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
++			u32 sx = sxs[x];
++			s32 b = (cam_raw12(l0, sx) + cam_raw12(l0, sx + 2) +
++				 cam_raw12(l2, sx) + cam_raw12(l2, sx + 2)) >> 2;
++			s32 g = (cam_raw12(l0, sx + 1) + cam_raw12(l0, sx + 3) +
++				 cam_raw12(l1, sx) + cam_raw12(l1, sx + 2) +
++				 cam_raw12(l2, sx + 1) + cam_raw12(l2, sx + 3) +
++				 cam_raw12(l3, sx) + cam_raw12(l3, sx + 2)) >> 3;
++			s32 r = (cam_raw12(l1, sx + 1) + cam_raw12(l1, sx + 3) +
++				 cam_raw12(l3, sx + 1) + cam_raw12(l3, sx + 3)) >> 2;
++			s32 cr, cg, cb;
++
++			r = max_t(s32, r - cam_black, 0);
++			g = max_t(s32, g - cam_black, 0);
++			b = max_t(s32, b - cam_black, 0);
++			sum_r += r;
++			sum_g += g;
++			sum_b += b;
++			r = (r * (s32)wr) >> 8;
++			b = (b * (s32)wb) >> 8;
++			cr = (cam_ccm[0][0] * r + cam_ccm[0][1] * g + cam_ccm[0][2] * b) >> 8;
++			cg = (cam_ccm[1][0] * r + cam_ccm[1][1] * g + cam_ccm[1][2] * b) >> 8;
++			cb = (cam_ccm[2][0] * r + cam_ccm[2][1] * g + cam_ccm[2][2] * b) >> 8;
++			dst[x] = (u16)(((cam_out(cr) >> 3) << 11) |
++				       ((cam_out(cg) >> 2) << 5) | (cam_out(cb) >> 3));
 +		}
 +	}
++	/* Grey world, smoothed over frames. Real illuminants need R and B
++	 * gains of roughly 1x..3x on this sensor (tungsten to shade); outside
++	 * that the statistics come from noise or one dominant colour. Skip it
++	 * in near darkness, where the means are mostly noise. */
++	if (sum_r > n * 8ull && sum_b > n * 8ull && sum_g > n * 48ull) {
++		u32 nr = div64_u64(sum_g * 256u, sum_r);
++		u32 nb = div64_u64(sum_g * 256u, sum_b);
++
++		cam_wb_r = clamp((cam_wb_r * 3u + nr) / 4u, 256u, 768u);
++		cam_wb_b = clamp((cam_wb_b * 3u + nb) / 4u, 256u, 768u);
++	}
++	cam_auto_exposure((u32)div64_u64(sum_g, n));
 +	cam_frame_cnt++;
++}
++
++/* Full-resolution Bayer -> RGB565 for photos. Green is kept per pixel
++ * (the green of a red/blue site is the mean of its quad's two greens);
++ * red and blue come once per 2x2 quad, like 4:2:0 chroma. White balance,
++ * colour matrix and gamma match the preview. Returns the byte size. */
++static size_t cam_demosaic_full(void)
++{
++	const u8 *raw = cam_dma_virt;
++	u32 width = cam_front ? GC2235_RAW_W : CAM_RAW_W;
++	u32 height = cam_front ? GC2235_RAW_H : CAM_RAW_H;
++	u32 stride = ALIGN(width * 3u / 2u, 16u);
++	s32 wr = cam_wb_r, wb = cam_wb_b;
++	u32 x, y;
++
++	if (!raw || !cam_full_buf || !cam_line_buf)
++		return 0;
++	rmb();
++	for (y = 0; y < height; y += 2) {
++		const u8 *l0 = cam_line_buf, *l1 = cam_line_buf + stride;
++		u16 *d0 = cam_full_buf + y * width, *d1 = d0 + width;
++
++		memcpy(cam_line_buf, raw + y * stride, 2u * stride);
++		for (x = 0; x < width; x += 2) {
++			s32 b = max_t(s32, (s32)cam_raw12(l0, x) - cam_black, 0);
++			s32 g0 = max_t(s32, (s32)cam_raw12(l0, x + 1) - cam_black, 0);
++			s32 g1 = max_t(s32, (s32)cam_raw12(l1, x) - cam_black, 0);
++			s32 r = max_t(s32, (s32)cam_raw12(l1, x + 1) - cam_black, 0);
++			s32 gs[4] = { (g0 + g1) >> 1, g0, g1, (g0 + g1) >> 1 };
++			s32 cr0, cb0, i;
++
++			r = (r * wr) >> 8;
++			b = (b * wb) >> 8;
++			/* Colour-matrix terms that do not depend on green. */
++			cr0 = cam_ccm[0][0] * r + cam_ccm[0][2] * b;
++			cb0 = cam_ccm[2][0] * r + cam_ccm[2][2] * b;
++			for (i = 0; i < 4; i++) {
++				s32 g = gs[i];
++				s32 cr = (cr0 + cam_ccm[0][1] * g) >> 8;
++				s32 cg = (cam_ccm[1][0] * r + cam_ccm[1][1] * g +
++					  cam_ccm[1][2] * b) >> 8;
++				s32 cb = (cb0 + cam_ccm[2][1] * g) >> 8;
++				u16 px = (u16)(((cam_out(cr) >> 3) << 11) |
++					       ((cam_out(cg) >> 2) << 5) |
++					       (cam_out(cb) >> 3));
++
++				(i < 2 ? d0 : d1)[x + (i & 1)] = px;
++			}
++		}
++	}
++	return width * height * 2u;
 +}
 +
 +static int cam_open_sensor(bool front)
@@ -922,24 +1368,48 @@
 +	return 0;
 +}
 +
++/* read() of at least CAM_FULL_SIZE bytes returns one full-resolution
++ * frame (photo); smaller reads return the 408x306 preview. */
 +static ssize_t cam_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 +{
 +	size_t n = min_t(size_t, count, CAM_PREV_SIZE);
++	ssize_t ret;
 +
 +	if (!cam_rgb_buf)
 +		return -ENOMEM;
 +	mutex_lock(&cam_lock);
++	/* The raw buffer is zeroed at stream start and the sensors' black
++	 * level is never 0, so a zero last line means no complete frame yet.
++	 * (A black preview is a valid frame in darkness.) */
++	if (!cam_have_frame) {
++		u32 w = cam_front ? GC2235_RAW_W : CAM_RAW_W;
++		u32 h = cam_front ? GC2235_RAW_H : CAM_RAW_H;
++		u32 st = ALIGN(w * 3u / 2u, 16u);
++
++		rmb();
++		memcpy(cam_line_buf, (u8 *)cam_dma_virt + (h - 1u) * st, st);
++		cam_have_frame = !!memchr_inv(cam_line_buf, 0, st);
++		if (!cam_have_frame) {
++			ret = -EAGAIN;
++			goto out;
++		}
++	}
 +	cam_demosaic_preview();
-+	if (!memchr_inv(cam_rgb_buf, 0, CAM_PREV_SIZE)) {
-+		mutex_unlock(&cam_lock);
-+		return -EAGAIN;
++	if (count >= CAM_FULL_SIZE) {
++		if (!cam_full_buf)
++			cam_full_buf = vmalloc(CAM_FULL_SIZE);
++		n = cam_full_buf ? cam_demosaic_full() : 0;
++		if (!n) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		ret = copy_to_user(buf, cam_full_buf, n) ? -EFAULT : (ssize_t)n;
++		goto out;
 +	}
-+	if (copy_to_user(buf, cam_rgb_buf, n)) {
-+		mutex_unlock(&cam_lock);
-+		return -EFAULT;
-+	}
++	ret = copy_to_user(buf, cam_rgb_buf, n) ? -EFAULT : (ssize_t)n;
++out:
 +	mutex_unlock(&cam_lock);
-+	return n;
++	return ret;
 +}
 +
 +static const struct file_operations cam_fops = {
@@ -954,9 +1424,22 @@
 +	u32 isp_int = (cam_inf && cam_streaming) ? readl(cam_inf + 0x4024u) : 0;
 +	u32 csi_sta = (cam_inf && cam_streaming) ? readl(cam_inf + 0x810Cu) : 0;
 +
-+	return sysfs_emit(buf, "streaming=%d sensor_id=0x%04x frames=%u dma=0x%08x isp_int=0x%08x csi_sta=0x%08x\n",
-+			  cam_streaming ? 1 : 0, cam_sensor_id, cam_frame_cnt,
-+			  (u32)cam_dma_phys, isp_int, csi_sta);
++	u32 seninf_size = (cam_inf && cam_streaming) ? readl(cam_inf + 0x802Cu) : 0;
++	u32 tg_frmsize = (cam_inf && cam_streaming) ? readl(cam_inf + 0x4448u) : 0;
++
++	int len, i;
++
++	len = sysfs_emit(buf, "streaming=%d sensor_id=0x%04x frames=%u dma=0x%08x isp_int=0x%08x csi_sta=0x%08x seninf_size=0x%08x tg_frmsize=0x%08x exp=%u gain=0x%x wb_r=%u wb_b=%u",
++			 cam_streaming ? 1 : 0, cam_sensor_id, cam_frame_cnt,
++			 (u32)cam_dma_phys, isp_int, csi_sta, seninf_size, tg_frmsize,
++			 cam_exp_lines, cam_gain, cam_wb_r, cam_wb_b);
++	for (i = 0; cam_streaming && !cam_front && cam_addr && i < dbg_nrd; i++) {
++		u8 v = 0;
++
++		ov8858_read_reg(cam_addr, dbg_rd[i], &v);
++		len += sysfs_emit_at(buf, len, " r%04x=%02x", dbg_rd[i], v);
++	}
++	return len + sysfs_emit_at(buf, len, "\n");
 +}
 +static DEVICE_ATTR_RO(status);
 +static struct attribute *mt6592_cam_attrs[] = { &dev_attr_status.attr, NULL };
@@ -987,15 +1470,20 @@
 +{
 +	int ret;
 +
++	cam_i2c1 = ioremap(0x11008000, 0x70);
 +	cam_gpio  = ioremap(GPIO_PHYS_BASE, 0x1000);
 +	cam_spm   = ioremap(SPM_PHYS_BASE, 0x1000);
 +	cam_topck = ioremap(TOPCKGEN_PHYS_BASE, 0x1000);
 +	cam_i2c_adap = NULL; /* Camera sensors may be on any enabled I2C controller. */
-+	cam_mipi  = ioremap(MIPI_RX_PHYS_BASE, 0x1000);
++	cam_mipi  = ioremap(MIPI_CONFIG_PHYS_BASE, 0x1000);
++	cam_efuse = ioremap(EFUSE_PHYS_BASE, 0x1000);
++	cam_emi   = ioremap(EMI_PHYS_BASE, 0x1000);
 +	cam_inf   = ioremap(CAMINF_PHYS_BASE, 0x10000);
++	cam_gamma_init();
 +	cam_rgb_buf = kmalloc(CAM_PREV_SIZE, GFP_KERNEL);
-+	if (!cam_gpio || !cam_spm || !cam_topck ||
-+	    !cam_mipi || !cam_inf || !cam_rgb_buf) {
++	cam_line_buf = kmalloc(4u * ALIGN(CAM_RAW_W * 3u / 2u, 16u), GFP_KERNEL);
++	if (!cam_i2c1 || !cam_gpio || !cam_spm || !cam_topck ||
++	    !cam_mipi || !cam_efuse || !cam_inf || !cam_rgb_buf || !cam_line_buf) {
 +		ret = -ENOMEM;
 +		goto err_resources;
 +	}
@@ -1024,11 +1512,20 @@
 +	misc_deregister(&mt6592_cam_misc);
 +err_resources:
 +	kfree(cam_rgb_buf);
++	kfree(cam_line_buf);
++	vfree(cam_full_buf);
++	cam_full_buf = NULL;
 +	cam_rgb_buf = NULL;
++	if (cam_i2c1)
++		iounmap(cam_i2c1);
 +	if (cam_inf)
 +		iounmap(cam_inf);
 +	if (cam_mipi)
 +		iounmap(cam_mipi);
++	if (cam_efuse)
++		iounmap(cam_efuse);
++	if (cam_emi)
++		iounmap(cam_emi);
 +	if (cam_topck)
 +		iounmap(cam_topck);
 +	if (cam_spm)
@@ -1043,17 +1540,26 @@
 +static void __exit mt6592_cam_exit(void)
 +{
 +	misc_deregister(&mt6592_cam_front_misc);
-+	misc_deregister(&mt6592_cam_misc);
 +	if (cam_streaming)
 +		cam_stop_stream();
 +	if (cam_dma_virt)
 +		dma_free_coherent(mt6592_cam_misc.this_device, CAM_RAW_SIZE,
 +				  cam_dma_virt, cam_dma_phys);
++	misc_deregister(&mt6592_cam_misc);
 +	kfree(cam_rgb_buf);
++	kfree(cam_line_buf);
++	vfree(cam_full_buf);
++	cam_full_buf = NULL;
++	if (cam_i2c1)
++		iounmap(cam_i2c1);
 +	if (cam_inf)
 +		iounmap(cam_inf);
 +	if (cam_mipi)
 +		iounmap(cam_mipi);
++	if (cam_efuse)
++		iounmap(cam_efuse);
++	if (cam_emi)
++		iounmap(cam_emi);
 +	if (cam_topck)
 +		iounmap(cam_topck);
 +	if (cam_spm)
