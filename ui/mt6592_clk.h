@@ -43,9 +43,11 @@ static const char *const ppsspp_speed_str[PPSSPP_SPEED_STEPS] = {
     "NORMALE", "125%", "150%", "200%"
 };
 
-#define PPSSPP_FRAMESKIP_STEPS 4
+/* AUTO skips only busy 3D frames (PPSSPP patch); DISATTIVATO draws every
+ * frame, so heavy scenes slow down instead. Index order kept for saved cfgs. */
+#define PPSSPP_FRAMESKIP_STEPS 5
 static const char *const ppsspp_frameskip_str[PPSSPP_FRAMESKIP_STEPS] = {
-    "AUTO", "MANUALE 1", "MANUALE 2", "MANUALE 3"
+    "AUTO", "MANUALE 1", "MANUALE 2", "MANUALE 3", "DISATTIVATO"
 };
 
 static int opt_cpu_xmb  = 2; /* 1300 MHz default in XMB (cool & snappy) */

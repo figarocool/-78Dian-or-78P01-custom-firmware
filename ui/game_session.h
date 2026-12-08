@@ -437,7 +437,7 @@ static void gs_write_ppsspp_speed_mode(void) {
 
 static void gs_write_ppsspp_frameskip_mode(void) {
     static const char *const values[PPSSPP_FRAMESKIP_STEPS] = {
-        "0\n", "1\n", "2\n", "3\n"
+        "0\n", "1\n", "2\n", "3\n", "4\n" /* 4 = off */
     };
     int mode = opt_ppsspp_frameskip;
     if (mode < 0 || mode >= PPSSPP_FRAMESKIP_STEPS) mode = 0;

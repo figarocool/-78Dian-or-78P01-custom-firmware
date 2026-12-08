@@ -419,6 +419,8 @@ static void video_play_audio(video_player *player, AVFrame *frame, int64_t stamp
 
 /* Wait for a video picture's time and draw it (draw = 0: the previous
  * picture stays on screen, e.g. an MPEG-4 frame the decoder repeats). */
+static unsigned video_stat_drawn, video_stat_late, video_stat_resync;
+
 static void video_present(video_player *player, AVFrame *frame, int64_t stamp, int draw)
 {
     player->next_video = stamp + player->frame_step;
@@ -430,11 +432,17 @@ static void video_present(video_player *player, AVFrame *frame, int64_t stamp, i
     int64_t elapsed = (unsigned)(now_ms() - player->wall_ms) * INT64_C(1000);
     int64_t late = elapsed - (stamp - player->wall_position);
     if (late > 500000) {
+        video_stat_resync++;
         player->wall_position = stamp;
         player->wall_ms = now_ms();
         late = 0;
     }
-    if (draw && (!player->has_picture || late <= 120000)) video_draw_av_frame(player, frame);
+    if (draw && (!player->has_picture || late <= 120000)) {
+        video_draw_av_frame(player, frame);
+        video_stat_drawn++;
+    } else if (draw) {
+        video_stat_late++;
+    }
     if (getenv("PSP_VIDEO_DEBUG") && now_ms() - t_in > 20) fprintf(stderr, "[video] draw %u ms\n", now_ms() - t_in);
     unsigned now = now_ms();
     if (now - player->checkpoint >= VIDEO_CHECKPOINT_MS) {
@@ -656,6 +664,9 @@ done:
 #ifdef PSP_VIDEO_GLES2
     vgl_shutdown();
 #endif
+    if (getenv("PSP_VIDEO_DEBUG"))
+        fprintf(stderr, "[video] pictures drawn %u, dropped late %u, clock resyncs %u\n",
+                video_stat_drawn, video_stat_late, video_stat_resync);
     vdec_hw_close(&player.hw);
     av_dict_free(&options);
     avcodec_free_context(&player.video);

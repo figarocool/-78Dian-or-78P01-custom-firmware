@@ -6,7 +6,9 @@ cd "$(dirname "$0")"
 [ -d ppsspp ] || { git clone -q --depth 1 --branch v1.20.4 --recurse-submodules --shallow-submodules https://github.com/hrydgard/ppsspp.git ppsspp
                    git -C ppsspp apply ../patches/ppsspp-78p01.patch
                    # MT6592 hardware H.264 for PSMF/MPEG movies (tools/psp_vdec_client.h)
-                   git -C ppsspp apply ../patches/ppsspp-vdec.patch; }
+                   git -C ppsspp apply ../patches/ppsspp-vdec.patch
+                   # VSH menu FPS counter and frameskip live; auto frameskip only on busy 3D frames
+                   git -C ppsspp apply ../patches/ppsspp-vsh.patch; }
 [ -d ../sdk/sysroot-armv7 ] || python3 ../tools/make_sysroot.py
 # SDL2 2.32.8, only what the phone has: KMS/DRM + GLES, evdev, ALSA (no X11/Wayland/udev/dbus).
 if [ ! -f sdl2-install/lib/libSDL2-2.0.so.0 ]; then

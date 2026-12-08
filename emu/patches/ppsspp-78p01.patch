@@ -70,6 +70,189 @@ index 552651e..0afc817 100644
  	screen->setScreenManager(this);
  	if (screen->isTransparent()) {
  		layerFlags |= LAYER_TRANSPARENT;
+diff --git a/Core/Compatibility.cpp b/Core/Compatibility.cpp
+index 372b4c6..de01224 100644
+--- a/Core/Compatibility.cpp
++++ b/Core/Compatibility.cpp
+@@ -90,6 +90,7 @@ void Compatibility::Clear() {
+ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
+ 	CheckSetting(iniFile, gameID, "VertexDepthRounding", &flags_.VertexDepthRounding);
+ 	CheckSetting(iniFile, gameID, "PixelDepthRounding", &flags_.PixelDepthRounding);
++	CheckSetting(iniFile, gameID, "ForceDepthWrite", &flags_.ForceDepthWrite);
+ 	CheckSetting(iniFile, gameID, "DepthRangeHack", &flags_.DepthRangeHack);
+ 	CheckSetting(iniFile, gameID, "ClearToRAM", &flags_.ClearToRAM);
+ 	CheckSetting(iniFile, gameID, "Force04154000Download", &flags_.Force04154000Download);
+diff --git a/Core/Compatibility.h b/Core/Compatibility.h
+index 2485f07..fc877ea 100644
+--- a/Core/Compatibility.h
++++ b/Core/Compatibility.h
+@@ -49,6 +49,7 @@
+ struct CompatFlags {
+ 	bool VertexDepthRounding;
+ 	bool PixelDepthRounding;
++	bool ForceDepthWrite;
+ 	bool DepthRangeHack;
+ 	bool ClearToRAM;
+ 	bool Force04154000Download;
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+index 9cc9bc7..2033bd3 100644
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -20,6 +20,9 @@
+ #include <map>
+ #include <mutex>
+ #include <vector>
++#ifdef PSPPHONE
++#include <stdio.h>
++#endif
+ 
+ // TODO: Move this somewhere else, cleanup.
+ #ifndef _WIN32
+@@ -357,7 +360,35 @@ void __DisplaySetWasPaused() {
+ }
+ 
+ // TOOD: Should return 59.997?
++#ifdef PSPPHONE
++static void PSPPhoneApplyFrameSkipSetting() {
++	static double nextPoll;
++	static int current = -1;
++	const double now = time_now_d();
++	if (now < nextPoll)
++		return;
++	nextPoll = now + 0.25;
++	int requested = 0;
++	FILE *file = fopen("/tmp/pspphone-ppsspp-frameskip", "r");
++	if (file) {
++		if (fscanf(file, "%d", &requested) != 1)
++			requested = 0;
++		fclose(file);
++	}
++	if (requested < 0 || requested > 3)
++		requested = 0;
++	if (requested != current) {
++		current = requested;
++		g_Config.bAutoFrameSkip = current == 0;
++		g_Config.iFrameSkip = current == 0 ? 1 : current;
++	}
++}
++#endif
++
+ static int FrameTimingLimit() {
++	#ifdef PSPPHONE
++	PSPPhoneApplyFrameSkipSetting();
++	#endif
+ 	if (!NetworkAllowSpeedControl()) {
+ 		return 60;
+ 	}
+@@ -376,6 +407,34 @@ static int FrameTimingLimit() {
+ 	// Note: Fast-forward is OK in hardcore mode.
+ 	if (PSP_CoreParameter().fastForward)
+ 		return 0;
++	#ifdef PSPPHONE
++	// The phone firmware can change PPSSPP speed from its Start+Select VSH
++	// menu while this process is paused. Poll the shared setting at low rate.
++	static double nextPhoneSpeedPoll;
++	static int phoneSpeed = -1;
++	const double now = time_now_d();
++	if (now >= nextPhoneSpeedPoll) {
++		nextPhoneSpeedPoll = now + 0.25;
++		int requested = 0;
++		FILE *file = fopen("/tmp/pspphone-ppsspp-speed", "r");
++		if (file) {
++			if (fscanf(file, "%d", &requested) != 1)
++				requested = 0;
++			fclose(file);
++		}
++		if (requested != 0 && requested != 75 && requested != 90 && requested != 120)
++			requested = 0;
++		if (requested != phoneSpeed) {
++			phoneSpeed = requested;
++			if (phoneSpeed == 0) {
++				PSP_CoreParameter().fpsLimit = FPSLimit::NORMAL;
++			} else {
++				g_Config.iFpsLimit1 = phoneSpeed;
++				PSP_CoreParameter().fpsLimit = FPSLimit::CUSTOM1;
++			}
++		}
++	}
++	#endif
+ 	// Can't slow down in hardcore mode.
+ 	if (PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM1)
+ 		return fixRate(g_Config.iFpsLimit1);
+diff --git a/GPU/GLES/DrawEngineGLES.cpp b/GPU/GLES/DrawEngineGLES.cpp
+index 7a5c760..cd81591 100644
+--- a/GPU/GLES/DrawEngineGLES.cpp
++++ b/GPU/GLES/DrawEngineGLES.cpp
+@@ -393,7 +393,8 @@ void DrawEngineGLES::Flush() {
+ 		swTransform.Transform(prim, swDec->VertexType(), swDec->GetDecVtxFmt(), numDecodedVerts_, &result);
+ 		// Non-zero depth clears are unusual, but some drivers don't match drawn depth values to cleared values.
+ 		// Games sometimes expect exact matches (see #12626, for example) for equal comparisons.
+-		if (result.action == SW_CLEAR && everUsedEqualDepth_ && gstate.isClearModeDepthMask() && result.depth > 0.0f && result.depth < 1.0f)
++		const bool clearDepthEnabled = gstate.isClearModeDepthMask() || PSP_CoreParameter().compat.flags().ForceDepthWrite;
++		if (result.action == SW_CLEAR && everUsedEqualDepth_ && clearDepthEnabled && result.depth > 0.0f && result.depth < 1.0f)
+ 			result.action = SW_NOT_READY;
+ 
+ 		if (textureNeedsApply) {
+@@ -434,14 +435,13 @@ void DrawEngineGLES::Flush() {
+ 
+ 			bool colorMask = gstate.isClearModeColorMask();
+ 			bool alphaMask = gstate.isClearModeAlphaMask();
+-			bool depthMask = gstate.isClearModeDepthMask();
+ 
+ 			GLbitfield target = 0;
+ 			// Without this, we will clear RGB when clearing stencil, which breaks games.
+ 			uint8_t rgbaMask = (colorMask ? 7 : 0) | (alphaMask ? 8 : 0);
+ 			if (colorMask || alphaMask) target |= GL_COLOR_BUFFER_BIT;
+ 			if (alphaMask) target |= GL_STENCIL_BUFFER_BIT;
+-			if (depthMask) target |= GL_DEPTH_BUFFER_BIT;
++			if (clearDepthEnabled) target |= GL_DEPTH_BUFFER_BIT;
+ 
+ 			render_->Clear(clearColor, clearDepth, clearColor >> 24, target, rgbaMask, vpAndScissor_.scissorX, vpAndScissor_.scissorY, vpAndScissor_.scissorW, vpAndScissor_.scissorH);
+ 
+diff --git a/GPU/GLES/StateMappingGLES.cpp b/GPU/GLES/StateMappingGLES.cpp
+index d234b2f..fbe7114 100644
+--- a/GPU/GLES/StateMappingGLES.cpp
++++ b/GPU/GLES/StateMappingGLES.cpp
+@@ -237,16 +237,17 @@ void DrawEngineGLES::ApplyDrawState(int prim) {
+ 
+ 	if (gstate_c.IsDirty(DIRTY_DEPTHSTENCIL_STATE)) {
+ 		ConvertStencilFuncState(stencilState_);
++		const bool forceDepthWrite = PSP_CoreParameter().compat.flags().ForceDepthWrite;
+ 
+ 		if (gstate.isModeClear()) {
+ 			renderManager->SetStencil(
+ 				gstate.isClearModeAlphaMask(), GL_ALWAYS, 0xFF, 0xFF,
+ 				stencilState_.writeMask, GL_REPLACE, GL_REPLACE, GL_REPLACE);
+-			renderManager->SetDepth(true, gstate.isClearModeDepthMask() ? true : false, GL_ALWAYS);
++			renderManager->SetDepth(true, gstate.isClearModeDepthMask() || forceDepthWrite, GL_ALWAYS);
+ 		} else {
+ 			// Depth Test
+-			bool depthTestUsed = !IsDepthTestEffectivelyDisabled();
+-			renderManager->SetDepth(depthTestUsed, gstate.isDepthWriteEnabled(), compareOps[gstate.getDepthTestFunction()]);
++			bool depthTestUsed = (forceDepthWrite && gstate.isDepthTestEnabled()) || !IsDepthTestEffectivelyDisabled();
++			renderManager->SetDepth(depthTestUsed, forceDepthWrite || gstate.isDepthWriteEnabled(), compareOps[gstate.getDepthTestFunction()]);
+ 			if (depthTestUsed)
+ 				UpdateEverUsedEqualDepth(gstate.getDepthTestFunction());
+ 
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index 14694e3..ab13feb 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -762,11 +762,12 @@ void GPUCommonHW::CheckDepthUsage(VirtualFramebuffer *vfb) {
+ 		bool isReadingDepth = false;
+ 		bool isClearingDepth = false;
+ 		bool isWritingDepth = false;
++		const bool forceDepthWrite = PSP_CoreParameter().compat.flags().ForceDepthWrite && GetGPUBackend() == GPUBackend::OPENGL;
+ 		if (gstate.isModeClear()) {
+-			isClearingDepth = gstate.isClearModeDepthMask();
++			isClearingDepth = gstate.isClearModeDepthMask() || forceDepthWrite;
+ 			isWritingDepth = isClearingDepth;
+ 		} else if (gstate.isDepthTestEnabled()) {
+-			isWritingDepth = gstate.isDepthWriteEnabled();
++			isWritingDepth = gstate.isDepthWriteEnabled() || forceDepthWrite;
+ 			isReadingDepth = gstate.getDepthTestFunction() > GE_COMP_ALWAYS;
+ 		}
+ 
 diff --git a/SDL/SDLMain.cpp b/SDL/SDLMain.cpp
 index 6853525..83c601c 100644
 --- a/SDL/SDLMain.cpp
@@ -183,88 +366,15 @@ index 4a26924..602d8a5 100644
  		INFO_LOG(Log::System, "Launching EmuScreen with boot filename '%s'", boot_filename.c_str());
  		g_screenManager->switchScreen(new EmuScreen(boot_filename));
  	} else {
-diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
-index 9cc9bc7..2033bd3 100644
---- a/Core/HLE/sceDisplay.cpp
-+++ b/Core/HLE/sceDisplay.cpp
-@@ -20,6 +20,9 @@
- #include <map>
- #include <mutex>
- #include <vector>
-+#ifdef PSPPHONE
-+#include <stdio.h>
-+#endif
- 
- // TODO: Move this somewhere else, cleanup.
- #ifndef _WIN32
-@@ -357,7 +360,35 @@ void __DisplaySetWasPaused() {
- }
- 
- // TOOD: Should return 59.997?
-+#ifdef PSPPHONE
-+static void PSPPhoneApplyFrameSkipSetting() {
-+	static double nextPoll;
-+	static int current = -1;
-+	const double now = time_now_d();
-+	if (now < nextPoll)
-+		return;
-+	nextPoll = now + 0.25;
-+	int requested = 0;
-+	FILE *file = fopen("/tmp/pspphone-ppsspp-frameskip", "r");
-+	if (file) {
-+		if (fscanf(file, "%d", &requested) != 1)
-+			requested = 0;
-+		fclose(file);
-+	}
-+	if (requested < 0 || requested > 3)
-+		requested = 0;
-+	if (requested != current) {
-+		current = requested;
-+		g_Config.bAutoFrameSkip = current == 0;
-+		g_Config.iFrameSkip = current == 0 ? 1 : current;
-+	}
-+}
-+#endif
+diff --git a/assets/compat.ini b/assets/compat.ini
+index 6c9b577..df0f9b9 100644
+--- a/assets/compat.ini
++++ b/assets/compat.ini
+@@ -2163,3 +2163,7 @@ NPJH50148 = true
+ ULES00262 = true
+ ULUS10064 = true
+ ULKS46087 = true
 +
- static int FrameTimingLimit() {
-+	#ifdef PSPPHONE
-+	PSPPhoneApplyFrameSkipSetting();
-+	#endif
- 	if (!NetworkAllowSpeedControl()) {
- 		return 60;
- 	}
-@@ -376,6 +407,34 @@ static int FrameTimingLimit() {
- 	// Note: Fast-forward is OK in hardcore mode.
- 	if (PSP_CoreParameter().fastForward)
- 		return 0;
-+	#ifdef PSPPHONE
-+	// The phone firmware can change PPSSPP speed from its Start+Select VSH
-+	// menu while this process is paused. Poll the shared setting at low rate.
-+	static double nextPhoneSpeedPoll;
-+	static int phoneSpeed = -1;
-+	const double now = time_now_d();
-+	if (now >= nextPhoneSpeedPoll) {
-+		nextPhoneSpeedPoll = now + 0.25;
-+		int requested = 0;
-+		FILE *file = fopen("/tmp/pspphone-ppsspp-speed", "r");
-+		if (file) {
-+			if (fscanf(file, "%d", &requested) != 1)
-+				requested = 0;
-+			fclose(file);
-+		}
-+		if (requested != 0 && requested != 75 && requested != 90 && requested != 120)
-+			requested = 0;
-+		if (requested != phoneSpeed) {
-+			phoneSpeed = requested;
-+			if (phoneSpeed == 0) {
-+				PSP_CoreParameter().fpsLimit = FPSLimit::NORMAL;
-+			} else {
-+				g_Config.iFpsLimit1 = phoneSpeed;
-+				PSP_CoreParameter().fpsLimit = FPSLimit::CUSTOM1;
-+			}
-+		}
-+	}
-+	#endif
- 	// Can't slow down in hardcore mode.
- 	if (PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM1)
- 		return fixRate(g_Config.iFpsLimit1);
++[ForceDepthWrite]
++# Saint Seiya Omega: Ultimate Cosmo (OpenGL character rendering)
++NPJH50699 = true
