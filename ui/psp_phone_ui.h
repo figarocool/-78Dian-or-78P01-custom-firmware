@@ -2342,7 +2342,7 @@ static int p_settings_rows_for_tab(int tab, const char **labels, const char **va
         labels[0] = "RICARICA";         vals[0] = charge_summary();
         labels[1] = "MOSTRA % BATT";    vals[1] = p_bat_pct ? "ON" : "OFF";
         labels[2] = "USB DISCO PC";     vals[2] = usb_active ? "ATTIVO" : "OFF";
-        labels[3] = "CICLO 4-100%"; vals[3] = battery_cycle_status();
+        labels[3] = "CALCOLO BATTERIA"; vals[3] = bg_status_text();
         labels[4] = "MEMORIA INTERNA";  vals[4] = internal_format_status();
         labels[5] = "FORMATTA FAT32";   vals[5] = "PREMI 2 VOLTE (CANCELLA TUTTO)";
         labels[6] = "FORMATTA MICROSD"; vals[6] = sd_format_status();
@@ -2603,7 +2603,6 @@ static void p_settings_activate(int tab, int row) {
     } else if (tab == 6) {
         if (row == 0) { p_chg_sel = 0; p_screen = PS_CHARGE; }
         else if (row == 1) toggle_battery_percent();
-        else if (row == 3) battery_cycle_toggle();
         else if (row == 2) usb_mass_storage_toggle();
         else if (row == 5) internal_format_press();
         else if (row == 6) sd_format_press();

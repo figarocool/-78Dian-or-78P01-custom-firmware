@@ -45,6 +45,7 @@ static int kpoc_power_key_down(void) {
 }
 
 static void kpoc_power_off(void) {
+    bg_shutdown(0);
     sc4(88, 0xfee1deadL, 672274793L, 0x4321fedcL, 0); /* LINUX_REBOOT_CMD_POWER_OFF */
 }
 

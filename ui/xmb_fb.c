@@ -174,7 +174,9 @@ static void poll_firmware_update(void) {
         if (status != 0 && (!launch_msg || !launch_msg[0])) launch_msg = "AGGIORNAMENTO FIRMWARE FALLITO";
     }
 }
+static void bg_shutdown(int reboot);
 static void do_reboot(void) {
+    bg_shutdown(1);
     sc4(88, 0xfee1deadL, 672274793L, 0x01234567L, 0);
 }
 
@@ -743,6 +745,14 @@ static int firmware_update_recover_before_system(void) {
     return 1;
 }
 
+/* /persist alone: the battery gauge reads its saved percentage at the very
+ * start, also in power-off charging, before the rest of the storage. */
+static void mount_persist(void) {
+    sc3(39, (long)"/persist", 0755, 0);
+    if (!persist_mounted && sc5(21, (long)"/dev/mmcblk0p6", (long)"/persist", (long)"ext4", 0, 0) == 0)
+        persist_mounted = 1;
+}
+
 static void mount_storage(void) {
     /* /tmp only once: a new tmpfs over it hides the Wi-Fi control socket,
      * the pidfiles and the running app (this function runs again after
@@ -754,16 +764,12 @@ static void mount_storage(void) {
         tmp_mounted = 1;
     }
     sc3(39, (long)"/system", 0755, 0);
-    sc3(39, (long)"/persist", 0755, 0);
     sc3(39, (long)"/cache", 0755, 0);
     sc3(39, (long)"/mnt", 0755, 0);
     sc3(39, (long)"/mnt/internal", 0755, 0);
     sc3(39, (long)"/mnt/sdcard", 0755, 0);
 
-    if (!persist_mounted) {
-        if (sc5(21, (long)"/dev/mmcblk0p6", (long)"/persist", (long)"ext4", 0, 0) == 0)
-            persist_mounted = 1;
-    }
+    mount_persist();
     sc5(21, (long)"/dev/mmcblk0p7", (long)"/cache", (long)"ext4", 0, 0);
 
     if (!emmc_mounted) {
@@ -1875,42 +1881,6 @@ static void draw_firmware_update_overlay(int fd, uint16_t *fb) {
 #include "mt6592_clk.h"
 #include "charge_ctl.h"
 
-enum battery_cycle_step { CYCLE_IDLE, CYCLE_LOW, CYCLE_CONNECT, CYCLE_CHARGE, CYCLE_DONE };
-static enum battery_cycle_step battery_cycle;
-static int battery_cycle_samples;
-
-static void battery_cycle_toggle(void) {
-    battery_cycle = (battery_cycle == CYCLE_IDLE || battery_cycle == CYCLE_DONE)
-                    ? CYCLE_LOW : CYCLE_IDLE;
-    battery_cycle_samples = 0;
-}
-
-static const char *battery_cycle_status(void) {
-    static const char *const labels[] = {
-        "AVVIA", "ATTENDI 4% STIMATO", "COLLEGA CARICATORE",
-        "ATTENDI FINE CARICA", "CICLO COMPLETATO"
-    };
-    return labels[battery_cycle];
-}
-
-static void battery_cycle_poll(void) {
-    if (battery_cycle == CYCLE_LOW) {
-        if (charger_sample == 0 && hw_bat_pct >= 0 && hw_bat_pct <= 4) {
-            if (++battery_cycle_samples >= 3) battery_cycle = CYCLE_CONNECT;
-        } else battery_cycle_samples = 0;
-    } else if (battery_cycle == CYCLE_CONNECT && charger_sample == 1) {
-        battery_cycle = CYCLE_CHARGE;
-        battery_cycle_samples = 0;
-    } else if (battery_cycle == CYCLE_CHARGE) {
-        if (charger_sample == 2 && hw_bat_pct >= 90) {
-            if (++battery_cycle_samples >= 3) {
-                recalibrate_indicator();
-                battery_cycle = CYCLE_DONE;
-            }
-        } else battery_cycle_samples = 0;
-    }
-}
-
 #include "mt6592_net.h"
 #include "mt6592_wifi.h"
 #include "ntp_sync.h"
@@ -2061,7 +2031,7 @@ static const struct { int tab, row; } xmb_advanced[] = {
     {2, 4}, {5, 3}, {4, 6}, {0, 5}, {7, 7},
     {7, 1}, {7, 2}, {7, 3}, {7, 4}, {7, 5}, {4, 5},
     {6, 4}, {6, 5}, {6, 6}, {6, 7}, {2, 5}, {5, 6},
-    {8, 0}, {8, 1}, {8, 2}, {8, 3}, {8, 4},
+    {8, 0}, {8, 1}, {8, 2}, {8, 3},
 };
 #define XMB_ADVANCED_COUNT ((int)(sizeof(xmb_advanced) / sizeof(xmb_advanced[0])))
 static void p_charge_activate(int row);
@@ -2116,7 +2086,6 @@ static void render_submenu_panel(void) {
                 labels[1] = "LIMITE DA PORTA PC"; values[1] = chg_pc_limit_str[chg_pc_limit % 3];
                 labels[2] = "CORRENTE DI CARICA"; values[2] = charge_current_str();
                 labels[3] = "VALORI ANDROID ORIGINALI"; values[3] = "500 MA DA PC / 550 MA";
-                labels[4] = "BATTERY FIXER"; values[4] = bat_fixer_msg;
             } else {
                 p_settings_rows_for_tab(tab, labels, values);
                 if (tab == 6 && row == 5) values[row] = internal_format_status();
@@ -2204,7 +2173,7 @@ static void render_submenu_panel(void) {
             bstr[hw_bls_level % 5],
             opt_vibrate ? "VIBRAZIONE: ON" : "VIBRAZIONE: OFF",
             p_bat_pct ? "MOSTRA %: ON" : "MOSTRA %: OFF",
-            "CICLO BATTERIA 4-100%",
+            "CALCOLO: MODELLO ANDROID",
             opt_key_unlock ? "SBLOCCO CON TASTI: SI" : "SBLOCCO CON TASTI: NO",
             "SALVASCHERMO"
         };
@@ -2215,7 +2184,7 @@ static void render_submenu_panel(void) {
             if (i == 5) draw_text(frame_buf, px + 292, y + 9, screensaver_labels[opt_screensaver],
                                   2, th->acc_r, th->acc_g, th->acc_b, 255);
         }
-        draw_text(frame_buf, px + 28, py + 355, battery_cycle_status(), 2, th->acc_r, th->acc_g, th->acc_b, 255);
+        draw_text(frame_buf, px + 28, py + 355, bg_status_text(), 2, th->acc_r, th->acc_g, th->acc_b, 255);
         draw_text(frame_buf, px + 28, py + 386, "CARICA STIMATA", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
         draw_text(frame_buf, px + 240, py + 386, battery_percent_text(), 2, th->acc_r, th->acc_g, th->acc_b, 255);
         draw_text(frame_buf, px + 28, py + ph - 40, "X:CAMBIA   O:INDIETRO", 2, th->t_fg_r, th->t_fg_g, th->t_fg_b, 220);
@@ -2628,7 +2597,6 @@ static void handle_submenu_confirm(void) {
     } else if (cur_cat == 0 && cur_item == 5) {
         if (sub_sel == 0) hw_set_backlight_level(hw_bls_level + 1);
         else if (sub_sel == 2) toggle_battery_percent();
-        else if (sub_sel == 3) battery_cycle_toggle();
         else if (sub_sel == 4) { opt_key_unlock = !opt_key_unlock; cfg_save(); }
         else if (sub_sel == 5) { opt_screensaver = (opt_screensaver + 1) % SCREENSAVER_CHOICES; cfg_save(); }
         else if (sub_sel == 1) { opt_vibrate = !opt_vibrate; if (opt_vibrate) hw_vibrate_pulse(3); cfg_save(); }
@@ -2906,87 +2874,6 @@ static int usb_host_configured(void) {
 
 static void fan5405_keep_charging(unsigned now);
 
-/* 78P01 equivalent of SKGleba's PSP2-batteryFixer:
- * 1) Hard-resets FAN5405 charger IC (CON4 bit 7 RESET) + disables charging
- *    via GPIO19 & CON1 CE#=1 to clear any stuck charger/fault state.
- * 2) Waits 600 ms with zero charge current so VBAT relaxes to true OCV.
- * 3) Takes an 8-sample MT6322 AUXADC VBAT average and snaps the battery gauge.
- * 4) Re-enables GPIO19 and cleanly re-initializes FAN5405 (CON6 safety first). */
-static void battery_fixer_run(void) {
-    /* Show full-screen progress banner so the user sees every hardware step */
-    fill_rect(frame_buf, 0, 0, PW, PH, 10, 18, 32, 255);
-    draw_text(frame_buf, 50, 260, "BATTERY FIXER (78P01)", 4, 110, 225, 255, 255);
-    draw_text(frame_buf, 50, 340, "1. RESET HARDWARE CHIP FAN5405...", 2, 220, 235, 255, 255);
-    blit_fb(g_fbfd, g_fb);
-
-    /* 1. Pause charging via GPIO19 (HIGH = disable) + FAN5405 hard reset */
-    if (gpio_base) {
-        volatile uint32_t *g = (volatile uint32_t *)gpio_base;
-        g[0x630 / 4] = g[0x630 / 4] & ~(7u << 12);
-        g[0x414 / 4] = 1u << 3;   /* DOUT = 1 (disable charger) */
-        g[0x014 / 4] = 1u << 3;   /* DIR = out */
-    }
-    int rst_ok = 0;
-    if (i2c1_mmio) {
-        const uint8_t rst[2]  = { 0x04, 0x8A }; /* CON4 bit 7 = RESET */
-        const uint8_t ce_hi[2]= { 0x01, 0x3C }; /* CE# = 1 (charge disabled) */
-        if (mtk_i2c_pio_write(i2c1_mmio, 0x6A, rst, 2) >= 0) rst_ok = 1;
-        sleep_ms(80);
-        mtk_i2c_pio_write(i2c1_mmio, 0x6A, ce_hi, 2);
-    }
-
-    draw_text(frame_buf, 50, 385, rst_ok ? "   FAN5405 RESET OK (REG 0X04=8A)" : "   FAN5405 I2C NON RAGGIUNTO",
-              2, rst_ok ? 100 : 255, rst_ok ? 240 : 120, rst_ok ? 140 : 100, 255);
-    draw_text(frame_buf, 50, 440, "2. MISURA TENSIONE OCV A VUOTO...", 2, 220, 235, 255, 255);
-    blit_fb(g_fbfd, g_fb);
-
-    /* 2. Let cell surface voltage relax with zero charging current */
-    sleep_ms(800);
-
-    /* 3. Sample true OCV (8x MT6322 AUXADC VBAT average + small screen load comp) */
-    int sum = 0, n = 0;
-    for (int i = 0; i < 8; i++) {
-        int v = hw_read_battery_adc(7, 0x0714, 7200);
-        if (v >= 2800 && v <= 4600) { sum += v; n++; }
-        sleep_ms(15);
-    }
-    int ocv = n ? (sum / n) + 60 : -1;
-    if (ocv > 0) {
-        battery_sample_mv = sum / n;
-        filtered_mv = ocv;
-        hw_bat_pct = battery_estimate(ocv);
-    }
-
-    /* 4. Re-enable charger pin and cleanly re-init FAN5405 */
-    fan5405_enable_pin();
-    chg_reapply = 1;
-    fan5405_last_setup = 0;
-    fan5405_keep_charging(now_ms());
-    fan5405_poll_charger();
-    charge_measure();
-
-    char *o = bat_fixer_msg, *e = bat_fixer_msg + sizeof(bat_fixer_msg) - 1;
-    if (ocv > 0) {
-        o = chg_put(o, e, "OCV ");
-        o = chg_put_volt(o, e, ocv);
-        o = chg_put(o, e, "  (");
-        o = chg_put_int(o, e, hw_bat_pct);
-        o = chg_put(o, e, "%)");
-    } else {
-        o = chg_put(o, e, "RESET FAN5405 OK");
-    }
-    *o = 0;
-
-    draw_text(frame_buf, 50, 485, bat_fixer_msg, 3, 100, 240, 150, 255);
-    draw_text(frame_buf, 50, 560, "3. RIAVVIO PULITO IN 2 SECONDI...", 2, 255, 220, 110, 255);
-    blit_fb(g_fbfd, g_fb);
-    sleep_ms(2000);
-
-    /* 5. Clean sync + reboot (just like PSP2-batteryFixer on PS Vita) */
-    sc1(36, 0); /* sync() */
-    sc4(88, 0xfee1dead, 672274793, 0x01234567 /* LINUX_REBOOT_CMD_RESTART */, 0);
-}
-
 static void fan5405_keep_charging(unsigned now) {
     static unsigned last_measure;
     static int last_full_latch = -1;
@@ -3204,6 +3091,7 @@ void _start(void) {
     mt6592_audio_init(mfd);
     mt6592_hw_init(mfd);
     mt6592_clk_init(mfd);
+    mount_persist();
     hw_poll_battery();
     if (kpoc) {
         usb_gadget_start(); /* serial debug shell also while charging with the phone off */
@@ -3454,7 +3342,6 @@ void _start(void) {
             }
             fan5405_poll_charger();
             hw_poll_battery();
-            battery_cycle_poll();
             /* Stock shuts down at 0 % (SYSTEM_OFF_VOLTAGE 3400 mV) instead of
              * letting the PMIC cut power: about 10 s below 3.4 V while not
              * charging -> sync and power off cleanly. */

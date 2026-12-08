@@ -73,28 +73,6 @@ static void hw_vibrate_tick(void) {
 }
 
 /* 3. Real Battery Voltage & % via MT6322 PMIC AUXADC ch 7 (VBAT) */
-/* Stock fgauge_get_profile(25), indexed by depth of discharge. */
-static const uint16_t stock_mv[101] = {
-    4176, 4163, 4152, 4141, 4127, 4118, 4108, 4099, 4090, 4082,
-    4075, 4065, 4056, 4047, 4037, 4029, 4020, 4011, 4001, 3994,
-    3988, 3982, 3976, 3970, 3964, 3957, 3951, 3945, 3939, 3933,
-    3928, 3923, 3916, 3911, 3906, 3901, 3895, 3890, 3885, 3877,
-    3870, 3863, 3855, 3847, 3840, 3834, 3826, 3822, 3817, 3814,
-    3810, 3807, 3804, 3800, 3797, 3795, 3793, 3791, 3788, 3787,
-    3784, 3783, 3781, 3780, 3779, 3778, 3777, 3776, 3775, 3774,
-    3773, 3771, 3769, 3767, 3765, 3762, 3758, 3755, 3751, 3745,
-    3742, 3739, 3735, 3730, 3724, 3717, 3710, 3704, 3696, 3688,
-    3685, 3683, 3680, 3676, 3672, 3665, 3651, 3615, 3567, 3504,
-    3400
-};
-
-static int battery_estimate(int mv) {
-    for (int i = 0; i < 100; i++)
-        if (2 * mv >= stock_mv[i] + stock_mv[i + 1]) return 100 - i;
-    return 0;
-}
-
-static int filtered_mv;
 static int battery_sample_mv = -1;
 /* MT6322 AUXADC: the stock driver pulses the channel request and waits for RDY. */
 static int hw_read_battery_adc(unsigned channel, uint16_t result_reg, int scale_mv) {
@@ -137,50 +115,16 @@ static int hw_battery_temperature(int mv) {
     return 60;
 }
 
+#include "battery_gauge.h"
+
 static void hw_poll_battery(void) {
     battery_sample_mv = hw_read_battery_adc(7, 0x0714, 7200);
     if (battery_sample_mv < 2800 || battery_sample_mv > 4600) {
         if (hw_bat_pct < 0) hw_bat_pct = -1;
         return;
     }
-    /* IR compensation (R_int ~200 mOhm for aged 78P01 Li-Ion cell):
-     * - While charging, subtract net charge current * R_int so VBAT doesn't
-     *   inflate by +180..220 mV and jump +40% when the cable is plugged in.
-     * - While discharging, add load sag (screen active ~300 mA, dim/off ~80 mA). */
-    int ocv_mv = battery_sample_mv;
     int screen_on = (hw_bls_cur_duty < 0 || hw_bls_cur_duty > 150);
-    if (chg_state == 2) {
-        /* Use the live cell voltage while the charger reports termination.
-         * A fixed 4.18 V estimate kept the gauge pinned at 100% forever and
-         * prevented the FAN5405 from restarting after normal battery drain. */
-        ocv_mv = battery_sample_mv + (screen_on ? 40 : 15);
-    } else if (chg_state == 1) {
-        int isense_mv = hw_read_battery_adc(6, 0x0716, 7200);
-        int i_tot_ma = (isense_mv > battery_sample_mv)
-                       ? ((isense_mv - battery_sample_mv) * 1000) / 68 : 0;
-        int sys_ma = screen_on ? 250 : 80;
-        int net_ma = (i_tot_ma > sys_ma) ? (i_tot_ma - sys_ma) : 0;
-        int comp = (net_ma * 200) / 1000;
-        if (comp > 260) comp = 260;
-        ocv_mv = battery_sample_mv - comp;
-    } else {
-        ocv_mv = battery_sample_mv + (screen_on ? 60 : 15);
-    }
-
-    filtered_mv = filtered_mv ? (3 * filtered_mv + ocv_mv + 2) / 4 : ocv_mv;
-    int est = battery_estimate(filtered_mv);
-
-    /* Monotonic anti-jump filter: never jump +50% on plug-in or -50% on unplug */
-    if (hw_bat_pct < 0) {
-        hw_bat_pct = est;
-    } else if (chg_state == 1) {
-        if (est > hw_bat_pct) hw_bat_pct += 1;
-    } else if (chg_state == 2) {
-        if (est > hw_bat_pct && hw_bat_pct < 100) hw_bat_pct += 1;
-        else if (est + 1 < hw_bat_pct) hw_bat_pct -= 1;
-    } else {
-        if (est < hw_bat_pct) hw_bat_pct -= 1;
-    }
+    bg_poll(battery_sample_mv, screen_on);
     if (hw_bat_pct >= 100) chg_full_latch = 1;
     else if (hw_bat_pct <= 96) chg_full_latch = 0;
     /* Stock MT6322 Red Charging LED on ISINK1 (verified from live Android dump:
@@ -199,12 +143,6 @@ static void hw_poll_battery(void) {
             }
         }
     }
-}
-
-static void recalibrate_indicator(void) {
-    filtered_mv = 0;
-    hw_bat_pct = -1;
-    hw_poll_battery();
 }
 
 /* Either stick can navigate the XMB. Pick the most deflected axis. */

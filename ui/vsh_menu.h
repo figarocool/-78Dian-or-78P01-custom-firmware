@@ -144,10 +144,12 @@ static int vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game)
             } else if (sel == 7 && hit == 167) {
                 if (in_game) return VSH_RESTART;
                 sc1(36, 0);
+                bg_shutdown(1);
                 sc4(88, 0xfee1dead, 672274793, 0x01234567, 0);
             } else if (sel == 8 && hit == 167) {
                 if (in_game) return VSH_SHUTDOWN;
                 sc1(36, 0);
+                bg_shutdown(0);
                 sc4(88, 0xfee1dead, 672274793, 0x4321fedc /* POWER_OFF */, 0);
             } else if (sel == 9 && hit == 167 && in_game) {
                 return VSH_QUIT_GAME;

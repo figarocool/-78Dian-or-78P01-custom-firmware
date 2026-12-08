@@ -2,16 +2,14 @@
  * Included from psp_phone_ui.h next to wifi_screens.h. */
 
 
-#define P_CHG_ROWS 5
+#define P_CHG_ROWS 4
 
 static void cfg_save(void);
-static void battery_fixer_run(void);
 
 static void p_charge_activate(int row) {
     if (row == 1) chg_pc_limit = (chg_pc_limit + 1) % 3;
     else if (row == 2) chg_cur_code = (chg_cur_code + 1) % CHG_CUR_STEPS;
     else if (row == 3) { chg_pc_limit = 0; chg_cur_code = 0; }   /* Android: 500 / 550 mA */
-    else if (row == 4) { battery_fixer_run(); return; }
     else return;
     chg_reapply = 1;
     cfg_save();
@@ -23,9 +21,9 @@ static void p_render_charge(int tick) {
 
     const char *state = chg_full_latch ? "100% - RICARICA ARRESTATA" :
                         (chg_state == 1 ? "IN CARICA" : (chg_state == 2 ? "CARICA COMPLETA" : "NON IN CARICA"));
-    const char *labels[P_CHG_ROWS] = { state, "LIMITE DA PORTA PC", "CORRENTE DI CARICA", "VALORI ANDROID ORIGINALI", "BATTERY FIXER (RESET CHIP)" };
+    const char *labels[P_CHG_ROWS] = { state, "LIMITE DA PORTA PC", "CORRENTE DI CARICA", "VALORI ANDROID ORIGINALI" };
     const char *vals[P_CHG_ROWS] = { charge_summary(), chg_pc_limit_str[chg_pc_limit % 3],
-                                     charge_current_str(), "500 MA DA PC / 550 MA", bat_fixer_msg };
+                                     charge_current_str(), "500 MA DA PC / 550 MA" };
     for (int i = 0; i < P_CHG_ROWS; i++) {
         int y = 140 + i * 102;
         int sel = (i == p_chg_sel);

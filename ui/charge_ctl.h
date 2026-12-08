@@ -29,7 +29,6 @@ static int chg_last_pc = -1;     /* profile used at the last write: 1 PC, 0 wall
 
 /* Live readings, refreshed by charge_measure() */
 static int chg_meas_ma = -1, chg_meas_vbat = -1, chg_meas_vchr = -1, chg_meas_temp = 255;
-static char bat_fixer_msg[44] = "RESET FAN5405 + CALIBRAZIONE OCV";
 
 static int charge_current_ma(int code) { return 550 + 100 * code; }
 

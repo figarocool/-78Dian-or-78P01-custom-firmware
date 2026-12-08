@@ -23,7 +23,8 @@ if [ ! -f sdl2-install/lib/libSDL2-2.0.so.0 ]; then
 fi
 # Mesa 25.1.9 (same version as Alpine's) rebuilt for the Cortex-A7 with NEON, only
 # lima + softpipe, and patches/mesa-78p01.patch: faster lima_job_add_bo() and the
-# index min/max scan from a cached copy instead of the write-combined GPU mapping.
+# index min/max scan from a cached copy instead of the write-combined GPU mapping,
+# and no 2x2 dither (thin lines on the RGB565 screen).
 # tools/build_firmware.py takes these libraries before the sysroot's.
 if [ ! -f mesa/install/usr/lib/libgallium-25.1.9.so ]; then
   [ -x mesa/venv/bin/meson ] || { python3 -m venv mesa/venv && mesa/venv/bin/pip install -q meson==1.8.2 mako pyyaml packaging; }
