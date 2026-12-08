@@ -152,7 +152,10 @@ static int audio_music_midi(const char *path)
     unsigned start_wait = now_ms();
     while (fluid_player_get_status(player) == FLUID_PLAYER_READY && now_ms() - start_wait < 1000)
         usleep(1000);
+    media_bg_ok = 1;
+    media_set_track(path);
     while (fluid_player_get_status(player) == FLUID_PLAYER_PLAYING) {
+        media_paused_now = paused;
         int key = poll_key();
         if (key == 92 || key == 3 || key == 6) break;
         if (key == 167 || key == 11) paused = !paused;
@@ -163,7 +166,7 @@ static int audio_music_midi(const char *path)
         if (fluid_synth_write_s16(synth, PSP_AUDIO_CHUNK, left, 0, 1, right, 0, 1) != FLUID_OK) break;
         for (int i = 0; i < PSP_AUDIO_CHUNK; ++i) { pcm[i*2] = left[i]; pcm[i*2+1] = right[i]; }
         alsa_write(pcm, PSP_AUDIO_CHUNK);
-        if (now_ms() - last_draw > 250) {
+        if (!media_bg && now_ms() - last_draw > 250) {
             audio_screen(base ? base + 1 : path, "MIDI / SOUNDFONT GM", paused, 0, 0);
             last_draw = now_ms();
         }
@@ -207,7 +210,10 @@ static int audio_music_file(const char *path)
     if (input->duration > 0) total = (int)(input->duration / AV_TIME_BASE);
     const char *base = strrchr(path, '/');
     unsigned last_draw = 0;
+    media_bg_ok = 1;
+    media_set_track(path);
     for (;;) {
+        media_paused_now = paused;
         int key = poll_key();
         if (key == 92 || key == 3 || key == 6) { rc = 0; break; }
         if (key == 167 || key == 11) paused = !paused;
@@ -222,7 +228,7 @@ static int audio_music_file(const char *path)
                 if (alsa_fd >= 0) ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
             }
         }
-        if (paused) { audio_screen(base ? base + 1 : path, codec->name, paused, seconds, total); usleep(25000); continue; }
+        if (paused) { if (!media_bg) audio_screen(base ? base + 1 : path, codec->name, paused, seconds, total); usleep(25000); continue; }
         if (av_read_frame(input, packet) < 0) { rc = 2; break; }
         if (packet->stream_index == stream && avcodec_send_packet(decoder, packet) >= 0) {
             while (avcodec_receive_frame(decoder, frame) >= 0) {
@@ -246,7 +252,7 @@ static int audio_music_file(const char *path)
             }
         }
         av_packet_unref(packet);
-        if (now_ms() - last_draw > 250) {
+        if (!media_bg && now_ms() - last_draw > 250) {
             audio_screen(base ? base + 1 : path, codec->name, paused, seconds, total);
             last_draw = now_ms();
         }
@@ -291,6 +297,8 @@ static int run_av_music_player(const char *start_path)
     for (unsigned attempts = 0; attempts < (unsigned)count; ++attempts) {
         int rc = audio_music_file(playlist[selected]);
         if (rc == -2) {
+            if (media_bg) return 1;      /* nobody sees the error: just stop */
+            media_bg_ok = 0;
             memset(frame_buf, 0, sizeof(frame_buf));
             draw_text(100, 300, "FORMATO AUDIO NON SUPPORTATO", 3, 255, 180, 120, 255);
             draw_text(100, 360, "VERIFICA CODEC O FILE MIDI", 2, 200, 230, 255, 255);

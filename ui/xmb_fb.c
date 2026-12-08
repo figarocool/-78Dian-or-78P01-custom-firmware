@@ -311,8 +311,8 @@ static const char *const p_wp_names[6] = {
 static int opt_usb_dual = 1;
 static int opt_usb_auto = 0;
 static int opt_key_unlock = 1; /* 1=Unlock screensaver with console buttons too */
-static const unsigned screensaver_seconds[] = {0, 30, 60, 120, 300};
-static const char *const screensaver_labels[] = {"DISATTIVATO", "30 SECONDI", "60 SECONDI", "2 MINUTI", "5 MINUTI"};
+static const unsigned screensaver_seconds[] = {0, 30, 60, 120, 300, 600};
+static const char *const screensaver_labels[] = {"DISATTIVATO", "30 SECONDI", "1 MINUTO", "2 MINUTI", "5 MINUTI", "10 MINUTI"};
 #define SCREENSAVER_CHOICES ((int)(sizeof(screensaver_seconds) / sizeof(screensaver_seconds[0])))
 static int opt_screensaver = 2;
 
@@ -830,6 +830,7 @@ static void play_psp_gameboot(int fbfd, uint16_t *fb);
 static void play_native_gameboot(int fbfd, uint16_t *fb);
 static void restore_display_after_game(void);
 static void play_native_preview(const char *path);
+static void xge_stop(void);
 
 static int copy_game_payload(int fd, const char *path, uint32_t size, int mode) {
     int out = (int)sc3(5, (long)path, 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, mode);
@@ -852,7 +853,17 @@ static int copy_game_payload(int fd, const char *path, uint32_t size, int mode) 
     return size == 0;
 }
 
+/* Music player left playing in the background (O in the player, like the
+ * PSP). The player writes the track path to MUSIC_BG_FILE when it goes to
+ * the background; SIGUSR1 brings it back. */
+#define MUSIC_BG_FILE "/tmp/psp_music_bg"
+static long music_bg_pid;
+static char music_bg_name[40];
+static void music_bg_stop(void);
+static void music_wait_player(long pid, int resumed);
+
 static void exec_and_wait(const char *exe, const char *arg1, int psp) {
+    music_bg_stop();
     int previous_orientation = is_portrait;
     is_portrait = 0;
     if (arg1) {
@@ -898,7 +909,12 @@ static void p_load_contacts(void);    /* psp_phone_ui.h */
 static void wa_bg_stop(void);         /* wa_notify.h */
 static void wa_after_app(const char *path);
 
+#include "game_library.h"
+
 static void launch_game_file(const char *path) {
+    xge_stop(); /* the game takes over sound and display */
+    music_bg_stop();
+    gl_touch_recent(path);
     int fd = (int)sc3(5, (long)path, 0, 0);
     if (fd < 0) { launch_msg = "IMPOSSIBILE APRIRE FILE"; return; }
     uint8_t hdr[72];
@@ -1177,11 +1193,13 @@ static void load_psp_files_for_selection(int cat, int item) {
         scan_dir_append_filtered("/system/share/games", 1);
         scan_dir_append_filtered("/mnt/internal/PS1", 1);
         scan_dir_append_filtered("/mnt/internal/media/0/PS1", 1);
+        gl_sort_files();
     } else if (cat == 4 && item == 1) {
         file_hint = "MICROSD: /PSP/GAME, /ISO, /PS1";
         scan_dir_append_filtered("/mnt/sdcard/ISO", 1);
         scan_dir_append_filtered("/mnt/sdcard/PSP/GAME", 1);
         scan_dir_append_filtered("/mnt/sdcard/PS1", 1);
+        gl_sort_files();
     } else if (cat == 4 && item == 2) { /* GIOCO -> SAVEDATA */
         file_hint = "SALVATAGGI PSP / RIPRESA GIOCHI PS1";
         scan_dir_append("/mnt/internal/PSP/SAVEDATA");
@@ -1593,7 +1611,8 @@ static void draw_battery(uint16_t *dst, int x, int y, int tick) {
 }
 
 /* Unified 13 Themes (6 Classic PSP Colors + 7 Iconic Themes) shared identically by PSP Phone & PSP XMB */
-#define NUM_THEMES 13
+#define NUM_THEMES 14
+#define THEME_MONTHLY 13   /* PSP "standard" theme: the colour follows the month */
 typedef struct {
     const char *name;
     uint8_t bg_r, bg_g, bg_b;
@@ -1607,7 +1626,7 @@ typedef struct {
     uint8_t acc_r, acc_g, acc_b;
 } unified_theme_t;
 
-static const unified_theme_t themes[NUM_THEMES] = {
+static unified_theme_t themes[NUM_THEMES] = {
     /* 6 Classic PSP XMB colors (now also available in PSP Phone!) */
     {"BLU CLASSICO PSP",  0x05,0x20,0x54, 0x08,0x68,0xAB, 0x0A,0x2E,0x66, 0xFF,0xFF,0xFF, 0x16,0x8A,0xCC, 0xFF,0xFF,0xFF, 0x08,0x24,0x4C, 0xDC,0xF2,0xFF, 0x38,0xC0,0xFF},
     {"ROSSO RUBINO",      0x40,0x0A,0x10, 0x94,0x14,0x22, 0x52,0x0E,0x18, 0xFF,0xFF,0xFF, 0xC6,0x2A,0x38, 0xFF,0xFF,0xFF, 0x3C,0x0A,0x12, 0xFF,0xDC,0xE0, 0xFF,0x5A,0x68},
@@ -1623,9 +1642,52 @@ static const unified_theme_t themes[NUM_THEMES] = {
     {"WINDOWS VISTA",     0x0C,0x18,0x24, 0x14,0x26,0x38, 0x10,0x22,0x34, 0xE8,0xF8,0xFF, 0x20,0xA8,0xE8, 0xFF,0xFF,0xFF, 0x10,0x22,0x34, 0xD8,0xF0,0xFF, 0x20,0xB8,0xF8},
     {"RITORNO AL FUTURO", 0x10,0x0C,0x28, 0x18,0x12,0x3A, 0x18,0x14,0x3C, 0xFF,0xE8,0xA0, 0xFF,0x80,0x18, 0xFF,0xFF,0xFF, 0x14,0x10,0x32, 0xFF,0xF0,0xD0, 0xFF,0x80,0x18},
     {"MATRIX",            0x02,0x0A,0x04, 0x04,0x14,0x08, 0x04,0x18,0x0A, 0x70,0xFF,0x90, 0x18,0xB8,0x48, 0xE8,0xFF,0xEC, 0x04,0x16,0x08, 0x70,0xFF,0x90, 0x18,0xB8,0x48},
+    /* filled in by theme_monthly_update() */
+    {"COLORE DEL MESE",   0x05,0x20,0x54, 0x08,0x68,0xAB, 0x0A,0x2E,0x66, 0xFF,0xFF,0xFF, 0x16,0x8A,0xCC, 0xFF,0xFF,0xFF, 0x08,0x24,0x4C, 0xDC,0xF2,0xFF, 0x38,0xC0,0xFF},
 };
 
+/* The PSP's original theme changes colour every month. Base colour of each
+ * month, January first; the theme's shades are derived from it. */
+static const uint8_t month_base[12][3] = {
+    {0x9A,0xA4,0xB0}, /* gennaio: argento */
+    {0xD8,0xB0,0x30}, /* febbraio: oro */
+    {0x7C,0xC0,0x3C}, /* marzo: verde chiaro */
+    {0xE8,0x7C,0xB0}, /* aprile: rosa */
+    {0x2C,0xA0,0x48}, /* maggio: verde */
+    {0x9C,0x6C,0xD8}, /* giugno: lilla */
+    {0x24,0xB0,0xB0}, /* luglio: turchese */
+    {0x3C,0x8C,0xE8}, /* agosto: azzurro */
+    {0x5A,0x48,0xC8}, /* settembre: viola blu */
+    {0xE0,0x8C,0x28}, /* ottobre: arancio */
+    {0x9C,0x68,0x3C}, /* novembre: marrone */
+    {0xC8,0x28,0x34}, /* dicembre: rosso */
+};
+static int theme_month_applied = -1;
+
+static uint8_t theme_mix(int c, int pct, int toward) { return (uint8_t)(c + (toward - c) * pct / 100); }
+
+/* Recomputes the monthly theme; returns 1 when the colours changed. */
+static int theme_monthly_update(int month /* 1..12 */) {
+    if (month < 1 || month > 12) month = 1;
+    if (month == theme_month_applied) return 0;
+    theme_month_applied = month;
+    const uint8_t *b = month_base[month - 1];
+    unified_theme_t *t = &themes[THEME_MONTHLY];
+    uint8_t *f[9][3] = {
+        {&t->bg_r,&t->bg_g,&t->bg_b}, {&t->desk_r,&t->desk_g,&t->desk_b}, {&t->title_r,&t->title_g,&t->title_b},
+        {&t->t_fg_r,&t->t_fg_g,&t->t_fg_b}, {&t->hi_r,&t->hi_g,&t->hi_b}, {&t->hi_fg_r,&t->hi_fg_g,&t->hi_fg_b},
+        {&t->soft_r,&t->soft_g,&t->soft_b}, {&t->txt_r,&t->txt_g,&t->txt_b}, {&t->acc_r,&t->acc_g,&t->acc_b}};
+    /* dark top, the colour lower down, white text: like the PSP waves */
+    static const int to_black[9] = { 72, 30, 62, 0, 10, 0, 74, 0, 0 };
+    static const int to_white[9] = { 0, 0, 0, 100, 0, 100, 0, 85, 35 };
+    for (int i = 0; i < 9; i++)
+        for (int c = 0; c < 3; c++)
+            *f[i][c] = to_white[i] ? theme_mix(b[c], to_white[i], 255) : theme_mix(b[c], to_black[i], 0);
+    return 1;
+}
+
 static void build_land_bg(void) {
+    if (cur_theme == THEME_MONTHLY) theme_monthly_update(clk_mon);
     const unified_theme_t *th = &themes[cur_theme];
     int r3 = (th->desk_r * 3 + th->acc_r) / 4;
     int g3 = (th->desk_g * 3 + th->acc_g) / 4;
@@ -1892,6 +1954,7 @@ static void draw_firmware_update_overlay(int fd, uint16_t *fb) {
 #include "vsh_menu.h"
 #include "psp_game_meta.h"
 #include "psp_gameboot.h"
+#include "xmb_game_extras.h"
 #include "ringer.h"
 
 static void delete_game_pair(const char *path) {
@@ -1938,26 +2001,371 @@ static int copy_with_progress(const char *src, const char *dst) {
     return ok;
 }
 
+/* ---- GIOCO > UTILITA DATI SALVATI: TRIANGLE menu of a PSP save ---------- */
+static int sv_is_psp_save(const char *path) {
+    for (int i = 0; path[i]; i++) {
+        const char *k = "/PSP/SAVEDATA/";
+        int j = 0;
+        while (k[j] && path[i + j] == k[j]) j++;
+        if (!k[j]) return 1;
+    }
+    return 0;
+}
+
+static long sv_read_file(const char *dir, const char *name, uint8_t *buf, unsigned cap) {
+    char path[192];
+    str_cat_path(path, sizeof(path), dir, name);
+    int fd = (int)sc3(5, (long)path, 0, 0);
+    if (fd < 0) return 0;
+    long n = 0;
+    for (long r; (unsigned)n < cap && (r = sc3(3, fd, (long)(buf + n), cap - (unsigned)n)) > 0;) n += r;
+    sc1(6, fd);
+    return n;
+}
+
+/* Size in bytes and newest modification time (UTC) of the files of a save. */
+static void sv_dir_stats(const char *dir, uint64_t *bytes, uint32_t *mtime) {
+    *bytes = 0; *mtime = 0;
+    int dfd = (int)sc3(5, (long)dir, ARM_O_DIRECTORY, 0);
+    if (dfd < 0) return;
+    uint8_t buf[1024];
+    for (long n; (n = sc3(217, dfd, (long)buf, sizeof(buf))) > 0;) {
+        for (long pos = 0; pos < n;) {
+            struct linux_dirent64_u *de = (struct linux_dirent64_u *)(buf + pos);
+            pos += de->d_reclen;
+            if (de->d_name[0] == '.') continue;
+            char path[192];
+            str_cat_path(path, sizeof(path), dir, de->d_name);
+            uint8_t st[104];
+            if (sc2(195 /* stat64 */, (long)path, (long)st) != 0) continue;
+            uint64_t size; uint32_t mt;
+            for (int i = 0; i < 8; i++) ((uint8_t *)&size)[i] = st[48 + i];
+            for (int i = 0; i < 4; i++) ((uint8_t *)&mt)[i] = st[80 + i];
+            *bytes += size;
+            if (mt > *mtime) *mtime = mt;
+        }
+    }
+    sc1(6, dfd);
+}
+
+/* A save folder holds only files: copy them one by one. */
+static int sv_copy_dir(const char *src, const char *dst) {
+    sc3(39, (long)dst, 0777, 0);
+    int dfd = (int)sc3(5, (long)src, ARM_O_DIRECTORY, 0);
+    if (dfd < 0) return 0;
+    static uint8_t data[16384];
+    uint8_t buf[1024];
+    int ok = 1;
+    for (long n; ok && (n = sc3(217, dfd, (long)buf, sizeof(buf))) > 0;) {
+        for (long pos = 0; ok && pos < n;) {
+            struct linux_dirent64_u *de = (struct linux_dirent64_u *)(buf + pos);
+            pos += de->d_reclen;
+            if (de->d_name[0] == '.' || de->d_type == 4) continue;
+            char a[192], b[192];
+            str_cat_path(a, sizeof(a), src, de->d_name);
+            str_cat_path(b, sizeof(b), dst, de->d_name);
+            int in = (int)sc3(5, (long)a, 0, 0), out = in >= 0 ? (int)sc3(5, (long)b, 01101, 0666) : -1;
+            if (in < 0 || out < 0) ok = 0;
+            while (ok) {
+                long r = sc3(3, in, (long)data, sizeof(data));
+                if (r <= 0) { ok = r == 0; break; }
+                for (long off = 0; off < r;) {
+                    long w = sc3(4, out, (long)(data + off), r - off);
+                    if (w <= 0) { ok = 0; break; }
+                    off += w;
+                }
+            }
+            if (in >= 0) sc1(6, in);
+            if (out >= 0) sc1(6, out);
+            wdt_disarm_and_kick();
+        }
+    }
+    sc1(6, dfd);
+    sc1(36, 0);
+    return ok;
+}
+
+static void sv_delete_dir(const char *dir) {
+    int dfd = (int)sc3(5, (long)dir, ARM_O_DIRECTORY, 0);
+    if (dfd >= 0) {
+        uint8_t buf[1024];
+        for (long n; (n = sc3(217, dfd, (long)buf, sizeof(buf))) > 0;)
+            for (long pos = 0; pos < n;) {
+                struct linux_dirent64_u *de = (struct linux_dirent64_u *)(buf + pos);
+                pos += de->d_reclen;
+                if (de->d_name[0] == '.') continue;
+                char path[192];
+                str_cat_path(path, sizeof(path), dir, de->d_name);
+                sc1(10, (long)path);
+            }
+        sc1(6, dfd);
+    }
+    sc1(40, (long)dir);
+    sc1(36, 0);
+}
+
+static void sv_wait_close(void) {
+    int prev = gs_pressed(167) || gs_pressed(92);
+    for (;;) {
+        int v = gs_pressed(167) || gs_pressed(92);
+        if (v && !prev) break;
+        prev = v;
+        wdt_disarm_and_kick(); mt6592_audio_pump(); sleep_ms(12);
+    }
+}
+
+static void save_info_panel(int fd, uint16_t *fb, const char *dir) {
+    static uint8_t sfo[8192];
+    long n = sv_read_file(dir, "PARAM.SFO", sfo, sizeof(sfo));
+    char game[64], title[64], detail[128], id[24];
+    if (!pgm_sfo_get(sfo, (unsigned)n, "TITLE", game, sizeof(game))) { int k = 0; while (file_list[sub_sel][k] && k < 35) { game[k] = file_list[sub_sel][k]; k++; } game[k] = 0; }
+    if (!pgm_sfo_get(sfo, (unsigned)n, "SAVEDATA_TITLE", title, sizeof(title))) { title[0] = '-'; title[1] = '-'; title[2] = 0; }
+    if (!pgm_sfo_get(sfo, (unsigned)n, "SAVEDATA_DETAIL", detail, sizeof(detail))) detail[0] = 0;
+    if (!pgm_sfo_get(sfo, (unsigned)n, "SAVEDATA_DIRECTORY", id, sizeof(id))) { int k = 0; while (file_list[sub_sel][k] && k < 23) { id[k] = file_list[sub_sel][k]; k++; } id[k] = 0; }
+    /* the save's own ICON0.PNG; the list reloads the game's icon afterwards */
+    pgm_load_game_meta((const char *)0);
+    long in = sv_read_file(dir, "ICON0.PNG", pgm_raw_buf, PGM_RAW_CAP);
+    if (in > 0) pgm_has_icon = pgm_decode_png_rgb565(pgm_raw_buf, (unsigned)in, pgm_icon_px, PGM_ICON_MAX_W, PGM_ICON_MAX_H, &pgm_icon_w, &pgm_icon_h);
+    uint64_t bytes; uint32_t mtime;
+    sv_dir_stats(dir, &bytes, &mtime);
+    char size_s[24], date_s[24], *o = size_s, *e = size_s + sizeof(size_s) - 1;
+    if (bytes >= 1048576u) { o = chg_put_int(o, e, (int)(bytes >> 20)); o = chg_put(o, e, " MB"); }
+    else { o = chg_put_int(o, e, (int)((bytes + 1023) >> 10)); o = chg_put(o, e, " KB"); }
+    *o = 0;
+    o = date_s; e = date_s + sizeof(date_s) - 1;
+    if (mtime > 1000000000u) {
+        int Y, M, D, h, m, sec;
+        ntp_epoch_to_ymdhms(mtime, &Y, &M, &D, &h, &m, &sec);
+        ntp_epoch_to_ymdhms(mtime + (M > 3 && M < 11 ? 7200u : 3600u), &Y, &M, &D, &h, &m, &sec); /* ora italiana */
+        o = chg_put_int(o, e, D); o = chg_put(o, e, "/"); o = chg_put_int(o, e, M); o = chg_put(o, e, "/");
+        o = chg_put_int(o, e, Y); o = chg_put(o, e, "  "); if (h < 10) o = chg_put(o, e, "0");
+        o = chg_put_int(o, e, h); o = chg_put(o, e, ":"); if (m < 10) o = chg_put(o, e, "0"); o = chg_put_int(o, e, m);
+    } else o = chg_put(o, e, "--");
+    *o = 0;
+    int sd = dir[0] == '/' && dir[1] == 'm' && dir[5] == 's' && dir[6] == 'd';
+    const char *labels[] = { "GIOCO", "SALVATAGGIO", "CARTELLA", "DIMENSIONE", "DATA", "MEMORIA" };
+    const char *vals[] = { game, title, id, size_s, date_s, sd ? "SCHEDA MICROSD" : "MEMORIA INTERNA" };
+    fill_rect(frame_buf, 0, 0, LW, LH, 0, 0, 0, 160);
+    int x = LW / 2 - 330, y = LH / 2 - 230;
+    fill_rect(frame_buf, x, y, 660, 460, 14, 30, 58, 250);
+    draw_border(frame_buf, x, y, 660, 460, 3, 120, 210, 255, 255);
+    draw_text(frame_buf, x + 24, y + 18, "INFORMAZIONI SALVATAGGIO", 3, 255, 255, 255, 255);
+    if (pgm_has_icon) { fill_rect(frame_buf, x + 470, y + 60, 150, 86, 255, 255, 255, 200); pgm_draw_icon(frame_buf, x + 473, y + 63, 144, 80); }
+    for (int i = 0; i < 6; i++) {
+        int yy = y + 160 + i * 36;
+        draw_text(frame_buf, x + 28, yy, labels[i], 2, 150, 200, 240, 255);
+        draw_text(frame_buf, x + 230, yy, vals[i], 2, 255, 255, 255, 255);
+    }
+    if (detail[0]) {   /* SAVEDATA_DETAIL: two lines of up to 40 characters */
+        char line[41];
+        for (int l = 0; l < 2 && detail[l * 40]; l++) {
+            int k = 0; while (k < 40 && detail[l * 40 + k]) { line[k] = detail[l * 40 + k]; k++; } line[k] = 0;
+            draw_text(frame_buf, x + 28, y + 384 + l * 22, line, 2, 200, 220, 240, 230);
+        }
+    } else draw_text(frame_buf, x + 28, y + 400, "O / X: CHIUDI", 2, 185, 232, 255, 230);
+    blit_fb(fd, fb);
+    sv_wait_close();
+    pgm_load_game_meta((const char *)0);
+}
+
+static void save_context_menu(int fd, uint16_t *fb) {
+    const char *dir = file_paths[sub_sel];
+    int sd = dir[0] == '/' && dir[1] == 'm' && dir[5] == 's' && dir[6] == 'd';
+    const char *labels[] = { "INFORMAZIONI", sd ? "COPIA IN MEMORIA INTERNA" : "COPIA SU MICROSD", "ELIMINA", "ANNULLA" };
+    enum { S_INFO, S_COPY, S_DELETE, S_CANCEL, S_COUNT };
+    int selected = 0, old[6] = {0};
+    const int pins[] = {114, 82, 83, 81, 167, 92};
+    for (int i = 0; i < 6; i++) old[i] = gs_pressed(pins[i]);
+    for (;;) {
+        fill_rect(frame_buf, 0, 0, LW, LH, 0, 0, 0, 145);
+        int x = LW / 2 - 260, y = LH / 2 - 130;
+        fill_rect(frame_buf, x, y, 520, 260, 14, 30, 58, 250); draw_border(frame_buf, x, y, 520, 260, 3, 120, 210, 255, 255);
+        draw_text(frame_buf, x + 24, y + 18, "OPZIONI SALVATAGGIO", 3, 255, 255, 255, 255);
+        for (int i = 0; i < S_COUNT; i++) {
+            int yy = y + 70 + i * 42;
+            if (i == selected) fill_rect(frame_buf, x + 12, yy - 3, 496, 36, 40, 120, 210, 240);
+            draw_text(frame_buf, x + 28, yy + 4, labels[i], 2, 255, 255, 255, 255);
+        }
+        blit_fb(fd, fb);
+        int hit = -1;
+        while (hit < 0) { for (int i = 0; i < 6; i++) { int v = gs_pressed(pins[i]); if (v && !old[i]) hit = pins[i]; old[i] = v; } wdt_disarm_and_kick(); mt6592_audio_pump(); sleep_ms(12); }
+        if (hit == 114) selected = (selected + S_COUNT - 1) % S_COUNT;
+        else if (hit == 82) selected = (selected + 1) % S_COUNT;
+        else if (hit == 92) return;
+        else if (hit == 167) {
+            if (selected == S_CANCEL) return;
+            if (selected == S_INFO) { save_info_panel(fd, fb, dir); for (int i = 0; i < 6; i++) old[i] = gs_pressed(pins[i]); continue; }
+            if (selected == S_DELETE) {
+                if (gs_dialog(fd, fb, (const uint16_t *)0, "ELIMINARE QUESTO SALVATAGGIO?", file_list[sub_sel], "SI, ELIMINA", "ANNULLA", 1) == 0) {
+                    sv_delete_dir(dir);
+                    load_psp_files_for_selection(cur_cat, cur_item);
+                    if (sub_sel >= file_count) sub_sel = file_count ? file_count - 1 : 0;
+                }
+                return;
+            }
+            /* copy to the other memory, same folder name */
+            const char *name = dir;
+            for (int i = 0; dir[i]; i++) if (dir[i] == '/' && dir[i + 1]) name = dir + i + 1;
+            const char *root = sd ? "/mnt/internal/PSP/SAVEDATA" : "/mnt/sdcard/PSP/SAVEDATA";
+            if (!sd && sc3(33, (long)"/mnt/sdcard/PSP", 0, 0) != 0 && sc3(33, (long)"/mnt/sdcard", 0, 0) != 0) {
+                gs_dialog(fd, fb, (const uint16_t *)0, "SCHEDA MICROSD NON PRESENTE", file_list[sub_sel], "OK", "INDIETRO", 0);
+                return;
+            }
+            char dst[160];
+            str_cat_path(dst, sizeof(dst), root, name);
+            if (sc3(33, (long)dst, 0, 0) == 0 &&
+                gs_dialog(fd, fb, (const uint16_t *)0, "SALVATAGGIO GIA PRESENTE", "SOVRASCRIVERE LA COPIA?", "SOVRASCRIVI", "ANNULLA", 1) != 0)
+                return;
+            sc3(39, (long)(sd ? "/mnt/internal/PSP" : "/mnt/sdcard/PSP"), 0777, 0);
+            sc3(39, (long)root, 0777, 0);
+            fill_rect(frame_buf, LW / 2 - 220, LH / 2 - 40, 440, 80, 14, 30, 58, 250);
+            draw_text(frame_buf, LW / 2 - 190, LH / 2 - 12, "COPIA IN CORSO...", 3, 255, 255, 255, 255);
+            blit_fb(fd, fb);
+            int ok = sv_copy_dir(dir, dst);
+            gs_dialog(fd, fb, (const uint16_t *)0, ok ? "SALVATAGGIO COPIATO" : "COPIA NON RIUSCITA", file_list[sub_sel], "OK", "INDIETRO", 0);
+            load_psp_files_for_selection(cur_cat, cur_item);
+            if (sub_sel >= file_count) sub_sel = file_count ? file_count - 1 : 0;
+            return;
+        }
+    }
+}
+
+/* PS1 entries of the save list stand for a game with a suspended session. */
+static void ps1_resume_menu(int fd, uint16_t *fb);
+
+/* TRIANGLE on a game: PSP-style "Informazioni" panel. */
+static void game_info_panel(int fd, uint16_t *fb) {
+    const char *path = file_paths[sub_sel];
+    pgm_load_game_meta((const char *)0);
+    pgm_load_game_meta(path);
+    char size_s[24] = "--", *o = size_s, *e = size_s + sizeof(size_s) - 1;
+    int f = (int)sc3(5, (long)path, 0, 0);
+    if (f >= 0) {
+        uint64_t end = 0;
+        if (sc5(140, f, 0, 0, (long)&end, 2 /* SEEK_END */) >= 0) {
+            unsigned mb = (unsigned)(end >> 20);
+            o = chg_put_int(o, e, (int)mb);
+            o = chg_put(o, e, mb ? " MB" : " MB (MENO DI 1)");
+            *o = 0;
+        }
+        sc1(6, f);
+    }
+    const char *fmt = p_strend_ci(path, ".iso") ? (ps1_disc_extension(path) ? "PS1" : "ISO (UMD)")
+                    : p_strend_ci(path, ".cso") ? "CSO (UMD COMPRESSO)"
+                    : p_strend_ci(path, ".pbp") ? "EBOOT.PBP"
+                    : p_strend_ci(path, ".pbpx") ? "HOMEBREW NATIVO"
+                    : ps1_disc_extension(path) ? "PLAYSTATION 1" : "ALTRO";
+    int sd = path[0] == '/' && path[1] == 'm' && path[5] == 's' && path[6] == 'd';
+    int psp = p_strend_ci(path, ".iso") || p_strend_ci(path, ".cso") || p_strend_ci(path, ".pbp");
+    int music = psp && pgm_extract_asset(path, "SND0.AT3", (const char *)0);
+    int anim = psp && pgm_extract_asset(path, "ICON1.PMF", (const char *)0);
+    int rank = gl_recent_rank(path);
+    char rank_s[24] = "MAI";
+    if (rank < GL_RECENT_MAX) { o = rank_s; e = rank_s + sizeof(rank_s) - 1; o = chg_put(o, e, "N. "); o = chg_put_int(o, e, rank + 1); o = chg_put(o, e, " DEI RECENTI"); *o = 0; }
+    const char *labels[] = { "TITOLO", "ID DISCO", "FORMATO", "DIMENSIONE", "MEMORIA", "MUSICA", "ICONA ANIMATA", "ULTIMO AVVIO" };
+    const char *vals[] = { pgm_title[0] ? pgm_title : file_list[sub_sel], pgm_disc_id[0] ? pgm_disc_id : "--",
+                           fmt, size_s, sd ? "SCHEDA MICROSD" : "MEMORIA INTERNA",
+                           music ? "SI" : "NO", anim ? "SI" : "NO", rank_s };
+    fill_rect(frame_buf, 0, 0, LW, LH, 0, 0, 0, 160);
+    int x = LW / 2 - 330, y = LH / 2 - 230;
+    fill_rect(frame_buf, x, y, 660, 460, 14, 30, 58, 250);
+    draw_border(frame_buf, x, y, 660, 460, 3, 120, 210, 255, 255);
+    draw_text(frame_buf, x + 24, y + 18, "INFORMAZIONI", 3, 255, 255, 255, 255);
+    if (pgm_has_icon) {
+        fill_rect(frame_buf, x + 470, y + 14, 150, 86, 255, 255, 255, 200);
+        pgm_draw_icon(frame_buf, x + 473, y + 17, 144, 80);
+    }
+    for (int i = 0; i < 8; i++) {
+        int yy = y + 110 + i * 40;
+        draw_text(frame_buf, x + 28, yy, labels[i], 2, 150, 200, 240, 255);
+        draw_text(frame_buf, x + 230, yy, vals[i], 2, 255, 255, 255, 255);
+    }
+    draw_text(frame_buf, x + 28, y + 420, "O / X: CHIUDI", 2, 185, 232, 255, 230);
+    blit_fb(fd, fb);
+    int prev = gs_pressed(167) || gs_pressed(92);
+    for (;;) {
+        int v = gs_pressed(167) || gs_pressed(92);
+        if (v && !prev) break;
+        prev = v;
+        wdt_disarm_and_kick(); mt6592_audio_pump(); sleep_ms(12);
+    }
+}
+
+static void ps1_resume_menu(int fd, uint16_t *fb) {
+    static const char *const labels[] = { "RIPRENDI GIOCO", "INFORMAZIONI", "ANNULLA" };
+    int selected = 0, old[6] = {0};
+    const int pins[] = {114, 82, 83, 81, 167, 92};
+    for (int i = 0; i < 6; i++) old[i] = gs_pressed(pins[i]);
+    for (;;) {
+        fill_rect(frame_buf, 0, 0, LW, LH, 0, 0, 0, 145);
+        int x = LW / 2 - 240, y = LH / 2 - 110;
+        fill_rect(frame_buf, x, y, 480, 220, 14, 30, 58, 250); draw_border(frame_buf, x, y, 480, 220, 3, 120, 210, 255, 255);
+        draw_text(frame_buf, x + 24, y + 18, "OPZIONI PS1", 3, 255, 255, 255, 255);
+        for (int i = 0; i < 3; i++) {
+            int yy = y + 70 + i * 42;
+            if (i == selected) fill_rect(frame_buf, x + 12, yy - 3, 456, 36, 40, 120, 210, 240);
+            draw_text(frame_buf, x + 28, yy + 4, labels[i], 2, 255, 255, 255, 255);
+        }
+        blit_fb(fd, fb);
+        int hit = -1;
+        while (hit < 0) { for (int i = 0; i < 6; i++) { int v = gs_pressed(pins[i]); if (v && !old[i]) hit = pins[i]; old[i] = v; } wdt_disarm_and_kick(); mt6592_audio_pump(); sleep_ms(12); }
+        if (hit == 114) selected = (selected + 2) % 3;
+        else if (hit == 82) selected = (selected + 1) % 3;
+        else if (hit == 92) return;
+        else if (hit == 167) {
+            if (selected == 0) { launch_game_file(file_paths[sub_sel]); return; }
+            if (selected == 1) { game_info_panel(fd, fb); for (int i = 0; i < 6; i++) old[i] = gs_pressed(pins[i]); continue; }
+            return;
+        }
+    }
+}
+
 static void game_context_menu(int fd, uint16_t *fb) {
-    static const char *const labels[] = {"AVVIA", "COPIA SU MICROSD", "SPOSTA SU MICROSD", "COPIA IN MEMORIA INTERNA", "SPOSTA IN MEMORIA INTERNA", "ELIMINA", "ANNULLA"};
+    /* rows: start, info, order, network, the copy/move/delete actions, cancel */
+    enum { R_START, R_INFO, R_SORT, R_NET, R_COPY_SD, R_MOVE_SD, R_COPY_INT, R_MOVE_INT, R_DELETE, R_CANCEL, R_COUNT };
+    static const char *const fixed[R_COUNT] = {"AVVIA", "INFORMAZIONI", "ORDINA: ", "GIOCO IN RETE: ",
+        "COPIA SU MICROSD", "SPOSTA SU MICROSD", "COPIA IN MEMORIA INTERNA", "SPOSTA IN MEMORIA INTERNA", "ELIMINA", "ANNULLA"};
+    /* the original action numbers used below */
+    static const int act_of[R_COUNT] = { 0, -1, -2, -3, 1, 2, 3, 4, 5, 6 };
+    gl_load();
     int selected=0, old[6]={0};
     const int pins[]={114,82,83,81,167,92};
     for (int i=0;i<6;i++) old[i]=gs_pressed(pins[i]);
     for (;;) {
         fill_rect(frame_buf,0,0,LW,LH,0,0,0,145);
-        int x=LW/2-250, y=LH/2-190;
-        fill_rect(frame_buf,x,y,500,380,14,30,58,250); draw_border(frame_buf,x,y,500,380,3,120,210,255,255);
+        int x=LW/2-300, y=LH/2-250;
+        fill_rect(frame_buf,x,y,600,500,14,30,58,250); draw_border(frame_buf,x,y,600,500,3,120,210,255,255);
         draw_text(frame_buf,x+24,y+18,"OPZIONI GIOCO",3,255,255,255,255);
-        for(int i=0;i<7;i++){ int yy=y+70+i*40; if(i==selected) fill_rect(frame_buf,x+12,yy-3,476,34,40,120,210,240); draw_text(frame_buf,x+28,yy+3,labels[i],2,255,255,255,255); }
+        for(int i=0;i<R_COUNT;i++){
+            int yy=y+66+i*42;
+            char row[64], *o=row, *e=row+sizeof(row)-1;
+            o=chg_put(o,e,fixed[i]);
+            if(i==R_SORT) o=chg_put(o,e,gl_sort_names[gl_sort_mode]);
+            if(i==R_NET) o=chg_put(o,e,gl_net_names[gl_net_mode]);
+            *o=0;
+            if(i==selected) fill_rect(frame_buf,x+12,yy-3,576,36,40,120,210,240);
+            draw_text(frame_buf,x+28,yy+4,row,2,255,255,255,255);
+        }
         blit_fb(fd,fb);
         int hit=-1;
-        while(hit<0){ for(int i=0;i<6;i++){int v=gs_pressed(pins[i]); if(v&&!old[i]) hit=pins[i]; old[i]=v;} wdt_disarm_and_kick(); sleep_ms(12); }
-        if(hit==114) selected=(selected+6)%7; else if(hit==82) selected=(selected+1)%7;
+        while(hit<0){ for(int i=0;i<6;i++){int v=gs_pressed(pins[i]); if(v&&!old[i]) hit=pins[i]; old[i]=v;} wdt_disarm_and_kick(); mt6592_audio_pump(); sleep_ms(12); }
+        if(hit==114) selected=(selected+R_COUNT-1)%R_COUNT; else if(hit==82) selected=(selected+1)%R_COUNT;
         else if(hit==92) return;
         else if(hit==167){
-            if(selected==0){ launch_game_file(file_paths[sub_sel]); return; }
-            if(selected==6) return;
-            if(selected==5){ if(gs_dialog(fd,fb,(const uint16_t*)0,"ELIMINARE QUESTO GIOCO?",file_list[sub_sel],"SI, ELIMINA","ANNULLA",1)==0){delete_game_pair(file_paths[sub_sel]); sc1(36,0); load_psp_files_for_selection(cur_cat,cur_item); if(sub_sel>=file_count)sub_sel=file_count?file_count-1:0;} return; }
+            int act=act_of[selected];
+            if(act==-1){ game_info_panel(fd,fb); for(int i=0;i<6;i++) old[i]=gs_pressed(pins[i]); continue; }
+            if(act==-2){
+                gl_sort_mode=(gl_sort_mode+1)%GL_SORT_MODES; gl_save_prefs();
+                char keep[128]; int k=0; while(file_paths[sub_sel][k]&&k<127){keep[k]=file_paths[sub_sel][k];k++;} keep[k]=0;
+                gl_sort_files();
+                for(int i=0;i<file_count;i++) if(p_str_eq(file_paths[i],keep)) sub_sel=i;
+                continue;
+            }
+            if(act==-3){ gl_net_mode=(gl_net_mode+1)%GL_NET_MODES; gl_save_prefs(); continue; }
+            if(act==0){ launch_game_file(file_paths[sub_sel]); return; }
+            if(act==6) return;
+            if(act==5){ if(gs_dialog(fd,fb,(const uint16_t*)0,"ELIMINARE QUESTO GIOCO?",file_list[sub_sel],"SI, ELIMINA","ANNULLA",1)==0){delete_game_pair(file_paths[sub_sel]); sc1(36,0); load_psp_files_for_selection(cur_cat,cur_item); if(sub_sel>=file_count)sub_sel=file_count?file_count-1:0;} return; }
+            selected=act;
             const char *source=file_paths[sub_sel];
             int to_sd=(selected==1||selected==2);
             int source_sd = source[0]=='/' && source[1]=='m' && source[2]=='n' && source[3]=='t' && source[4]=='/' &&
@@ -1988,6 +2396,7 @@ static void game_context_menu(int fd, uint16_t *fb) {
 
 
 static void play_native_preview(const char *path) {
+    xge_stop();
     /* The package at this path may have been replaced while browsing. */
     pgm_load_game_meta((const char *)0);
     pgm_load_game_meta(path);
@@ -2175,7 +2584,7 @@ static void render_submenu_panel(void) {
             p_bat_pct ? "MOSTRA %: ON" : "MOSTRA %: OFF",
             "CALCOLO: MODELLO ANDROID",
             opt_key_unlock ? "SBLOCCO CON TASTI: SI" : "SBLOCCO CON TASTI: NO",
-            "SALVASCHERMO"
+            "SPEGNI SCHERMO"
         };
         for (int i = 0; i < 6; i++) {
             int y = py + 82 + i * 43;
@@ -2310,7 +2719,7 @@ static void render_submenu_panel(void) {
                     /* PSP EBOOT-style game preview: ICON0 (216x120) + title */
                     int ix = px + 28, iy = py + 106, iw = 216, ih = 120;
                     fill_rect(frame_buf, ix - 3, iy - 3, iw + 6, ih + 6, 255, 255, 255, 195);
-                    pgm_draw_icon(frame_buf, ix, iy, iw, ih);
+                    if (!xge_draw_icon(frame_buf, ix, iy, iw, ih)) pgm_draw_icon(frame_buf, ix, iy, iw, ih);
                     const char *gtitle = pgm_title[0] ? pgm_title : file_list[sub_sel];
                     draw_text(frame_buf, ix + iw + 18, iy + 14, gtitle, 2, 255, 255, 255, 255);
                     draw_text(frame_buf, ix + iw + 18, iy + 84, "PREMI X PER AVVIARE", 2, 255, 235, 150, 240);
@@ -2326,7 +2735,9 @@ static void render_submenu_panel(void) {
             }
         }
         if (launch_msg[0]) draw_text(frame_buf, px + 28, py + ph - 72, launch_msg, 2, 255, 220, 120, 255);
-        draw_text(frame_buf, px + 28, py + ph - 40, "X:APRI   SEL:ELIMINA   O:INDIETRO", 2, 185, 232, 255, 220);
+        draw_text(frame_buf, px + 28, py + ph - 40, cur_cat == 4 && cur_item <= 1 ? "X:AVVIA   TRIANGOLO:OPZIONI   O:INDIETRO"
+                                                       : cur_cat == 4 && cur_item == 2 ? "X:INFORMAZIONI   TRIANGOLO:OPZIONI   O:INDIETRO"
+                                                                         : "X:APRI   SEL:ELIMINA   O:INDIETRO", 2, 185, 232, 255, 220);
     } else {
         draw_text(frame_buf, px + 28, py + 100, cats[cur_cat].sub[cur_item], 2, 230, 248, 255, 255);
         if (cur_cat == 0 && (cur_item == 7 || cur_item == 8)) {
@@ -2435,6 +2846,13 @@ static void render_xmb_landscape(int fd, uint16_t *fb, int tick) {
     draw_wifi_status_icon(frame_buf, LW - 450, 30);
     draw_bt_status_icon(frame_buf, LW - 504, 30);
     draw_gps_status_icon(frame_buf, LW - 562, 30, tick);
+    if (music_bg_pid > 0 && music_bg_name[0]) {
+        char t[26] = "> ";
+        int k = 2;
+        for (int i = 0; music_bg_name[i] && k < 24; i++) t[k++] = music_bg_name[i];
+        t[k] = 0;
+        draw_text(frame_buf, LW - 920, 36, t, 2, th->acc_r, th->acc_g, th->acc_b, 235);
+    }
 
     int anchor_x = sub_open ? 230 : 390;
     int step_x = 168;
@@ -2502,7 +2920,83 @@ static int media_call_poll(long pid, int *status) {
     return 1;
 }
 
+/* Reads the track name the background player announced; 0 if none. */
+static int music_bg_marker(void) {
+    char b[192];
+    int fd = (int)sc3(5, (long)MUSIC_BG_FILE, 0, 0);
+    if (fd < 0) return 0;
+    long n = sc3(3, fd, (long)b, sizeof(b) - 1);
+    sc1(6, fd);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    const char *base = b;
+    int end = 0;
+    for (int i = 0; b[i] && b[i] != '\n'; i++) { if (b[i] == '/') base = b + i + 1; end = i + 1; }
+    b[end] = 0;
+    int dot = -1;
+    for (int i = 0; base[i]; i++) if (base[i] == '.') dot = i;  /* drop the extension */
+    int k = 0;
+    while (base[k] && k != dot && k < (int)sizeof(music_bg_name) - 1) {
+        char c = base[k];
+        if (c >= 'a' && c <= 'z') c -= 32;
+        music_bg_name[k++] = c;
+    }
+    music_bg_name[k] = 0;
+    return 1;
+}
+
+static void music_bg_stop(void) {
+    if (music_bg_pid > 0) {
+        int st = 0;
+        sc3(37, music_bg_pid, 18 /* SIGCONT */, 0);
+        sc3(37, music_bg_pid, 15 /* SIGTERM */, 0);
+        unsigned t0 = now_ms();
+        while (sc4(114, music_bg_pid, (long)&st, 1, 0) != music_bg_pid) {
+            if (now_ms() - t0 > 1000) { sc3(37, music_bg_pid, 9, 0); sc4(114, music_bg_pid, (long)&st, 0, 0); break; }
+            sleep_ms(10);
+        }
+    }
+    music_bg_pid = 0;
+    music_bg_name[0] = 0;
+    sc1(10, (long)MUSIC_BG_FILE);
+}
+
+/* Main loop: notice the end of the playlist, follow track changes, and stop
+ * for an incoming call like the foreground player does. */
+static void music_bg_poll(unsigned now) {
+    static unsigned next;
+    if (music_bg_pid <= 0 || (int)(now - next) < 0) return;
+    next = now + 500u;
+    int st = 0;
+    if (sc4(114, music_bg_pid, (long)&st, 1, 0) == music_bg_pid) {
+        music_bg_pid = 0;
+        music_bg_name[0] = 0;
+        sc1(10, (long)MUSIC_BG_FILE);
+        return;
+    }
+    if (md_ringing) { music_bg_stop(); return; }
+    music_bg_marker();
+}
+
+/* Waits on the music player in the foreground. Returns when it exits, or
+ * when it goes to the background (then it keeps playing). */
+static void music_wait_player(long pid, int resumed) {
+    unsigned t0 = now_ms();
+    int st = 0;
+    for (;;) {
+        if (sc4(114, pid, (long)&st, 1, 0) == pid) { music_bg_pid = 0; music_bg_name[0] = 0; break; }
+        wdt_disarm_and_kick();
+        if (media_call_poll(pid, &st)) { music_bg_pid = 0; music_bg_name[0] = 0; break; }
+        /* the marker of the previous background run may linger a moment */
+        if ((!resumed || now_ms() - t0 > 300) && music_bg_marker()) { music_bg_pid = pid; break; }
+        sleep_ms(30);
+    }
+    if (!music_bg_pid) sc1(10, (long)MUSIC_BG_FILE);
+    init_gpio_baseline();
+}
+
 static void launch_video_file(const char *path) {
+    music_bg_stop();
     pcm_close();
     mt6592_set_cpu_clk(opt_cpu_game);
     long pid = sc1(2, 0);
@@ -2667,8 +3161,29 @@ static void handle_submenu_confirm(void) {
         }
         init_gpio_baseline();
     } else if (cur_cat == 2 && file_count > 0 && sub_sel < file_count) {
+        /* The track already playing in the background: bring the player back. */
+        if (music_bg_pid > 0) {
+            const char *b = file_paths[sub_sel];
+            for (int i = 0; file_paths[sub_sel][i]; i++) if (file_paths[sub_sel][i] == '/') b = file_paths[sub_sel] + i + 1;
+            char up[40]; int k = 0;
+            while (b[k] && k < (int)sizeof(up) - 1) { char c = b[k]; if (c >= 'a' && c <= 'z') c -= 32; up[k++] = c; }
+            up[k] = 0;
+            int same = music_bg_name[0] != 0;
+            for (int i = 0; same && music_bg_name[i]; i++) if (up[i] != music_bg_name[i]) same = 0;
+            if (same) {
+                long pid = music_bg_pid;
+                sc1(10, (long)MUSIC_BG_FILE);
+                pcm_close();
+                xge_stop();
+                sc3(37, pid, 10 /* SIGUSR1 */, 0);
+                music_wait_player(pid, 1);
+                return;
+            }
+            music_bg_stop();
+        }
         /* FFmpeg music player for compressed/lossless codecs and MIDI; retain
          * the initramfs MP3/WAV player as a recovery fallback. */
+        sc1(10, (long)MUSIC_BG_FILE);
         pcm_close();
         long pid = sc1(2, 0);
         if (pid == 0) {
@@ -2680,17 +3195,13 @@ static void handle_submenu_confirm(void) {
             sc3(11, (long)argv[0], (long)argv, (long)envp);
             sc1(248, 127);
         }
-        if (pid > 0) {
-            int st = 0;
-            while (sc4(114, pid, (long)&st, 1, 0) != pid) {
-                wdt_disarm_and_kick();
-                if (media_call_poll(pid, &st)) break;
-                sleep_ms(30);
-            }
-        }
-        init_gpio_baseline();
+        if (pid > 0) music_wait_player(pid, 0);
+        else init_gpio_baseline();
     } else if (cur_cat == 3 && file_count > 0 && sub_sel < file_count) {
         launch_video_file(file_paths[sub_sel]);
+    } else if (cur_cat == 4 && cur_item == 2 && file_count > 0 && sub_sel < file_count &&
+               sv_is_psp_save(file_paths[sub_sel])) {
+        save_info_panel(g_fbfd, g_fb, file_paths[sub_sel]);
     } else if (cur_cat == 4 && file_count > 0 && sub_sel < file_count) {
         launch_game_file(file_paths[sub_sel]);
     } else if (cur_cat == 5) {
@@ -3365,6 +3876,7 @@ void _start(void) {
         }
         if (++sec_div >= 30) {
             sec_div = 0;
+            if (cur_theme == THEME_MONTHLY && theme_monthly_update(clk_mon)) build_land_bg();
             if (++clk_sec >= 60) {
                 clk_sec = 0;
                 if (++clk_min >= 60) { clk_min = 0; clk_hour = (clk_hour + 1) % 24; }
@@ -3603,8 +4115,12 @@ void _start(void) {
                 } else sec_lock_key(hit_pin);
             } else if (quick_height) {
                 quick_height = quick_tracking = 0;
+            } else if (hit_pin == 5 && sub_open && cur_cat == 2 && music_bg_pid > 0) {
+                music_bg_stop();          /* TRIANGLE in MUSICA: stop the music */
             } else if (hit_pin == 5 && !is_portrait && sub_open && cur_cat == 4 && file_count > 0 && sub_sel < file_count) {
-                game_context_menu(fd, fb);
+                if (cur_item == 2 && sv_is_psp_save(file_paths[sub_sel])) save_context_menu(fd, fb);
+                else if (cur_item == 2) ps1_resume_menu(fd, fb);
+                else game_context_menu(fd, fb);
             } else if (hit_pin == 5 && !is_portrait && sub_open && cur_cat == 2 && file_count > 0 && sub_sel < file_count) {
                 /* TRIANGLE on a song: use it as the ringtone, as the phone file manager does */
                 if (gs_dialog(fd, fb, (const uint16_t *)0, "USARE COME SUONERIA?",
@@ -3704,8 +4220,15 @@ void _start(void) {
         unsigned timeout = screensaver_seconds[opt_screensaver] * 1000u;
         if (display_mode == DISPLAY_ACTIVE && timeout && now - last_activity >= timeout)
             set_display(DISPLAY_LOCK, now);
-        if (display_mode == DISPLAY_LOCK && now - last_activity >= 15000)
+        /* While charging the lock screen goes dark sooner: the panel is most of
+         * the load, and what it does not use goes into the battery. */
+        if (display_mode == DISPLAY_LOCK && now - last_activity >= (chg_state == 1 ? 5000u : 15000u))
             set_display(DISPLAY_OFF, now);
+        music_bg_poll(now);
+        /* PSP game music and animated icon for the game under the cursor */
+        xge_tick((display_mode == DISPLAY_ACTIVE && !is_portrait && !sec_locked && sub_open &&
+                  cur_cat == 4 && cur_item <= 1 && p_screen != PS_BROWSER &&
+                  sub_sel >= 0 && sub_sel < file_count) ? file_paths[sub_sel] : (const char *)0);
         if (display_mode != DISPLAY_ACTIVE) draw_locked(fd, fb, now);
         else if (sec_locked && sec_sim_unlock_active && p_screen == PS_SIM_PIN) {
             p_render_sim_pin(tick);

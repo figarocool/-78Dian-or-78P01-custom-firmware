@@ -114,7 +114,36 @@ static void hw_int_set(struct snd_pcm_hw_params *p, int param, unsigned v) {
     i->integer = 1;
 }
 
+/* XMB game music (SND0.AT3 decoded to raw 44.1 kHz stereo S16), looped and
+ * mixed under the menu sounds, like the PSP. */
+static int16_t *bgm_map;
+static unsigned bgm_frames, bgm_pos, bgm_bytes;
+static unsigned bgm_fade;               /* fade-in, frames left */
+
+static void bgm_stop(void) {
+    if (bgm_map) sc3(91, (long)bgm_map, bgm_bytes, 0);
+    bgm_map = 0;
+}
+
+static int bgm_play(const char *path) {
+    bgm_stop();
+    if (!audio_ok) return 0;
+    int fd = (int)sc3(5, (long)path, 0, 0);
+    if (fd < 0) return 0;
+    long size = sc3(19, fd, 0, 2);
+    long addr = size >= 4096 ? sc6(192, 0, size, 1 /* PROT_READ */, 2 /* MAP_PRIVATE */, fd, 0) : -1;
+    sc1(6, fd);
+    if (addr < 0 && addr >= -4095) return 0;
+    bgm_map = (int16_t *)addr;
+    bgm_bytes = (unsigned)size;
+    bgm_frames = (unsigned)size / 4;
+    bgm_pos = 0;
+    bgm_fade = UI_RATE / 2;
+    return 1;
+}
+
 static void pcm_close(void) {
+    bgm_stop(); /* the audio device goes to a game or player */
     if (pcm_fd >= 0) sc1(6, pcm_fd);
     pcm_fd = -1;
     audio_dma_running = 0;
@@ -215,6 +244,16 @@ static void audio_next_frame(int16_t *l, int16_t *r) {
         wav_cursor += 2 * wav_channels;
         if (wav_cursor == wav_end) { wav_close(); wav_status = "FINE FILE WAV"; }
     }
+    if (bgm_map) {
+        /* half level, under the menu sounds; fade in over 0.5 s */
+        int g = bgm_fade ? 128 - (int)(bgm_fade * 128u / (UI_RATE / 2)) : 128;
+        if (bgm_fade) bgm_fade--;
+        int bl = (bgm_map[2 * bgm_pos] * g) >> 8, br = (bgm_map[2 * bgm_pos + 1] * g) >> 8;
+        if (++bgm_pos >= bgm_frames) bgm_pos = 0;
+        int ml = s + bl, mr = right + br;
+        s = (int16_t)(ml > 32767 ? 32767 : (ml < -32768 ? -32768 : ml));
+        right = (int16_t)(mr > 32767 ? 32767 : (mr < -32768 ? -32768 : mr));
+    }
     *l = s;
     *r = right;
 }
@@ -223,7 +262,7 @@ static void audio_next_frame(int16_t *l, int16_t *r) {
  * so the kernel can power the codec and the speaker amp down. */
 static void mt6592_audio_pump(void) {
     if (!audio_ok) return;
-    int active = snd_samples_left > 0 || wav_map;
+    int active = snd_samples_left > 0 || wav_map || bgm_map;
     if (pcm_fd < 0) {
         if (!active || !pcm_open()) return;
     }

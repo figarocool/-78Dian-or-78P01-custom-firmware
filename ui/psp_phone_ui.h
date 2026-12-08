@@ -1031,6 +1031,9 @@ static void p_fm_scan_dir(const char *path) {
 }
 
 static void p_fm_launch_media(const char *mode, const char *path) {
+    int music = mode[2] == 'm';                 /* --music: may go to the background */
+    if (mode[2] != 'p' || mode[3] != 'h') music_bg_stop();   /* photos keep the music */
+    if (music) sc1(10, (long)MUSIC_BG_FILE);
     pcm_close();
     long pid = sc1(2, 0);
     if (pid == 0) {
@@ -1039,6 +1042,7 @@ static void p_fm_launch_media(const char *mode, const char *path) {
         sc3(11, (long)argv[0], (long)argv, (long)envp);
         sc1(248, 127);
     }
+    if (pid > 0 && music) { music_wait_player(pid, 0); return; }
     if (pid > 0) {
         int st = 0;
         while (sc4(114, pid, (long)&st, 1, 0) != pid) { wdt_disarm_and_kick(); sleep_ms(30); }
@@ -2322,7 +2326,7 @@ static int p_settings_rows_for_tab(int tab, const char **labels, const char **va
         labels[0] = "TEMA UNIFICATO";   vals[0] = themes[cur_theme].name;
         labels[1] = "SFONDO TELEFONO";  vals[1] = p_wp_names[p_wallpaper];
         labels[2] = "LUMINOSITA LCD";   vals[2] = bstr[hw_bls_level % 5];
-        labels[3] = "SALVASCHERMO";     vals[3] = screensaver_labels[opt_screensaver];
+        labels[3] = "SPEGNIMENTO AUTOMATICO SCHERMO"; vals[3] = screensaver_labels[opt_screensaver];
         labels[4] = "SBLOCCO CON TASTI"; vals[4] = opt_key_unlock ? "SI (TASTI + TOUCH)" : "NO (SOLO TOUCH)";
         labels[5] = "FOTOCAMERA";       vals[5] = "APRI (OV8858)";
         labels[6] = "TORCIA LED";       vals[6] = hw_torch_str();

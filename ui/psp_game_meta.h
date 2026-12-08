@@ -718,4 +718,106 @@ static void pgm_load_game_meta(const char *path) {
     pgm_close_fd(fd);
 }
 
+/* Any text field of a PARAM.SFO (SAVEDATA_TITLE, SAVEDATA_DETAIL, TITLE...),
+ * printable ASCII only, upper case for the XMB font. */
+static int pgm_sfo_get(const uint8_t *sfo, unsigned len, const char *key, char *out, int cap) {
+    out[0] = 0;
+    if (len < 20 || sfo[0] != 0 || sfo[1] != 'P' || sfo[2] != 'S' || sfo[3] != 'F') return 0;
+    uint32_t key_off = pgm_le32(sfo + 8), data_off = pgm_le32(sfo + 12), count = pgm_le32(sfo + 16);
+    if (count > 128) count = 128;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t ent = 20 + i * 16;
+        if (ent + 16 > len) break;
+        uint32_t ko = key_off + pgm_le16(sfo + ent), dlen = pgm_le32(sfo + ent + 4), doff = data_off + pgm_le32(sfo + ent + 12);
+        int k = 0;
+        while (key[k] && ko + k < len && sfo[ko + k] == (uint8_t)key[k]) k++;
+        if (key[k] || ko + k >= len || sfo[ko + k] != 0 || doff >= len) continue;
+        if (dlen > len - doff) dlen = len - doff;
+        int o = 0;
+        for (unsigned j = 0; j < dlen && sfo[doff + j] && o < cap - 1; j++) {
+            uint8_t ch = sfo[doff + j];
+            if (ch == '\n' || ch == '\r') ch = ' ';
+            if (ch >= 'a' && ch <= 'z') ch = (uint8_t)(ch - 32);
+            if (ch >= 32 && ch < 127 && !(ch == ' ' && (o == 0 || out[o - 1] == ' '))) out[o++] = (char)ch;
+        }
+        while (o > 0 && out[o - 1] == ' ') o--;
+        out[o] = 0;
+        return o > 0;
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 6. Copy one PSP_GAME file (ICON1.PMF, SND0.AT3) out of an ISO, CSO or
+ *    EBOOT.PBP into a plain file, for the XMB extras decoder.
+ * ============================================================================ */
+#define PGM_ASSET_MAX (4u * 1024u * 1024u)
+
+static int pgm_write_all(int out, const uint8_t *b, unsigned n) {
+    while (n) {
+        long w = sc3(4, out, (long)b, n);
+        if (w <= 0) return 0;
+        b += w; n -= (unsigned)w;
+    }
+    return 1;
+}
+
+static int pgm_extract_asset(const char *path, const char *name, const char *out_path) {
+    int pbp_index = -1;
+    if (pgm_name_eq_ci(name, 9, "ICON1.PMF")) pbp_index = 2;
+    else if (pgm_name_eq_ci(name, 8, "SND0.AT3")) pbp_index = 5;
+    int fd = pgm_open_ro(path);
+    if (fd < 0) return 0;
+    uint8_t hdr[40];
+    int ok = 0, out = -1;
+    if (pgm_read_fd(fd, hdr, sizeof(hdr)) != (long)sizeof(hdr)) goto done;
+
+    if (hdr[0] == 0 && hdr[1] == 'P' && hdr[2] == 'B' && hdr[3] == 'P') {
+        if (pbp_index < 0) goto done;
+        uint32_t a = pgm_le32(hdr + 8 + pbp_index * 4), b = pgm_le32(hdr + 12 + pbp_index * 4);
+        if (b <= a || b - a > PGM_ASSET_MAX || pgm_seek_fd(fd, a) != 0) goto done;
+        if (!out_path) { ok = 1; goto done; }  /* only asked whether it exists */
+        out = (int)sc3(5, (long)out_path, 01101, 0600);
+        if (out < 0) goto done;
+        unsigned left = b - a;
+        while (left) {
+            unsigned chunk = left > PGM_RAW_CAP ? PGM_RAW_CAP : left;
+            if (pgm_read_fd(fd, pgm_raw_buf, chunk) != (long)chunk || !pgm_write_all(out, pgm_raw_buf, chunk)) goto done;
+            left -= chunk;
+        }
+        ok = 1;
+        goto done;
+    }
+
+    pgm_disc_t d = { .fd = fd };
+    if (hdr[0] == 'C' && hdr[1] == 'I' && hdr[2] == 'S' && hdr[3] == 'O') {
+        uint64_t total = (uint64_t)pgm_le32(hdr + 8) | ((uint64_t)pgm_le32(hdr + 12) << 32);
+        if (pgm_le32(hdr + 16) != 2048 || total < 2048 * 17) goto done;
+        d.is_cso = 1;
+        d.cso_blocks = (uint32_t)(total / 2048ULL);
+        d.cso_align = hdr[21];
+    }
+    static uint8_t sec[2048];
+    if (!pgm_read_sector(&d, 16, sec) || sec[0] != 1 || sec[1] != 'C') goto done;
+    uint32_t root_lba = pgm_le32(sec + 158), root_sz = pgm_le32(sec + 166);
+    uint32_t glba, gsz, flba, fsz;
+    if (!pgm_iso_find(&d, root_lba, root_sz, "PSP_GAME", &glba, &gsz) ||
+        !pgm_iso_find(&d, glba, gsz, name, &flba, &fsz) || !fsz || fsz > PGM_ASSET_MAX) goto done;
+    if (!out_path) { ok = 1; goto done; }
+    out = (int)sc3(5, (long)out_path, 01101, 0600);
+    if (out < 0) goto done;
+    for (uint32_t done_b = 0, s = 0; done_b < fsz; s++) {
+        if (!pgm_read_sector(&d, flba + s, sec)) goto done;
+        unsigned chunk = fsz - done_b > 2048 ? 2048 : fsz - done_b;
+        if (!pgm_write_all(out, sec, chunk)) goto done;
+        done_b += chunk;
+    }
+    ok = 1;
+done:
+    if (out >= 0) { sc1(6, out); if (!ok) sc1(10, (long)out_path); }
+    (void)0;
+    pgm_close_fd(fd);
+    return ok;
+}
+
 #endif

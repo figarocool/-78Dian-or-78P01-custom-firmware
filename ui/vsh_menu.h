@@ -29,7 +29,9 @@ static int vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game)
         }
 
         int bw = (w < 680) ? (w - 40) : 620;
-        int bh = 540;
+        int net = in_game && gl_net_mode != GL_NET_OFF;   /* extra line: network play */
+        int top = net ? 30 : 0;
+        int bh = 540 + top;
         int bx = (w - bw) / 2;
         int by = (h - bh) / 2;
 
@@ -50,6 +52,17 @@ static int vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game)
         o = chg_put(o, e, "  CPU "); o = chg_put_int(o, e, cpu_clk_mhz[cur_cpu_idx]); o = chg_put(o, e, "MHZ");
         *o = 0;
         draw_text(frame_buf, bx + 24, by + 58, stat, 2, 130, 235, 190, 245);
+        if (net) {
+            char nl[80];
+            o = nl; e = nl + sizeof(nl) - 1;
+            o = chg_put(o, e, "IN RETE: ");
+            if (!wifi_ip[0]) o = chg_put(o, e, "WI-FI NON CONNESSO");
+            else if (gl_net_mode == GL_NET_INTERNET) { o = chg_put(o, e, "INTERNET  IP "); o = chg_put(o, e, wifi_ip); }
+            else if (gs_adhoc_server[0]) { o = chg_put(o, e, "COLLEGATO A "); o = chg_put(o, e, gs_adhoc_server); }
+            else { o = chg_put(o, e, "SERVER QUI  IP "); o = chg_put(o, e, wifi_ip); }
+            *o = 0;
+            draw_text(frame_buf, bx + 24, by + 86, nl, 2, 255, 220, 140, 245);
+        }
 
         const char *labels[VSH_ROWS] = {
             "CPU CLOCK XMB",
@@ -82,7 +95,7 @@ static int vsh_menu_run(int fbfd, uint16_t *fb, const uint16_t *bg, int in_game)
         };
 
         for (int i = 0; i < VSH_ROWS; i++) {
-            int ry = by + 90 + i * 38;
+            int ry = by + 90 + top + i * 38;
             if (i == sel) {
                 fill_rect(frame_buf, bx + 14, ry - 4, bw - 28, 34, 48, 130, 220, 235);
                 draw_border(frame_buf, bx + 14, ry - 4, bw - 28, 34, 1, 200, 240, 255, 255);

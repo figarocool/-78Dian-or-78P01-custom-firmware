@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <time.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -90,8 +91,34 @@ static void draw_border(int x, int y, int w, int h, int t, int r, int g, int b, 
     fill_rect(x + w - t, y, t, h, r, g, b, a);
 }
 
+/* Music in the background, like the PSP: O in the music player goes back to
+ * the XMB and the music goes on. The player then stops drawing and reading
+ * the keys; the XMB sees MEDIA_BG_FILE (the track playing) and returns to
+ * its menu. SIGUSR1 brings the player back to the foreground. */
+#define MEDIA_BG_FILE "/tmp/psp_music_bg"
+static int media_bg, media_bg_ok, media_paused_now;
+static volatile int media_fg_req;
+static char media_track[512];
+
+static void media_on_usr1(int sig) { (void)sig; media_fg_req = 1; }
+
+static void media_bg_note(void) {
+    if (!media_bg) return;
+    FILE *f = fopen(MEDIA_BG_FILE ".tmp", "w");
+    if (!f) return;
+    fprintf(f, "%s\n", media_track);
+    fclose(f);
+    rename(MEDIA_BG_FILE ".tmp", MEDIA_BG_FILE);
+}
+
+/* Every music player calls this when a new track starts. */
+static void media_set_track(const char *path) {
+    snprintf(media_track, sizeof(media_track), "%s", path);
+    media_bg_note();
+}
+
 static void blit_fb(void) {
-    if (!fb_mem) return;
+    if (!fb_mem || media_bg) return;
     /* Rotate 1280x720 landscape CW onto 720x1280 physical portrait panel:
      * px = (PW - 1) - ly, py = lx */
     for (int ly = 0; ly < LH; ly++) {
@@ -188,12 +215,29 @@ static void gpio_init(void) {
 
 static int poll_key(void) {
     if (!gpio_base) return -1;
+    if (media_bg) {
+        if (!media_fg_req) return -1;          /* the XMB owns the keys */
+        media_fg_req = 0;
+        media_bg = 0;
+        unlink(MEDIA_BG_FILE);
+        /* keys held while coming back must not act on the player */
+        for (int i = 0; i < 14; i++) prev_gpio[gpins[i]] = (uint8_t)gpio_read_raw(gpins[i]);
+        return -1;
+    }
     for (int i = 0; i < 14; i++) {
         int pin = gpins[i];
         uint8_t v = (uint8_t)gpio_read_raw(pin);
         if (v != prev_gpio[pin]) {
             prev_gpio[pin] = v;
-            if (v != idle_gpio[pin]) return pin;
+            if (v != idle_gpio[pin]) {
+                if (pin == 92 && media_bg_ok && !media_paused_now) {
+                    media_bg = 1;               /* O while playing: to the background */
+                    media_fg_req = 0;
+                    media_bg_note();
+                    return -1;
+                }
+                return pin;
+            }
         }
     }
     return -1;
@@ -447,6 +491,8 @@ static int run_music_player(const char *start_path) {
     int tick = 0;
 
 reload_track:
+    media_bg_ok = 1;
+    media_set_track(playlist[cur_idx]);
     if (file_buf) { free(file_buf); file_buf = NULL; }
     FILE *fp = fopen(playlist[cur_idx], "rb");
     if (!fp) return 0;
@@ -491,6 +537,7 @@ reload_track:
 
     int16_t pcm_out[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
     for (;;) {
+        media_paused_now = paused;
         int key = poll_key();
         if (key == 92 || key == 3 || key == 6) break; /* O / HOME / BACK */
         else if (key == 5) { osd_show = !osd_show; }  /* TRIANGLE */
@@ -592,7 +639,7 @@ reload_track:
         cur_sec = (file_size > 0) ? (int)(((uint64_t)file_pos * (uint64_t)total_sec) / file_size) : 0;
 
         /* Render Official PSP Music Player UI every 2nd audio chunk (~50ms / 20-30fps) */
-        if ((++tick & 1) == 0 || paused) {
+        if (!media_bg && ((++tick & 1) == 0 || paused)) {
             /* Deep PSP Sony gradient background */
             for (int y = 0; y < LH; y++) {
                 int r = 8 + (y * 16) / LH;
@@ -884,6 +931,13 @@ static int run_photo_viewer(const char *path) {
     int pan_x = 0, pan_y = 0;
     int osd_on = 1;
     int need_load = 1, need_draw = 1;
+    /* Slideshow (X), like the PSP: next photo every few seconds with a
+     * cross-fade; any other key stops it. */
+    int slideshow = 0, fade = 0;
+    unsigned slide_at = 0;
+    static const unsigned slide_ms[3] = { 3000, 5000, 8000 };
+    int slide_speed = 1;
+    static uint16_t prev_frame[LW * LH];
 
     for (;;) {
         if (need_load) {
@@ -933,7 +987,32 @@ static int run_photo_viewer(const char *path) {
                 draw_text(180, 380, "FORMATI SUPPORTATI: JPG, PNG, BMP, GIF", 2, 190, 220, 255, 240);
             }
 
-            if (osd_on) {
+            if (fade) {
+                /* cross-fade from the previous photo: 8 steps, ~0.3 s */
+                static uint16_t next_frame[LW * LH];
+                memcpy(next_frame, frame_buf, sizeof(next_frame));
+                for (int step = 1; step < 8; step++) {
+                    int a = step * 32, b = 256 - a;
+                    for (int i = 0; i < LW * LH; i++) {
+                        unsigned o = prev_frame[i], n = next_frame[i];
+                        unsigned r = (((o >> 11) * b + (n >> 11) * a) >> 8);
+                        unsigned g = ((((o >> 5) & 63) * b + ((n >> 5) & 63) * a) >> 8);
+                        unsigned bl = (((o & 31) * b + (n & 31) * a) >> 8);
+                        frame_buf[i] = (uint16_t)((r << 11) | (g << 5) | bl);
+                    }
+                    blit_fb();
+                    usleep(20000);
+                }
+                memcpy(frame_buf, next_frame, sizeof(next_frame));
+                fade = 0;
+            }
+            if (slideshow) {
+                /* small badge only: the photos stay clean */
+                char badge[48];
+                snprintf(badge, sizeof(badge), "PRESENTAZIONE  %u S   X:STOP  SU/GIU:VELOCITA", slide_ms[slide_speed] / 1000);
+                fill_rect(0, LH - 44, LW, 44, 8, 16, 30, 150);
+                draw_text(32, LH - 32, badge, 2, 210, 232, 255, 230);
+            } else if (osd_on) {
                 const char *bn = strrchr(gallery[cur_idx], '/');
                 const char *name = bn ? bn + 1 : gallery[cur_idx];
                 char hdr[96], meta[96];
@@ -947,7 +1026,7 @@ static int run_photo_viewer(const char *path) {
                          fill_mode ? "RIEMPI" : "ADATTA");
                 draw_text(32, LH - 64, meta, 2, 140, 220, 255, 245);
                 draw_text(32, LH - 32,
-                          "L1/R1:FOTO PREC/SUCC   SU/GIU:ZOOM   QUAD:ADATTA   TRI:INFO   O/HOME:ESCI",
+                          "L1/R1:FOTO   SU/GIU:ZOOM   X:PRESENTAZIONE   QUAD:ADATTA   TRI:INFO   O:ESCI",
                           2, 210, 232, 255, 230);
             }
             blit_fb();
@@ -955,7 +1034,32 @@ static int run_photo_viewer(const char *path) {
         }
 
         int key = poll_key();
+        if (slideshow) {
+            if (key == 92 || key == 3 || key == 6) break;
+            if (key == 114 || key == 82) {             /* Up / Down: speed */
+                slide_speed = key == 114 ? (slide_speed > 0 ? slide_speed - 1 : 0) : (slide_speed < 2 ? slide_speed + 1 : 2);
+                slide_at = now_ms() + slide_ms[slide_speed];
+                need_draw = 1;
+            } else if (key == 167 || key == 5 || key == 168 || key == 117 || key == 118 || key == 81 || key == 83) {
+                slideshow = 0;                          /* any other key stops it */
+                need_draw = 1;
+            } else if ((int)(now_ms() - slide_at) >= 0 && gal_cnt > 1) {
+                memcpy(prev_frame, frame_buf, sizeof(prev_frame));
+                cur_idx = (cur_idx + 1) % gal_cnt;
+                need_load = 1;
+                fade = 1;
+                slide_at = now_ms() + slide_ms[slide_speed];
+            }
+            usleep(16000);
+            continue;
+        }
         if (key == 92 || key == 3 || key == 6) break; /* Circle / HOME / Start -> Exit */
+        else if (key == 167) {                          /* X: start the slideshow */
+            slideshow = 1;
+            fill_mode = 0; zoom_idx = 0; pan_x = 0; pan_y = 0;
+            slide_at = now_ms() + slide_ms[slide_speed];
+            need_draw = 1;
+        }
         else if (key == 118 || (key == 81 && zoom_idx == 0)) { /* R1 or Right -> Next photo */
             cur_idx = (cur_idx + 1) % gal_cnt;
             need_load = 1;
@@ -983,8 +1087,17 @@ static int run_photo_viewer(const char *path) {
 #include "psp_audio_av.h"
 #endif
 
+#ifdef PSP_AUDIO_FFMPEG
+#include "psp_xmb_assets.h"
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 3) return 1;
+#ifdef PSP_AUDIO_FFMPEG
+    /* XMB game extras: no display, no input */
+    if (strcmp(argv[1], "--xmb-assets") == 0) return xa_main(argc, argv);
+#endif
+    signal(SIGUSR1, media_on_usr1);
     fb_fd = open("/dev/fb0", O_RDWR);
     if (fb_fd < 0) return 1;
     fb_mem = (uint16_t *)mmap(NULL, PW * PH * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
@@ -1011,5 +1124,6 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "--photo") == 0) rc = run_photo_viewer(argv[2]);
     munmap(fb_mem, PW * PH * 2);
     close(fb_fd);
+    if (media_bg_ok) unlink(MEDIA_BG_FILE);   /* only the music player owns it */
     return rc;
 }

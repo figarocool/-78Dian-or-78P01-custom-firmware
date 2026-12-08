@@ -14,7 +14,8 @@
  * Start: the PMIC samples the cell voltage at power-on before the phone
  * draws current (AUXADC_ADC8, stock get_hw_ocv); it is checked against the
  * percentage saved at the last shutdown, as stock dod_init does with the RTC
- * spare register. Here the value is a file on /persist, so the normal boot and
+ * spare register. With the cable plugged in the sample is taken while
+ * charging and reads high, so then the saved value is used. Here the value is a file on /persist, so the normal boot and
  * power-off charging start from the same number. After a restart the PMIC
  * keeps the old power-on sample, so the saved value is used.
  *
@@ -338,8 +339,11 @@ static void bg_init(void) {
 
     int reboot = 0, saved = bg_read_saved(&reboot, &bg_r_scale), soc = cap_v;
     bg_start_ocv = ocv; bg_start_saved = saved; bg_start_src = 0;
-    if (saved > 0 && reboot) {
-        soc = saved; bg_start_src = 2;      /* restart: the PMIC sample is old */
+    if (saved > 0 && (reboot || charger)) {
+        /* Restart: the PMIC sample is old. Cable plugged in: it was taken
+         * while charging (seen: 3806 mV at a real 20 %, read as 49 %).
+         * Starting low is safe, the charge brings it up. */
+        soc = saved; bg_start_src = 2;
     } else if (saved > 0) {
         /* stock dod_init (78P01 build) */
         int diff = saved - cap_v;

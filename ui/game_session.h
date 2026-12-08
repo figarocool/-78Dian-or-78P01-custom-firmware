@@ -444,6 +444,104 @@ static void gs_write_ppsspp_frameskip_mode(void) {
     write_file_str("/tmp/pspphone-ppsspp-frameskip", values[mode]);
 }
 
+/* PPSSPP ad hoc play ("GIOCO IN RETE"). PPSSPP joins the games of the same
+ * title through an ad hoc server. Internet: the public socom.cc server.
+ * Local network: one phone runs PPSSPP's built-in server and announces
+ * itself with a UDP broadcast; a phone that hears it within 1.5 s before
+ * starting joins that address instead of hosting. */
+#define GS_ADHOC_BEACON_PORT 31338
+#define GS_ADHOC_MAGIC "PSPPHONE-ADHOC1"
+static char gs_adhoc_server[20];
+static int gs_adhoc_host, gs_adhoc_sock = -1;
+static unsigned gs_adhoc_last;
+
+static int gs_adhoc_socket(void) {
+    int s = (int)sc3(281, AF_INET, SOCK_DGRAM | 04000 /* SOCK_NONBLOCK */, 0);
+    if (s < 0) return -1;
+    int one = 1;
+    sc5(294, s, SOL_SOCKET, SO_BROADCAST, (long)&one, sizeof(one));
+    sc5(294, s, SOL_SOCKET, 2 /* SO_REUSEADDR */, (long)&one, sizeof(one));
+    return s;
+}
+
+static void gs_adhoc_close(void) {
+    if (gs_adhoc_sock >= 0) sc1(6, gs_adhoc_sock);
+    gs_adhoc_sock = -1;
+    gs_adhoc_host = 0;
+}
+
+static void gs_adhoc_prepare(void) {
+    gs_adhoc_close();
+    gs_adhoc_server[0] = 0;
+    if (gl_net_mode != GL_NET_LOCAL || !wifi_ip[0]) return;
+    int s = gs_adhoc_socket();
+    if (s < 0) return;
+    struct net_sockaddr_in loc;
+    for (int i = 0; i < (int)sizeof(loc); i++) ((uint8_t *)&loc)[i] = 0;
+    loc.family = AF_INET;
+    loc.port = net_htons(GS_ADHOC_BEACON_PORT);
+    if (sc3(282, s, (long)&loc, sizeof(loc)) != 0) { sc1(6, s); return; }
+    unsigned t0 = now_ms();
+    while (now_ms() - t0 < 1500 && !gs_adhoc_server[0]) {
+        char rx[32];
+        struct net_sockaddr_in from;
+        int flen = sizeof(from);
+        long n = sc6(292, s, (long)rx, sizeof(rx) - 1, 0, (long)&from, (long)&flen);
+        if (n == (long)sizeof(GS_ADHOC_MAGIC) - 1) {
+            rx[n] = 0;
+            if (p_str_eq(rx, GS_ADHOC_MAGIC)) {
+                const uint8_t *a = (const uint8_t *)&from.addr;
+                char *o = gs_adhoc_server, *e = gs_adhoc_server + sizeof(gs_adhoc_server) - 1;
+                for (int i = 0; i < 4; i++) { if (i) o = chg_put(o, e, "."); o = chg_put_int(o, e, a[i]); }
+                *o = 0;
+                if (p_str_eq(gs_adhoc_server, wifi_ip)) gs_adhoc_server[0] = 0; /* our own echo */
+            }
+        }
+        wdt_disarm_and_kick();
+        sleep_ms(50);
+    }
+    if (gs_adhoc_server[0]) { sc1(6, s); return; }
+    gs_adhoc_host = 1;           /* nobody around: host, and keep announcing */
+    gs_adhoc_sock = s;
+    gs_adhoc_last = 0;
+}
+
+/* While a hosted game runs: one beacon every 2 s. */
+static void gs_adhoc_tick(unsigned now) {
+    if (!gs_adhoc_host || gs_adhoc_sock < 0 || now - gs_adhoc_last < 2000) return;
+    gs_adhoc_last = now;
+    struct net_sockaddr_in dst;
+    for (int i = 0; i < (int)sizeof(dst); i++) ((uint8_t *)&dst)[i] = 0;
+    dst.family = AF_INET;
+    dst.port = net_htons(GS_ADHOC_BEACON_PORT);
+    dst.addr = 0xffffffffu;
+    sc6(290, gs_adhoc_sock, (long)GS_ADHOC_MAGIC, sizeof(GS_ADHOC_MAGIC) - 1, 0, (long)&dst, sizeof(dst));
+}
+
+static char *gs_adhoc_ini(char *o, char *e) {
+    if (gl_net_mode == GL_NET_OFF) return chg_put(o, e, "\n[Network]\nEnableWlan = False\n");
+    o = chg_put(o, e, "\n[Network]\nEnableWlan = True\nPortOffset = 10000\nEnableUPnP = False\n");
+    if (gl_net_mode == GL_NET_INTERNET) {
+        o = chg_put(o, e, "EnableAdhocServer = False\nproAdhocServer = socom.cc\n");
+    } else if (gs_adhoc_host || !gs_adhoc_server[0]) {
+        o = chg_put(o, e, "EnableAdhocServer = True\nproAdhocServer = localhost\n");
+    } else {
+        o = chg_put(o, e, "EnableAdhocServer = False\nproAdhocServer = ");
+        o = chg_put(o, e, gs_adhoc_server);
+        o = chg_put(o, e, "\n");
+    }
+    /* nickname seen by the other players: PSPPHONE + the end of our address */
+    o = chg_put(o, e, "[SystemParam]\nNickName = PSPPHONE");
+    int dots = 0, i = 0;
+    while (wifi_ip[i]) { if (wifi_ip[i] == '.') dots++; i++; }
+    if (dots == 3) {
+        int k = i; while (k > 0 && wifi_ip[k - 1] != '.') k--;
+        o = chg_put(o, e, "-");
+        o = chg_put(o, e, wifi_ip + k);
+    }
+    return chg_put(o, e, "\n");
+}
+
 static void gs_write_ppsspp_config(const char *ms, int auto_load) {
     gs_write_ppsspp_speed_mode();
     gs_write_ppsspp_frameskip_mode();
@@ -463,7 +561,7 @@ static void gs_write_ppsspp_config(const char *ms, int auto_load) {
         "L = 10-193\nR = 10-192\nStart = 10-197\nSelect = 10-196\n"
         "Save State = 10-198\n"
         "An.Up = 10-4003\nAn.Down = 10-4002\nAn.Left = 10-4001\nAn.Right = 10-4000\n");
-    static char ini[1152];
+    static char ini[1536];
     const char *base =
         "[General]\nFirstRun = False\nCheckForNewVersion = False\n"
         "CurrentStateSlot = 0\nAutoLoadSaveState = ";
@@ -497,6 +595,7 @@ static void gs_write_ppsspp_config(const char *ms, int auto_load) {
         const char *value = layout;
         while (*value && o < e) *o++ = *value++;
     }
+    o = gs_adhoc_ini(o, e);
     *o = 0;
     write_file_str("/tmp/ppsspp-78p01.ini", ini);
 }
@@ -509,6 +608,7 @@ static void kpoc_draw(int fd, uint16_t *fb, unsigned now, const char *msg);
 static void kpoc_power_off(void);
 
 static void gs_wpa_pause(int pause) {
+    if (pause && gl_net_mode != GL_NET_OFF) return; /* network play needs Wi-Fi */
     int fd = (int)sc3(5, (long)"/tmp/wpa_supplicant.pid", 0, 0);
     if (fd < 0) return;
     char buf[16];
@@ -535,8 +635,58 @@ static void gs_suspend(long pid, int ufd, int game) {
 
 static void gs_finish(int ufd, int game) {
     gs_pad_destroy(ufd);
+    gs_adhoc_close();
     if (game) gs_wpa_pause(0);
     mt6592_set_cpu_clk(opt_cpu_xmb);
+}
+
+/* PSP "backlight off automatically" inside games. A PSP game keeps running
+ * and only the panel goes dark: its buttons come through our virtual pad, so
+ * the press that wakes the screen is kept from it. PS1 and other native games
+ * read the GPIO themselves, so they are stopped while the panel is dark and
+ * continue only once the waking button is released. It never happens during a hardware-decoded movie
+ * (a psp_vdec_helper process exists while PPSSPP plays one). */
+#define GS_BL_GAME_MIN_S 300   /* at least 5 minutes in a game */
+
+static int gs_movie_playing(void) {
+    int dfd = (int)sc3(5, (long)"/proc", ARM_O_DIRECTORY, 0);
+    if (dfd < 0) return 0;
+    uint8_t buf[1024];
+    int found = 0;
+    for (;;) {
+        long n = sc3(217, dfd, (long)buf, sizeof(buf));
+        if (n <= 0 || found) break;
+        for (long pos = 0; pos < n && !found;) {
+            struct linux_dirent64_u *de = (struct linux_dirent64_u *)(buf + pos);
+            if (de->d_reclen == 0) break;
+            pos += de->d_reclen;
+            const char *nm = de->d_name;
+            if (nm[0] < '1' || nm[0] > '9') continue;
+            char path[40], comm[24];
+            str_cat_path(path, sizeof(path), "/proc", nm);
+            int k = 0; while (path[k]) k++;
+            const char *t = "/comm";
+            while (*t && k < (int)sizeof(path) - 1) path[k++] = *t++;
+            path[k] = 0;
+            int r = wifi_read_file(path, comm, sizeof(comm));
+            const char *want = "psp_vdec_helper";
+            int same = r >= 15;
+            for (int i = 0; same && want[i]; i++) if (comm[i] != want[i]) same = 0;
+            if (same) found = 1;
+        }
+    }
+    sc1(6, dfd);
+    return found;
+}
+
+/* Any button held or a stick moved away from the centre. */
+static int gs_any_input(void) {
+    if (gs_pressed(GS_PIN_HOME)) return 1;
+    for (int i = 0; i < GS_NBUTTONS; i++) if (gs_pressed(gs_buttons[i].pin)) return 1;
+    int axes[HW_STICK_AXES];
+    hw_read_sticks(axes);
+    for (int i = 0; i < HW_STICK_AXES; i++) if (axes[i] < 128 - 40 || axes[i] > 128 + 40) return 1;
+    return 0;
 }
 
 /* Runs the game until it exits (0) or until an incoming call is answered (1):
@@ -544,12 +694,41 @@ static void gs_finish(int ufd, int game) {
 static int gs_run(int fbfd, uint16_t *fb, long pid, int ufd, int game, int *status_out) {
     int home_prev = gs_pressed(GS_PIN_HOME), vsh_prev = 0, status = 0, tick = 0, low_bat_hits = 0;
     char num[32];
+    unsigned bl_timeout = screensaver_seconds[opt_screensaver];
+    if (bl_timeout && bl_timeout < GS_BL_GAME_MIN_S) bl_timeout = GS_BL_GAME_MIN_S;
+    bl_timeout *= 1000u;
+    unsigned bl_last = now_ms(), bl_check = 0;
+    int bl_off = 0, bl_swallow = 0, bl_paused = 0;
     for (;;) {
         if (sc4(114, pid, (long)&status, 1 /* WNOHANG */, 0) == pid) break;
+        {
+            unsigned now = now_ms();
+            int input = gs_any_input();
+            if (input) bl_last = now;
+            if (bl_off && input) {               /* wake: this press stays with us */
+                bl_off = 0;
+                bl_swallow = 1;
+                hw_set_backlight_level(hw_bls_level);
+            } else if (!bl_off && bl_timeout && now - bl_last >= bl_timeout &&
+                       now - bl_check >= 2000) {
+                bl_check = now;
+                if (gs_movie_playing()) bl_last = now;
+                else {
+                    bl_off = 1;
+                    hw_set_backlight_duty(0);
+                    if (!game) { sc3(37, pid, 19 /* SIGSTOP */, 0); bl_paused = 1; }
+                }
+            }
+            if (bl_swallow && !input) {
+                bl_swallow = 0;
+                if (bl_paused) { sc3(37, pid, 18 /* SIGCONT */, 0); bl_paused = 0; }
+            }
+        }
         if ((++tick & 63) == 0) wdt_disarm_and_kick();
         if ((tick & 15) == 0) {
             unsigned now = now_ms();
             md_poll(now);
+            gs_adhoc_tick(now);
             wifi_poll(now);
             wifi_autoload_poll(now);
         }
@@ -575,7 +754,12 @@ static int gs_run(int fbfd, uint16_t *fb, long pid, int ufd, int game, int *stat
         int home = gs_pressed(GS_PIN_HOME);
         int vsh = gs_pressed(PSP_PIN_SELECT) && gs_pressed(PSP_PIN_START);
         int call = (tick & 15) == 0 && gs_call_pending(num, sizeof(num));
+        if (bl_swallow) { home = home_prev; vsh = vsh_prev; } /* the wake press does nothing */
         if (call || (home && !home_prev) || (vsh && !vsh_prev)) {
+            if (bl_off) { bl_off = 0; hw_set_backlight_level(hw_bls_level); }
+            /* gs_freeze needs the game running to hand over the display */
+            if (bl_paused) { sc3(37, pid, 18 /* SIGCONT */, 0); bl_paused = 0; bl_swallow = 0; }
+            bl_last = now_ms();
             gs_pad_sync(ufd, 1);
             if (!gs_freeze(pid, game, &status)) break;
             const uint16_t *bg = (const uint16_t *)0;
@@ -625,7 +809,7 @@ static int gs_run(int fbfd, uint16_t *fb, long pid, int ufd, int game, int *stat
         }
         vsh_prev = vsh;
         home_prev = home;
-        gs_pad_sync(ufd, 0);
+        gs_pad_sync(ufd, bl_swallow);
         sleep_ms(8);
     }
     *status_out = status;
@@ -656,6 +840,7 @@ static void gs_session(int fbfd, uint16_t *fb, const char *exe, const char *cont
             if (ch < 0) { gs_wpa_pause(0); mt6592_set_cpu_clk(opt_cpu_xmb); return; } /* O = cancel launch */
             auto_load = (ch == 0) ? 1 : 0;
         }
+        gs_adhoc_prepare();
         gs_write_ppsspp_config(ms, auto_load);
     }
     char msenv[128];
